@@ -1,7 +1,7 @@
 # Interview-to-Seed readiness: research and design record
 
-Research date: 2026-11-12. This record covers the experimental, explicit
-`evidence_readiness` MCP path described in
+Research date: 2026-11-12. This record covers the default new MCP interview
+`evidence_readiness` path described in
 [the usage guide](../guides/evidence-readiness.md), not a migration of every
 Ouroboros flow. The source map below was inspected in this worktree against
 checkpoint `2730afe3bea6a171f7de156dc5269fb08c889f10` and its ongoing changes;
@@ -15,11 +15,11 @@ function names are more durable than line numbers during concurrent edits.
 | --- | --- |
 | `src/ouroboros/bigbang/ambiguity.py`: `AmbiguityScore.is_ready_for_seed`, `qualifies_for_seed_completion` | Legacy overall score <= 0.20 is a Seed predicate; interview completion additionally requires per-dimension clarity floors (goal .75, constraints .65, success .70, brownfield context .60). The weighted score alone can hide a weak dimension. Unanswered non-initial rounds trigger a .21 score floor. Two qualifying completion signals are required. |
 | `src/ouroboros/mcp/tools/authoring_handlers.py`: `_update_completion_candidate_streak`, completion-signal and generate-Seed handlers | Legacy MCP `done` checks stored or live score, floors and streak; it can decline completion if scoring fails. Automatic closure also uses the predicate. A special auto safe-default synthesis path can override the normal done-score requirement; this is not general evidence of human agreement. Client acceptance-guard and restatement acknowledgments are separate gates. |
-| `src/ouroboros/bigbang/seed_generator.py`: `SeedGenerator.generate` | In legacy generation, <= .20 is enforced separately; explicit `force` bypasses that score gate, while initial-context and requirement-distillation/promotion checks still run. Evolution from reflect plus parent Seed is a separate path. In the opt-in path the current evidence assessment replaces this numeric decision and `force` cannot override a failed assessment. |
-| `src/ouroboros/cli/commands/init.py` | The CLI uses the combined score-and-floors predicate and offers continue, cancel, or explicit force generation. It is outside the opt-in MCP flow. |
-| `src/ouroboros/bigbang/turn_planner.py`, `interview.py` and `pm_interview.py` | .25 activates a closer-oriented question strategy; PM also suppresses a companion question at that score. These are planning heuristics, not the .20 Seed-generation predicate. PM completion uses the combined predicate (`pm_handler.py` also checks it); PM is outside the opt-in flow. |
-| `src/ouroboros/auto/interview_driver.py`, `auto/investigator.py`, `auto/grading.py`, `auto/adapters.py` | Auto has its own backend readiness check at .20 when a score is present, a ledger and finalization process, stagnation handling, and Seed QA. Auto grading's standalone high-score blocker is suppressed for `ledger_only`/`safe_default` closure and degraded paths; its other grading checks remain. Auto is not converted by this proposal. |
-| `src/ouroboros/bigbang/session_seed.py`, `src/ouroboros/core/seed.py` | The session-settled Seed path stamps .20 as metadata on an independently constructed Seed; the numeric metadata schema remains a compatibility constraint, not proof of measured clarity. Existing Seed metadata is not rewritten. |
+| `src/ouroboros/bigbang/seed_generator.py`: `SeedGenerator.generate` | In legacy generation, <= .20 is enforced separately; explicit `force` bypasses that score gate, while initial-context and requirement-distillation/promotion checks still run. Evolution from reflect plus parent Seed is a separate path. In the evidence path the current evidence assessment replaces this numeric decision and `force` cannot override a failed assessment. |
+| `src/ouroboros/cli/commands/init.py` | The CLI uses the combined score-and-floors predicate and offers continue, cancel, or explicit force generation. It is outside the MCP evidence MCP flow. |
+| `src/ouroboros/bigbang/turn_planner.py`, `interview.py` and `pm_interview.py` | .25 activates a closer-oriented question strategy; PM also suppresses a companion question at that score. These are planning heuristics, not the .20 Seed-generation predicate. PM completion uses the combined predicate (`pm_handler.py` also checks it); PM is outside the MCP evidence flow. |
+| `src/ouroboros/auto/interview_driver.py`, `auto/investigator.py`, `auto/grading.py`, `auto/adapters.py` | Auto has its own backend readiness check at .20 when a score is present, a ledger and finalization process, stagnation handling, and Seed QA. Auto grading's standalone high-score blocker is suppressed for `ledger_only`/`safe_default` closure and degraded paths; its other grading checks remain. Auto retains its separate authoring and grading policies; no auto-interface migration is claimed. |
+| `src/ouroboros/bigbang/session_seed.py`, `src/ouroboros/core/seed.py` | The session-settled Seed path stamps .20 as metadata on an independently constructed Seed; the numeric metadata schema now accepts null for unmeasured readiness sessions; legacy numeric defaults remain compatible, not proof of measured clarity. Existing Seed metadata is not rewritten. |
 | `src/ouroboros/config/models.py` | `ClarificationConfig.ambiguity_threshold` defaults to .20 and is validated. A search for `ambiguity_threshold` in `src` found its declaration but no source consumer by that name; the hard-coded constant above drives the inspected paths. Do not assume changing this setting changes the gate. |
 | `skills/seed/SKILL.md`, `skills/evolve/SKILL.md`, `skills/setup/SKILL.md` | These describe legacy numeric behavior; the opt-in instructions have a narrower scope. Documentation and prompts may still mention the score; they do not establish that every call uses the new path. |
 
@@ -126,3 +126,21 @@ model must explain a feasibility basis and why the proposed scope is minimal;
 server checks enforce presence/provenance and revision binding, not semantic
 truth. Actual user feedback on our proposed V1 is tracked separately in
 `provisional-v1-review.md`; synthetic approvals are only automated test data.
+
+## Continuation review (2026-11-12)
+
+Checkpoint `555a2aff` retains the earlier research and changes. New MCP sessions
+now persist evidence policy before their first question, with an explicit legacy
+creation option for compatibility. Missing policy in old serialized sessions
+means legacy. New answer paths apply the existing intent/security checks and
+source declarations, including corrections; assumptions cannot approve scope.
+
+The plugin bridge returns child text to its parent without a server Seed
+postprocessor (`mcp/tools/subagent.py:dispatch_plugin_terminal`). A prompt alone
+cannot guarantee retention. Reviewed plugin Seeds are therefore built in the
+existing domain on the server (`bigbang/reviewed_seed.py`), with approved picture,
+criteria and exact version/hash/response scope record. Unmeasured scores stay
+null. Old proposals that do not contain their criteria require a revised review
+rather than adding transcript-valid conditions after approval. Optional model
+or workflow preferences remain the user's choice; this is no live usability or
+feasibility validation, and the cited research does not establish that proof.

@@ -51,7 +51,7 @@ async def test_closure_uses_evidence_and_keeps_stability_guard(tmp_path, score):
     state = _state(score)
     await _plugin_save_state(tmp_path, state)
     handler = SimpleNamespace(resolved_state_dir=lambda: tmp_path)
-    args = {"session_id": state.interview_id, "evidence_readiness": _assessment()}
+    args = {"session_id": state.interview_id, "answer": "done", "evidence_readiness": _assessment()}
     first = await complete_with_evidence(handler, args)
     assert first.value.meta["completed"] is False
     second = await complete_with_evidence(handler, args)
@@ -66,7 +66,7 @@ async def test_changed_assessment_and_invalid_assessment_cannot_close(tmp_path):
     state = _state(0.01)
     await _plugin_save_state(tmp_path, state)
     handler = SimpleNamespace(resolved_state_dir=lambda: tmp_path)
-    args = {"session_id": state.interview_id, "evidence_readiness": _assessment()}
+    args = {"session_id": state.interview_id, "answer": "done", "evidence_readiness": _assessment()}
     await complete_with_evidence(handler, args)
     args["evidence_readiness"] = None
     failed = await complete_with_evidence(handler, args)
@@ -116,10 +116,9 @@ async def test_plugin_seed_gate_accepts_ready_with_high_stored_score(tmp_path):
             {"session_id": state.interview_id, "evidence_readiness": _assessment()}
         )
     assert result.is_ok
-    assert dispatch.await_count == 1
-    assert (
-        "Do not impose a numeric ambiguity threshold" in dispatch.call_args.kwargs["payload"].prompt
-    )
+    dispatch.assert_not_called()
+    assert result.value.meta["ambiguity_score"] == 0.9
+    assert "approve v1" in result.value.content[0].text
 
 
 @pytest.mark.asyncio

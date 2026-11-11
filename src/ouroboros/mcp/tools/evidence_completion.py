@@ -17,12 +17,35 @@ from ouroboros.mcp.types import ContentType, MCPContentItem, MCPToolResult
 async def complete_with_evidence(handler: Any, arguments: dict[str, Any]) -> Any:
     """Assess and save a deliberate done request; no numeric score is used."""
     # Imported lazily to share the existing state format and persistence code.
+    from ouroboros.bigbang.answer_provenance import declare_provenance
+    from ouroboros.bigbang.interview import InterviewRound
+    from ouroboros.core.security import InputValidator
     from ouroboros.mcp.tools.authoring_handlers import (
         REQUIRED_CLIENT_GATES,
+        _classify_interview_answer_source,
         _plugin_load_state,
         _plugin_save_state,
     )
 
+    answer = arguments.get("answer")
+    valid, message = (
+        InputValidator.validate_user_response(answer)
+        if isinstance(answer, str)
+        else (False, "An explicit user completion answer is required")
+    )
+    if not valid:
+        return Result.err(MCPToolError(message, tool_name="ouroboros_interview"))
+    incoming = InterviewRound(round_number=1, question="Complete interview", user_response=answer)
+    declare_provenance(incoming, arguments)
+    if (
+        incoming.provenance not in {"user", "requester"}
+        or _classify_interview_answer_source(answer) == "generated"
+    ):
+        return Result.err(
+            MCPToolError(
+                "Completion requires an explicit user request", tool_name="ouroboros_interview"
+            )
+        )
     session_id = arguments.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return Result.err(MCPToolError("session_id is required", tool_name="ouroboros_interview"))

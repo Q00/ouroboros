@@ -92,7 +92,7 @@ def test_old_json_session_is_usable_and_assessment_does_not_mutate() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generator_ready_high_score_reaches_extraction_and_unsafe_low_score_does_not(
+async def test_generator_ready_high_score_uses_approved_scope_and_unsafe_low_score_cannot_generate(
     tmp_path,
 ):
     from unittest.mock import AsyncMock, MagicMock, patch
@@ -111,14 +111,19 @@ async def test_generator_ready_high_score_reaches_extraction_and_unsafe_low_scor
         "_extract_requirements",
         new=AsyncMock(return_value=Result.err(ProviderError("offline sentinel"))),
     ) as extract:
-        result = await generator.generate(_state(), high, evidence_readiness=_assessment())
-        assert result.is_err and "offline sentinel" in str(result.error)
-        assert extract.await_count == 1
+        from ouroboros.bigbang.interview import InterviewStatus
+
+        completed = _state()
+        completed.status = InterviewStatus.COMPLETED
+        result = await generator.generate(completed, high, evidence_readiness=_assessment())
+        assert result.is_ok
+        assert result.value.goal == completed.provisional_results[-1]["content"]["picture"]
+        extract.assert_not_awaited()
         bad = _assessment()
         bad["uncertainties"] = [{"description": "Outcome disputed", "blocking": True}]
         result = await generator.generate(_state(), low, force=True, evidence_readiness=bad)
         assert result.is_err and result.error.details["outcome"] == "not_ready"
-        assert extract.await_count == 1
+        extract.assert_not_awaited()
 
 
 def test_changed_negated_transcript_requires_fresh_scope_confirmation() -> None:

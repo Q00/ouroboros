@@ -87,6 +87,8 @@ from ouroboros.mcp.tools.provisional_result import (
     route_provisional_result,
     seed_persistence_error,
     session_policy,
+    start_with_readiness_policy,
+    validate_creation_policy,
 )
 from ouroboros.mcp.tools.question_advisory import (
     build_question_advisory_request,
@@ -686,12 +688,17 @@ def _guard_interview_answer(
     state: InterviewState,
     question: str,
     answer: str,
+    arguments: dict[str, Any] | None = None,
 ) -> IntentGuardReport:
     return guard_interview_turn(
         goal=state.initial_context,
         question=question,
         answer_text=answer,
-        answer_source=_classify_interview_answer_source(answer),
+        answer_source=(
+            "generated"
+            if arguments and arguments.get("answer_provenance") == "assumption"
+            else _classify_interview_answer_source(answer)
+        ),
     )
 
 
@@ -967,7 +974,9 @@ async def _plugin_save_state(state_dir: Path, state: InterviewState) -> Result[P
                 interview_id=state.interview_id,
                 file_path=str(file_path),
             )
-        if not durability_confirmed and state.provisional_results:
+        if not durability_confirmed and (
+            state.provisional_results or state.readiness_mode == "evidence"
+        ):
             return Result.err("Provisional result persistence durability unconfirmed")
         state._loaded_content = content
         return Result.ok(file_path)
@@ -1002,7 +1011,7 @@ class GenerateSeedHandler:
     """Handler for the ouroboros_generate_seed tool.
 
     Converts a completed interview session into an immutable Seed specification.
-    The seed generation gates on ambiguity score (must be <= 0.2).
+    New MCP sessions use confirmed evidence; legacy numeric policy is retained.
     """
 
     interview_engine: InterviewEngine | None = field(default=None, repr=False)
@@ -1075,7 +1084,7 @@ class GenerateSeedHandler:
                 "incomplete submission returns gap questions, not a block). Offer "
                 "that proactively once goal, constraints, and success criteria are "
                 "settled; a Seed is useful even without running it. Interview "
-                "The legacy interview path uses an ambiguity threshold unless force=true; the opt-in "
+                "The legacy interview path uses an ambiguity threshold unless force=true; the default new-session "
                 "evidence_readiness path uses transcript-grounded evidence instead."
             ),
             parameters=(
@@ -1136,7 +1145,7 @@ class GenerateSeedHandler:
                     name="evidence_readiness",
                     type=ToolInputType.OBJECT,
                     description=(
-                        "Opt in to transcript-grounded readiness. Supply judgment, rationale, "
+                        "Provide transcript-grounded readiness. Supply judgment, rationale, "
                         "evidence, uncertainties, restatement_offered and restatement_taken. "
                         "The server rechecks evidence and safety safeguards against the session."
                     ),
@@ -1197,14 +1206,8 @@ class GenerateSeedHandler:
 
         # --- Subagent dispatch: gate on runtime + opencode_mode ---
         if should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode):
-            # Plugin mode: validate interview readiness server-side before
-            # delegating.  The subprocess path loads state + computes/checks
-            # ambiguity via litellm.  Plugin can't compute ambiguity (no
-            # litellm), so we accept three evidence sources:
-            #   1. Caller-supplied ambiguity_score (from parent LLM output)
-            #   2. Persisted score on state (set by prior subprocess run)
-            #   3. Round count — at least one answered round means the
-            #      interview happened; the child validates completeness.
+            # Reviewed sessions finalize approved scope on the server. Legacy
+            # plugin sessions retain their existing score/round-count delegation.
             state_dir = self.data_dir or _DATA_DIR
             load_result = await _plugin_load_state(state_dir, session_id)
             if load_result.is_err:
@@ -1242,25 +1245,10 @@ class GenerateSeedHandler:
             effective_score = ambiguity_score_value  # caller-supplied
             if effective_score is None:
                 effective_score = interview_state.ambiguity_score  # persisted
-            if "evidence_readiness" in arguments and legacy_metadata_score(interview_state) is None:
-                return Result.err(
-                    MCPToolError(
-                        "Cannot populate legacy Seed score metadata: the session has no stored score. "
-                        "Readiness has not been rejected on that score.",
-                        tool_name="ouroboros_generate_seed",
-                        details=assessment,
-                    )
-                )
             if "evidence_readiness" in arguments:
                 effective_score = legacy_metadata_score(interview_state)
 
-            # force=True intentionally bypasses BOTH the ambiguity threshold
-            # AND the "no score / no answered rounds" completeness guard for
-            # this plugin path — broader than #1107's domain-layer scope, but
-            # matches the CLI ``init`` "Generate Seed anyway" opt-in which
-            # forwards the same flag past the same guards. The real ambiguity
-            # score is still recorded in seed metadata for provenance and the
-            # bypass is emitted to the audit log.
+            # Force retains legacy score bypass semantics, never evidence bypass.
             if (
                 not interview_state.is_complete
                 and not force
@@ -1320,14 +1308,25 @@ class GenerateSeedHandler:
                     error=str(cache_save_result.error),
                 )
 
-            if reference_aware:
+            if interview_state.provisional_results:
+                from ouroboros.bigbang.reviewed_seed import build_reviewed_seed
+
+                try:
+                    reference_seed = build_reviewed_seed(
+                        interview_state, arguments["evidence_readiness"]
+                    )
+                except ValueError as exc:
+                    return Result.err(MCPToolError(str(exc), tool_name="ouroboros_generate_seed"))
+            elif reference_aware:
                 reference_seed = build_promoted_reference_seed(
                     interview_state,
                     distillation,
                     ambiguity_score=float(effective_score if effective_score is not None else 0.15),
                     gate_forced=force,
                 )
-                reference_seed = attach_approved_scope(reference_seed, interview_state)
+            if reference_aware or interview_state.provisional_results:
+                if not interview_state.provisional_results:
+                    reference_seed = attach_approved_scope(reference_seed, interview_state)
                 seed_yaml = yaml.dump(
                     reference_seed.to_dict(),
                     default_flow_style=False,
@@ -1339,7 +1338,7 @@ class GenerateSeedHandler:
                     "=========================\n"
                     f"Seed ID: {reference_seed.metadata.seed_id}\n"
                     f"Interview ID: {reference_seed.metadata.interview_id}\n"
-                    f"Ambiguity Score: {reference_seed.metadata.ambiguity_score:.2f}\n"
+                    f"Ambiguity Score: {reference_seed.metadata.ambiguity_score}\n"
                     f"Goal: {reference_seed.goal}\n\n"
                     "--- Seed YAML ---\n"
                     f"{seed_yaml}"
@@ -1353,7 +1352,7 @@ class GenerateSeedHandler:
                             "interview_id": reference_seed.metadata.interview_id,
                             "ambiguity_score": reference_seed.metadata.ambiguity_score,
                             "force": force,
-                            "gate_forced": force,
+                            "gate_forced": reference_seed.metadata.gate_forced,
                             "requirement_distillation": distillation.model_dump(mode="json"),
                             **client_gate_status,
                         },
@@ -1438,11 +1437,8 @@ class GenerateSeedHandler:
                         )
                     )
 
-            # Always use a trusted ambiguity score: persisted snapshot or
-            # freshly computed.  The caller-supplied ``ambiguity_score``
-            # parameter is intentionally ignored to prevent LLM callers
-            # from overriding the gate with an arbitrary low value.
-            # See: https://github.com/Q00/ouroboros/issues/210
+            # Legacy uses stored or freshly measured scores; evidence never
+            # invokes a scorer merely to populate metadata.
             if ambiguity_score_value is not None:
                 log.warning(
                     "mcp.tool.generate_seed.ignoring_caller_ambiguity_score",
@@ -1454,7 +1450,7 @@ class GenerateSeedHandler:
             historical_score = legacy_metadata_score(state) if state.provisional_results else None
             if ambiguity_score is None and historical_score is not None:
                 ambiguity_score = self._build_ambiguity_score_from_value(historical_score)
-            if ambiguity_score is None:
+            if ambiguity_score is None and "evidence_readiness" not in arguments:
                 scorer = AmbiguityScorer(
                     llm_adapter=llm_adapter,
                     model=get_llm_model_for_role("clarification", backend=backend),
@@ -1544,7 +1540,7 @@ class GenerateSeedHandler:
                 f"=========================\n"
                 f"Seed ID: {seed.metadata.seed_id}\n"
                 f"Interview ID: {seed.metadata.interview_id}\n"
-                f"Ambiguity Score: {seed.metadata.ambiguity_score:.2f}\n"
+                f"Ambiguity Score: {seed.metadata.ambiguity_score}\n"
                 f"Goal: {seed.goal}\n\n"
                 f"--- Seed YAML ---\n"
                 f"{seed_yaml}"
@@ -1559,7 +1555,7 @@ class GenerateSeedHandler:
                         "interview_id": seed.metadata.interview_id,
                         "ambiguity_score": seed.metadata.ambiguity_score,
                         "force": force,
-                        "gate_forced": force,
+                        "gate_forced": False if state.provisional_results else force,
                         "requirement_distillation": (
                             state.requirement_distillation.model_dump(mode="json")
                             if state.requirement_distillation is not None
@@ -2018,7 +2014,7 @@ class InterviewHandler:
                 MCPToolParameter(
                     name="evidence_readiness",
                     type=ToolInputType.OBJECT,
-                    description="Opt-in evidence assessment to accompany an explicit done request.",
+                    description="Evidence assessment to accompany an explicit user closure request.",
                     required=False,
                 ),
                 MCPToolParameter(
@@ -2088,6 +2084,9 @@ class InterviewHandler:
                     tool_name="ouroboros_interview",
                 )
             )
+        policy_error = validate_creation_policy(arguments)
+        if policy_error is not None:
+            return Result.err(policy_error)
         arguments = dict(arguments)
         arguments[_NORMALIZED_TURN_CONTEXT_KEY] = turn_context
 
@@ -2272,6 +2271,7 @@ class InterviewHandler:
             state = InterviewState(
                 interview_id=interview_id,
                 initial_context=resolved_context.value,
+                readiness_mode=arguments.get("readiness_mode", "evidence"),
             )
             state.merge_turn_context(turn_context)
             plugin_state = state
@@ -2336,6 +2336,7 @@ class InterviewHandler:
                     state=state,
                     question=question_text,
                     answer=answer,
+                    arguments=arguments,
                 )
                 if plugin_intent_guard_report.status is IntentGuardStatus.FAIL:
                     return Result.err(
@@ -2475,7 +2476,9 @@ class InterviewHandler:
                         )
                     )
 
-                result = await engine.start_interview(
+                result = await start_with_readiness_policy(
+                    engine,
+                    arguments,
                     resolved_context.value,
                     cwd=cwd,
                     interview_id=suggested_interview_id,
@@ -3102,6 +3105,7 @@ class InterviewHandler:
                 state=state,
                 question=pending_question,
                 answer=answer,
+                arguments=arguments,
             )
             if intent_guard_report.status is IntentGuardStatus.FAIL:
                 return Result.err(

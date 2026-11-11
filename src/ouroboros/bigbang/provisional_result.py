@@ -23,6 +23,7 @@ class ProvisionalResult(BaseModel):
 
     picture: str = Field(min_length=1, max_length=16000)
     user_statements: list[str] = Field(min_length=1, max_length=100)
+    acceptance_criteria: list[str] = Field(default_factory=list, max_length=100)
     model_assumptions: list[str] = Field(max_length=100)
     unresolved: list[Uncertainty] = Field(max_length=100)
     feasibility_basis: str = Field(min_length=1, max_length=4000)
@@ -101,7 +102,8 @@ def _confirmation_blockers(state: InterviewState) -> list[str]:
         return ["The presented V1 result awaits an explicit user response."]
     response = state.provisional_responses[-1]
     if (
-        response["version"] != proposal["version"]
+        response.get("provenance", "user") not in {"user", "requester"}
+        or response["version"] != proposal["version"]
         or response["digest"] != proposal["digest"]
         or response["decision"] != "approve"
         or response["answer"].strip().casefold()
@@ -115,6 +117,9 @@ def attach_approved_scope(seed: Any, state: InterviewState) -> Any:
     """Carry the exact approved record into the immutable Seed contract."""
     if not state.provisional_results:
         return seed
+    blockers = confirmation_blockers(state)
+    if blockers:
+        raise ValueError("; ".join(blockers))
     record = json.dumps(
         {"proposal": state.provisional_results[-1], "response": state.provisional_responses[-1]},
         ensure_ascii=False,
@@ -122,10 +127,11 @@ def attach_approved_scope(seed: Any, state: InterviewState) -> Any:
     )
     return seed.model_copy(
         update={
+            "goal": state.provisional_results[-1]["content"]["picture"],
             "constraints": (
                 *seed.constraints,
                 "Preserve this user-approved minimum V1 scope: " + record,
-            )
+            ),
         }
     )
 

@@ -1,3 +1,96 @@
+# Continuation verification — 2026-11-12
+
+This section supersedes the historical results and limitations below. Earlier
+records are retained for provenance and are not receipts for this attempt.
+
+Starting checkpoint: `555a2affcab8775042959e0e76e44fb24db904ae`.
+Branch: `ooo/ralph-c8e0e5eba08a6280b0f4049fe8840e`.
+Worktree: `/home/lee3q/.ouroboros/worktrees/auto_51d353a9c140/ralph-c8e0e5eba08a6280b0f4049fe8840e`.
+Initial Git status was clean: earlier implementation and research were already
+in the harness checkpoint. This attempt preserves them, adds local changes,
+and makes no commit or remote write.
+
+## Final current-source regression
+
+```sh
+PYTHONPATH=src /home/lee3q/work/repos/Q00/ouroboros-issue/.venv/bin/python -m pytest tests/unit/bigbang tests/unit/mcp/tools/test_interview*.py tests/unit/mcp/tools/test_generate_seed_force_flag.py tests/unit/mcp/tools/test_evidence*.py tests/unit/mcp/tools/test_provisional_result.py tests/unit/mcp/tools/test_subagent.py tests/unit/mcp/tools/test_seed_handoff.py -q
+```
+
+**1,606 passed in 13.34s.** The final run includes all provisional-result tests,
+the full Big Bang unit suite and relevant interview, generation, evidence,
+subagent and handoff regressions. Earlier 1,319- and 1,604-case green runs overlap
+this result; do not add their counts. Intermediate failures identified stale
+fixture expectations, a missing promoted-constraint fixture marker, injected
+legacy engine signature compatibility and bridge-question cleanup; fixed and
+retested. No remaining in-scope regression failure is known.
+
+No-score end-to-end tests call actual MCP handlers and persistence, then reload
+returned YAML as a real Seed. Both plugin and subprocess use server-owned
+reviewed generation: exact approved picture, exact criteria, exact scope record,
+nonbinding typed assumptions, no unrelated mocked extraction, no scorer or LLM
+call, and no forced-gate claim even when force was requested. Existing legacy
+extraction/delegation remains tested. Old injected engines retain legacy policy;
+unsupported explicit evidence creation fails without starting their session.
+
+## Project command and limits
+
+One delegated full command ran, with no other heavy pytest concurrently:
+
+```sh
+PYTHONPATH=src UV_PROJECT_ENVIRONMENT=/home/lee3q/work/repos/Q00/ouroboros-issue/.venv UV_NO_SYNC=1 UV_OFFLINE=1 uv run pytest tests/ -x -q
+```
+
+**1 failed, 2,463 passed, 17 skipped, 1 xfailed in 493.46s.** It stopped at
+`tests/unit/auto/test_seed_preflight.py::test_preflight_uses_actual_optional_host_environment[SHELL]`:
+the static report treats SHELL as unbound while host `sh` supplies a nonempty
+value. Both this test and `src/ouroboros/auto/seed_preflight.py` are unchanged
+from HEAD (`git diff --exit-code HEAD -- ...` passed). This attempt reproduced
+the historical failure rather than assuming it. This full attempt predates the
+last review fixes; the final 1,606-case command above covers final code. No green
+whole-project result is claimed; this host-specific unrelated failure was not
+silently patched or skipped. One Rich/ipywidgets warning was reported.
+
+Existing environment only: Python 3.13 from the issue repository venv with this
+worktree's `src` on PYTHONPATH. UV_NO_SYNC/UV_OFFLINE prevented installation.
+The build command warns that this environment differs from the configured
+Python 3.14 request; no CI/Python-3.12 or cross-version run is claimed.
+
+## Static and build checks
+
+Ruff check and format check passed for `src/ tests/` (1,782 files formatted).
+Mypy passed for 762 source files. Compileall using the offline/no-sync uv command
+passed. Module-size check against HEAD passed (761 measured modules, 23
+ratcheted modules); auto-boundary check passed (57 files). Git diff whitespace
+check passed. Exact commands appear in the attempt receipt.
+
+## Independent review and preservation
+
+A Sol design review led to deterministic plugin finalization. A separate
+`gpt-6.1-sol` reviewer, uninvolved in implementation, then found subprocess
+criteria/constraint widening and generated-prefix attribution gaps. Both were
+fixed; follow-up read-only review reported no remaining clear in-scope blocker.
+Reviewers did not independently execute tests. Broader runtime tests additionally
+caught the legacy injected-engine and bridge-echo regressions before final green.
+
+Before mutation, /proc cwd/command audit identified no separate writer in this
+worktree. Read-only event inspection found exec_a1d6e5218ab3 terminal completed
+and acceptance-finalized at 2026-11-11 17:22:26 UTC, with no active evaluator
+identified. No process was stopped, no nested auto session started, and no
+reset/clean/stash/install/configuration/push/merge/deploy operation performed.
+
+Installed published clients were not repointed to this source worktree.
+No real human scope approval, live model/bridge exercise, semantic feasibility
+proof, usability study, or final optional model/workflow selection occurred.
+Approvals in tests are synthetic. Caller tags/quotes cannot authenticate a human
+or prove semantic entailment. Nullable metadata accepts old measured Seeds and
+preserves their defaults; older external consumers requiring a numeric score
+need nullable-aware handling for new unmeasured Seeds. CLI/PM/auto/fallback and
+unsupported custom engines are not claimed migrated.
+
+---
+
+## Historical verification record (before this attempt)
+
 # Evidence readiness: deterministic verification record
 
 This record covers the opt-in MCP path in `docs/guides/evidence-readiness.md`.

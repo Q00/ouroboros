@@ -438,7 +438,7 @@ def build_promoted_reference_seed(
     state: InterviewState,
     distillation: RequirementDistillation,
     *,
-    ambiguity_score: float,
+    ambiguity_score: float | None,
     gate_forced: bool | None = None,
 ) -> Seed:
     """Build a Seed without exposing reference-aware sessions to LLM extraction.

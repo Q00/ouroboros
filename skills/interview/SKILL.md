@@ -28,7 +28,7 @@ Socratic interview that turns a vague request into the goals, constraints, and a
 ## Non-Skippable Gates
 
 - Refine gate on free-text answers that carry scope, constraints, or decisions (step 4).
-- A visible ambiguity ledger in the main session (step 6).
+- A visible readiness and unresolved-decisions ledger in the main session (step 6).
 - MCP seed-ready (`meta.seed_ready=true`) is permission to run the Seed-ready Acceptance Guard (step 8), not completion.
 - Restate gate and explicit user approval before suggesting or running seed generation (step 9).
 
@@ -81,11 +81,11 @@ conversation unless the user supplies it again.
 
 MCP generates the questions and keeps state; the legacy path also scores ambiguity. It cannot read code, browse, or call tools. You (the main session) answer what code or research can answer and route to the user only what needs human judgment: goals, acceptance criteria, business logic, preferences. You never decide for the user; auto-confirm is for facts only.
 
-### Optional evidence-based closure
+### Default evidence-based closure for new MCP interviews
 
-When the user chooses the experimental evidence-based flow, follow
+For new MCP interviews, follow
 `../../docs/guides/evidence-readiness.md` for the MCP assessment and closure
-calls. Legacy sessions remain unchanged until explicit opt-in; a session with
+calls. New sessions persist the evidence policy. Existing saved legacy sessions remain unchanged until a provisional result is presented; a session with
 a provisional result retains its evidence policy even if later options are omitted. A numeric
 score is not the readiness decision in the evidence-based path.
 
@@ -229,9 +229,9 @@ score is not the readiness decision in the evidence-based path.
 
 5. **Dialectic Rhythm Guard.** Count consecutive questions answered without direct user judgment (PATH 1a auto-confirms and accepted PATH 1b / PATH 4 confirmations). After 3, the next question MUST go to PATH 2, even if code or research could answer it. Reset the count to 0 on any direct user answer (PATH 2, PATH 3, or a correction sent as `[from-user][refined]`).
 
-6. **Ambiguity ledger.** Keep independent tracks (scope, constraints, outputs, verification) visible; do not let the interview collapse onto one subtopic.
+6. **Readiness ledger.** Keep independent tracks (scope, constraints, outputs, verification) visible; do not let the interview collapse onto one subtopic.
 
-7. **Repeat steps 2-6** until the user closes the interview (send `[from-user][refined][closure]`) or the response carries `meta.seed_ready=true`.
+7. **Repeat steps 2-6** while material decisions remain. For new MCP sessions, present the concrete V1 and obtain its exact version-bound approval before sending explicit user closure plus the evidence assessment. Follow the default evidence closure instructions above; a numerical milestone or user done alone is insufficient. Existing legacy sessions keep their closure protocol. Continue until `meta.seed_ready=true`.
 
 8. **Seed-ready Acceptance Guard.** When MCP signals seed-ready, do not relay completion. Before announcing it or suggesting `ooo seed`, run three lanes through `orchestrate_subagents` (one after another when the runtime has no parallel primitive), correlated by `context.lane_id`, each given the code, research, and brownfield context MCP did not see:
    - `closer`: apply the criteria in `seed-closer.md`, resolved like the Path B role prompt. Its verdict gates.

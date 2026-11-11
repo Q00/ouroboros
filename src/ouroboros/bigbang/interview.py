@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 import functools
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 import structlog
@@ -275,6 +275,7 @@ class InterviewState(BaseModel):
     provisional_results: list[dict[str, Any]] = Field(default_factory=list)
     provisional_responses: list[dict[str, Any]] = Field(default_factory=list)
     evidence_assessment: dict[str, Any] | None = None
+    readiness_mode: Literal["legacy", "evidence"] = "legacy"
     lateral_review_advised_milestones: list[str] = Field(default_factory=list)
     reference_cues: tuple[ReferenceCue, ...] = Field(default_factory=tuple)
     reference_resolutions: tuple[ReferenceContrastResolution, ...] = Field(default_factory=tuple)
@@ -870,7 +871,12 @@ class InterviewEngine:
         return self.state_dir / f"interview_{interview_id}.json"
 
     async def start_interview(
-        self, initial_context: str, interview_id: str | None = None, cwd: str | None = None
+        self,
+        initial_context: str,
+        interview_id: str | None = None,
+        cwd: str | None = None,
+        *,
+        readiness_mode: Literal["legacy", "evidence"] = "legacy",
     ) -> Result[InterviewState, ValidationError]:
         """Start a new interview session.
 
@@ -895,6 +901,7 @@ class InterviewEngine:
         state = InterviewState(
             interview_id=interview_id,
             initial_context=initial_context,
+            readiness_mode=readiness_mode,
         )
 
         # Auto-detect brownfield projects from CWD.
@@ -1305,7 +1312,9 @@ class InterviewEngine:
                     file_path=str(file_path),
                 )
 
-            if not durability_confirmed and state.provisional_results:
+            if not durability_confirmed and (
+                state.provisional_results or state.readiness_mode == "evidence"
+            ):
                 return Result.err(
                     ValidationError("Provisional result persistence durability unconfirmed")
                 )

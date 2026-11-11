@@ -5,8 +5,9 @@ from ouroboros.bigbang.provisional_result import present_result
 
 def proposal(quote="Create a report."):
     return {
-        "picture": "Report example: Category | Total\nFood | 10\nTotal | 10",
+        "picture": "Report example: Category | Total\nFood | 10\nTotal | 10\nThe report includes a totals table.",
         "user_statements": [quote],
+        "acceptance_criteria": [],
         "model_assumptions": ["A textual table is a sufficient first representation."],
         "unresolved": [],
         "feasibility_basis": "Totals can be calculated from supplied records; actual input access is not verified.",

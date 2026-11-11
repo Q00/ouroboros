@@ -81,7 +81,7 @@ def handle_session_context_seed(
         "Seed Generated Successfully (interview-less)\n"
         "============================================\n"
         f"Seed ID: {seed.metadata.seed_id}\n"
-        f"Ambiguity Score: {seed.metadata.ambiguity_score:.2f} "
+        f"Ambiguity Score: {seed.metadata.ambiguity_score} "
         "(conservative ceiling — gate was structural, not scored)\n"
         f"Goal: {seed.goal}\n\n"
         "--- Seed YAML ---\n"

@@ -1631,53 +1631,35 @@ class SeedGenerator:
     async def generate(
         self,
         state: InterviewState,
-        ambiguity_score: AmbiguityScore,
+        ambiguity_score: AmbiguityScore | None,
         parent_seed: Seed | None = None,
         reflect_output: Any | None = None,
         *,
         force: bool = False,
         evidence_readiness: Any | None = None,
     ) -> Result[Seed, ValidationError | ProviderError]:
-        """Generate an immutable Seed from interview state or reflect output.
+        """Generate a Seed under legacy numeric or confirmed evidence policy.
 
-        Two modes:
-        - Gen 1 (reflect_output=None): Extract from interview, gate on ambiguity
-          or on the opt-in evidence readiness assessment.
-        - Gen 2+ (reflect_output provided): Use refined ACs and ontology mutations
-          from ReflectEngine. Skip ambiguity gating.
-
-        When ``force=True``, the ambiguity threshold gate is bypassed but every
-        other validation (initial-context summary, extraction, build) still runs.
-        The real ``ambiguity_score.overall_score`` is recorded in metadata so
-        forced seeds carry truthful provenance.
-
-        Args:
-            state: Completed interview state.
-            ambiguity_score: The ambiguity score for the interview.
-            parent_seed: Optional parent seed for evolutionary lineage.
-            reflect_output: Optional ReflectOutput for Gen 2+ evolution.
-            force: When True, bypass the ambiguity threshold gate. The real
-                score is still stamped into ``SeedMetadata.ambiguity_score``.
-                Defaults to False (gate enforced).
-            evidence_readiness: Optional assessment rechecked against the current
-                transcript. A failed assessment cannot be bypassed with force.
-
-        Returns:
-            Result containing the generated Seed or error.
+        Gen 2+ uses reflect output and the parent Seed. Gen 1 preserves all
+        summary and promotion safeguards. Force bypasses only the numeric
+        threshold; missing measurements require completed evidence readiness.
+        Metadata retains the measured score or explicit None, never a guess.
         """
         # Gen 2+ path: use reflect output directly
         if reflect_output is not None and parent_seed is not None:
             return self.generate_from_reflect(parent_seed, reflect_output)
 
+        measured_score = ambiguity_score.overall_score if ambiguity_score is not None else None
         log.info(
             "seed.generation.started",
             interview_id=state.interview_id,
-            ambiguity_score=ambiguity_score.overall_score,
+            ambiguity_score=measured_score,
         )
 
-        # The opt-in rubric is re-evaluated against the current transcript;
+        # The evidence rubric is re-evaluated against the current transcript;
         # neither force nor an old completion flag can make a failed rubric pass.
-        if state.provisional_results and evidence_readiness is None:
+        evidence_required = state.readiness_mode == "evidence" or bool(state.provisional_results)
+        if evidence_required and evidence_readiness is None:
             evidence_readiness = state.evidence_assessment or {}
         if evidence_readiness is not None:
             from ouroboros.bigbang.evidence_readiness import assess_readiness
@@ -1691,6 +1673,22 @@ class SeedGenerator:
                         details=assessment,
                     )
                 )
+            if not state.is_complete:
+                return Result.err(
+                    ValidationError(
+                        "Complete the interview using the evidence readiness flow first",
+                        field="status",
+                        details={"interview_id": state.interview_id},
+                    )
+                )
+        elif ambiguity_score is None:
+            return Result.err(
+                ValidationError(
+                    "An ambiguity measurement is required without validated evidence readiness",
+                    field="ambiguity_score",
+                    details={"interview_id": state.interview_id},
+                )
+            )
         elif force:
             log.warning(
                 "seed.generation.ambiguity_gate_bypassed",
@@ -1745,13 +1743,30 @@ class SeedGenerator:
         state.requirement_distillation = distillation
         from ouroboros.bigbang.provisional_result import attach_approved_scope
 
+        if state.provisional_results:
+            from ouroboros.bigbang.reviewed_seed import build_reviewed_seed
+
+            try:
+                reviewed_seed = build_reviewed_seed(state, evidence_readiness)
+            except ValueError as exc:
+                return Result.err(ValidationError(str(exc), field="provisional_result"))
+            if parent_seed is not None:
+                reviewed_seed = reviewed_seed.model_copy(
+                    update={
+                        "metadata": reviewed_seed.metadata.model_copy(
+                            update={"parent_seed_id": parent_seed.metadata.seed_id}
+                        )
+                    }
+                )
+            return Result.ok(reviewed_seed)
+
         if reference_aware:
             return Result.ok(
                 attach_approved_scope(
                     build_promoted_reference_seed(
                         state,
                         distillation,
-                        ambiguity_score=ambiguity_score.overall_score,
+                        ambiguity_score=measured_score,
                         gate_forced=force,
                     ),
                     state,
@@ -1789,7 +1804,7 @@ class SeedGenerator:
 
         # Create metadata
         metadata = SeedMetadata(
-            ambiguity_score=ambiguity_score.overall_score,
+            ambiguity_score=measured_score,
             gate_forced=force,
             interview_id=state.interview_id,
             parent_seed_id=parent_seed.metadata.seed_id if parent_seed else None,

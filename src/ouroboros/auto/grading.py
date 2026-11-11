@@ -223,12 +223,16 @@ class GradeGate:
         # See #1170 R2 (2026-05-27): cli-todo terminated BLOCKED at this
         # very gate with ambiguity_score=0.467 despite ledger_only closure.
         ledger_primary_closure = closure_mode in {"ledger_only", "safe_default"}
-        if not ledger_primary_closure and not degraded and seed.metadata.ambiguity_score > 0.20:
+        if (
+            not ledger_primary_closure
+            and not degraded
+            and (seed.metadata.ambiguity_score is None or seed.metadata.ambiguity_score > 0.20)
+        ):
             blockers.append(
                 GradeFinding(
                     "high_ambiguity_score",
                     "high",
-                    f"Seed ambiguity score is too high for auto execution: {seed.metadata.ambiguity_score:.2f}",
+                    f"Seed ambiguity score is too high for auto execution: {seed.metadata.ambiguity_score}",
                     "metadata.ambiguity_score",
                     "Continue interview or repair until ambiguity_score <= 0.20.",
                 )
