@@ -1395,6 +1395,7 @@ def build_generate_seed_subagent(
     transcript: str = "",
     client_gates: tuple[str, ...] = (),
     force: bool = False,
+    evidence_readiness: dict[str, Any] | None = None,
     requirement_distillation: Any | None = None,
 ) -> SubagentPayload:
     """Build subagent payload for seed generation from interview.
@@ -1424,6 +1425,17 @@ def build_generate_seed_subagent(
             "Generate the seed even if the score exceeds 0.2; the real score "
             "is still recorded in seed metadata for provenance. Do not refuse "
             "on ambiguity grounds.\n"
+        )
+    if evidence_readiness is not None:
+        force_note += (
+            "\n## Evidence readiness\n"
+            "The server assessed the current transcript using the evidence rubric. "
+            "Do not impose a numeric ambiguity threshold. Preserve the distinction "
+            "between stated intent and inference, and do not invent approval.\n"
+            f"{_bounded_json(evidence_readiness, 12000)}\n"
+            "Preserve this exact approved scope record in the Seed constraints; "
+            "do not promote model assumptions into user statements:\n"
+            f"{json.dumps({'proposal': evidence_readiness.get('confirmed_result'), 'response': evidence_readiness.get('scope_response')}, ensure_ascii=False)}\n"
         )
 
     distillation_note = ""
@@ -1469,6 +1481,7 @@ autonomous execution."""
         "ambiguity_score": ambiguity_score,
         "client_gates": client_gates,
         "force": force,
+        "evidence_readiness": evidence_readiness,
         "requirement_distillation": distillation_payload,
     }
 

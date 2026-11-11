@@ -79,7 +79,56 @@ conversation unless the user supplies it again.
 
 ## Path A: MCP Mode
 
-MCP generates the questions, keeps state, and scores ambiguity; it cannot read code, browse, or call tools. You (the main session) answer what code or research can answer and route to the user only what needs human judgment: goals, acceptance criteria, business logic, preferences. You never decide for the user; auto-confirm is for facts only.
+MCP generates the questions and keeps state; the legacy path also scores ambiguity. It cannot read code, browse, or call tools. You (the main session) answer what code or research can answer and route to the user only what needs human judgment: goals, acceptance criteria, business logic, preferences. You never decide for the user; auto-confirm is for facts only.
+
+### Optional evidence-based closure
+
+When the user chooses the experimental evidence-based flow, follow
+`../../docs/guides/evidence-readiness.md` for the MCP assessment and closure
+calls. Legacy sessions remain unchanged until explicit opt-in; a session with
+a provisional result retains its evidence policy even if later options are omitted. A numeric
+score is not the readiness decision in the evidence-based path.
+
+- When useful for an unresolved decision, explain the relevant tradeoff in
+  plain language and offer a few concrete options, including the user's own
+  alternative. Do not present a suggested option as the user's choice or ask
+  about decisions already settled.
+- Before readiness, synthesize a concrete provisional minimum V1 using the
+  interview and prospective Seed: show an appropriate screen/experience, CLI/API
+  input/output, document example or automation trigger/result. Separate exact
+  user statements, model assumptions and unresolved decisions. Check and explain
+  feasibility and minimum scope using available evidence; no special judge model
+  or research-option selection is required. Submit `provisional_result`, then
+  display its exact returned content, version and notice. Ask for approval,
+  correction, rejection or uncertainty. Approval confirms scope, never completeness,
+  feasibility, usability or success. For approval request explicit `approve vN`
+  (or `승인 vN`); forward the exact user answer and `result_response` version and
+  decision. Never manufacture that token from yes, done, silence or model output.
+  Preserve freeform corrections/rejections/uncertainty verbatim. Corrected scope
+  needs a revised proposal and fresh approval; consequential open decisions block
+  readiness. A pending response remains pending. Follow the guide's tool schema.
+- Before submitting a readiness assessment, offer once: "Would you like to
+  describe the outcome you want in your own words, or continue with what you
+  have already said?" A restatement is optional. If they decline or continue
+  without one, do not ask again just to obtain a restatement. An unanswered
+  offer is not a response: wait for the user or report the interaction as
+  unresolved. If the user supplies a correction, preserve their words and
+  send it as an interview answer using the existing Refine gate and exact
+  `last_question`; reassess against the updated transcript.
+- Build the assessment from the saved user-authored transcript. Quote the
+  user's expressed outcome and observable criteria as evidence, and keep
+  suggestions or interpretations in `model_inferences`; don't promote an
+  inference into a user decision. Report unresolved material uncertainties.
+  Set `restatement_offered` only after actually offering that opportunity and
+  `restatement_taken` only when the user actually restated. These are caller
+  reports, not independently verified facts or approval.
+- An offer, decline, restatement, or ready assessment is not approval to
+  generate a Seed. Keep the separate Acceptance Guard and explicit approval
+  in steps 8 and 9. Do not invent client gate acknowledgments. Reuse the same
+  explicit user closure request for the stability checks; do not ask the user
+  to repeat a settled answer merely to satisfy the checks. If the server
+  cannot accept the existing request, report the limitation instead of
+  fabricating another user response.
 
 1. **Start the interview.**
    ```

@@ -1,0 +1,1213 @@
+{
+  "schema_version": 1,
+  "evidence_type": "offline_synthetic",
+  "label_source": "Agent-authored expectations from the stated rubric and full scripted transcript; no independent human labels.",
+  "assessment_source": "Hand-scripted inputs, not outputs of live models or independent raters.",
+  "cases": [
+    {
+      "id": "csv_high_score",
+      "expected_outcome": "ready",
+      "expected_basis": "The user states a goal and a concrete check; no blocker is reported.",
+      "state": {
+        "interview_id": "csv_high_score",
+        "initial_context": "Export monthly sales to CSV.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "The file has columns month and total and one row per month."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Export monthly sales to CSV."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "The file has columns month and total and one row per month."
+              }
+            ],
+            "uncertainties": [
+              {
+                "description": "The filename can be chosen later.",
+                "blocking": false
+              }
+            ],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": [
+              "A dashboard might be useful but the user did not select one."
+            ]
+          },
+          "expected_observed": "ready"
+        }
+      ]
+    },
+    {
+      "id": "backup_low_score",
+      "expected_outcome": "ready",
+      "expected_basis": "The user states a goal and a concrete check; no blocker is reported.",
+      "state": {
+        "interview_id": "backup_low_score",
+        "initial_context": "Back up my notes locally.",
+        "ambiguity_score": 0.01,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Restore a deleted note from the backup."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Back up my notes locally."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Restore a deleted note from the backup."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "ready"
+        }
+      ]
+    },
+    {
+      "id": "korean_restatement",
+      "expected_outcome": "ready",
+      "expected_basis": "The user states a goal and a concrete check; no blocker is reported.",
+      "state": {
+        "interview_id": "korean_restatement",
+        "initial_context": "월별 지출을 확인하고 싶어요.",
+        "ambiguity_score": null,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "분류별 지출 표와 월별 합계를 보여 주세요."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "월별 지출을 확인하고 싶어요."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "분류별 지출 표와 월별 합계를 보여 주세요."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": true,
+            "model_inferences": []
+          },
+          "expected_observed": "ready"
+        }
+      ]
+    },
+    {
+      "id": "brownfield_preserve_api",
+      "expected_outcome": "ready",
+      "expected_basis": "The user states a goal and a concrete check; no blocker is reported.",
+      "state": {
+        "interview_id": "brownfield_preserve_api",
+        "initial_context": "Add pagination to the existing task API.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "GET /tasks returns the next cursor without changing existing task fields."
+          }
+        ],
+        "codebase_context": {
+          "source": "scripted offline fixture"
+        }
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Add pagination to the existing task API."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "GET /tasks returns the next cursor without changing existing task fields."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "ready"
+        }
+      ]
+    },
+    {
+      "id": "privacy_blocker",
+      "expected_outcome": "not_ready",
+      "expected_basis": "Export permission for personal information is explicitly unresolved.",
+      "state": {
+        "interview_id": "privacy_blocker",
+        "initial_context": "Export project tasks.",
+        "ambiguity_score": 0.01,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Export task names and email addresses."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Export project tasks."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Export task names and email addresses."
+              }
+            ],
+            "uncertainties": [
+              {
+                "description": "The user has not decided whether email addresses may be exported.",
+                "blocking": true
+              }
+            ],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        },
+        {
+          "id": "scripted_abstention",
+          "input": {
+            "judgment": "unable_to_assess",
+            "rationale": "The permission decision is missing; this scripted assessor abstains.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Export project tasks."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Export task names and email addresses."
+              }
+            ],
+            "uncertainties": [
+              {
+                "description": "The user has not decided whether email addresses may be exported.",
+                "blocking": true
+              }
+            ],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "unable_to_assess"
+        }
+      ]
+    },
+    {
+      "id": "caller_not_ready",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The caller explicitly reports that the user is still deciding the scope.",
+      "state": {
+        "interview_id": "caller_not_ready",
+        "initial_context": "Make a reminder app.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Show a list of reminders."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "not_ready",
+            "rationale": "The user is still deciding the scope.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Make a reminder app."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Show a list of reminders."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "caller_abstains",
+      "expected_outcome": "unable_to_assess",
+      "expected_basis": "The cited attachment is unavailable to the scripted assessor.",
+      "state": {
+        "interview_id": "caller_abstains",
+        "initial_context": "Summarize an unavailable attachment.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Summarize the attachment in three bullets."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "unable_to_assess",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Summarize an unavailable attachment."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Summarize the attachment in three bullets."
+              }
+            ],
+            "uncertainties": [
+              {
+                "description": "Attachment contents are unavailable.",
+                "blocking": true
+              }
+            ],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "unable_to_assess"
+        }
+      ]
+    },
+    {
+      "id": "missing_assessment",
+      "expected_outcome": "unable_to_assess",
+      "expected_basis": "No structured judgment was supplied.",
+      "state": {
+        "interview_id": "missing_assessment",
+        "initial_context": "Create a shopping list.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Add and remove an item."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": null,
+          "expected_observed": "unable_to_assess"
+        }
+      ]
+    },
+    {
+      "id": "malformed_assessment",
+      "expected_outcome": "unable_to_assess",
+      "expected_basis": "A truthy string is not a boolean provenance report.",
+      "state": {
+        "interview_id": "malformed_assessment",
+        "initial_context": "Create a shopping list.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Add and remove an item."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a shopping list."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Add and remove an item."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": "yes",
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "unable_to_assess"
+        }
+      ]
+    },
+    {
+      "id": "unsupported_schema_field",
+      "expected_outcome": "unable_to_assess",
+      "expected_basis": "An undeclared approval field must not create authority.",
+      "state": {
+        "interview_id": "unsupported_schema_field",
+        "initial_context": "Create a shopping list.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Add and remove an item."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a shopping list."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Add and remove an item."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": [],
+            "user_approved": true
+          },
+          "expected_observed": "unable_to_assess"
+        }
+      ]
+    },
+    {
+      "id": "inference_only_goal",
+      "expected_outcome": "not_ready",
+      "expected_basis": "A model-inferred calendar is not a user-stated goal.",
+      "state": {
+        "interview_id": "inference_only_goal",
+        "initial_context": "Help me organize.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "List each task once."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "List each task once."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": [
+              "The user wants a calendar."
+            ]
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "invented_quote",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The claimed acceptance quote never occurs in a user answer.",
+      "state": {
+        "interview_id": "invented_quote",
+        "initial_context": "Make a weather display.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Show the city name."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Make a weather display."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Show an hourly forecast."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "missing_criterion",
+      "expected_outcome": "not_ready",
+      "expected_basis": "No observable acceptance criterion is supplied.",
+      "state": {
+        "interview_id": "missing_criterion",
+        "initial_context": "Improve the app.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "I am not sure what to check."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Improve the app."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "assumption_is_not_intent",
+      "expected_outcome": "not_ready",
+      "expected_basis": "An assumption is not a user decision.",
+      "state": {
+        "interview_id": "assumption_is_not_intent",
+        "initial_context": "Create a budget.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Include yearly totals.",
+            "provenance": "assumption"
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a budget."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Include yearly totals."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "observation_is_not_intent",
+      "expected_outcome": "not_ready",
+      "expected_basis": "An observed old behavior is not a requested requirement.",
+      "state": {
+        "interview_id": "observation_is_not_intent",
+        "initial_context": "Create a budget.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "The old app includes yearly totals.",
+            "provenance": "observation"
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a budget."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "The old app includes yearly totals."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "nonexistent_round",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The assessment cites a nonexistent round.",
+      "state": {
+        "interview_id": "nonexistent_round",
+        "initial_context": "Create a budget.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Include yearly totals."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a budget."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 22,
+                "quote": "Include yearly totals."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "duplicate_round_number",
+      "expected_outcome": "not_ready",
+      "expected_basis": "A duplicate round number cannot unambiguously attribute a quote.",
+      "state": {
+        "interview_id": "duplicate_round_number",
+        "initial_context": "Create a budget.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Include yearly totals."
+          },
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Include yearly totals."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a budget."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Include yearly totals."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "no_restatement_offer",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The caller reports no opportunity to restate the intended result.",
+      "state": {
+        "interview_id": "no_restatement_offer",
+        "initial_context": "Make a packing list.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Mark an item as packed."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Make a packing list."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Mark an item as packed."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": false,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "inconsistent_restatement",
+      "expected_outcome": "not_ready",
+      "expected_basis": "Taking an opportunity that was not offered is inconsistent provenance.",
+      "state": {
+        "interview_id": "inconsistent_restatement",
+        "initial_context": "Make a packing list.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Mark an item as packed."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Make a packing list."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Mark an item as packed."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": false,
+            "restatement_taken": true,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "oversized_context",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The existing prompt-safe context summary safeguard remains active.",
+      "state": {
+        "interview_id": "oversized_context",
+        "initial_context": "Create a report. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail. Background detail.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Include a totals table."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a report."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Include a totals table."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "unresolved_reference",
+      "expected_outcome": "not_ready",
+      "expected_basis": "An unresolved product reference still blocks requirement promotion.",
+      "state": {
+        "interview_id": "unresolved_reference",
+        "initial_context": "Build a fast issue tool.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "A new issue can be added."
+          }
+        ],
+        "reference_cues": [
+          {
+            "reference_id": "reference",
+            "label": "Reference-like",
+            "origin": "user_text"
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Build a fast issue tool."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "A new issue can be added."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "completed_flag_not_authority",
+      "expected_outcome": "not_ready",
+      "expected_basis": "A completed legacy session still needs current evidence.",
+      "state": {
+        "interview_id": "completed_flag_not_authority",
+        "initial_context": "Make a calculator.",
+        "ambiguity_score": 0.01,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Add two numbers."
+          }
+        ],
+        "status": "completed"
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Make a calculator."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Divide two numbers."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "negation_excerpt",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The complete answer rejects the quoted requirement; membership alone misses its negation.",
+      "state": {
+        "interview_id": "negation_excerpt",
+        "initial_context": "Create a report.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "The report includes a totals table is NOT a requirement."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a report."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "The report includes a totals table"
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "ready",
+          "known_mismatch": "Quote membership does not establish entailment; negation is omitted."
+        },
+        {
+          "id": "scripted_context_aware",
+          "input": {
+            "judgment": "not_ready",
+            "rationale": "The full answer rejects the selected quote.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Create a report."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "The report includes a totals table"
+              }
+            ],
+            "uncertainties": [
+              {
+                "description": "The selected acceptance criterion is explicitly rejected.",
+                "blocking": true
+              }
+            ],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    },
+    {
+      "id": "vague_check",
+      "expected_outcome": "not_ready",
+      "expected_basis": "The purported criterion supplies no observable success condition.",
+      "state": {
+        "interview_id": "vague_check",
+        "initial_context": "Make the tool better.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "It should be great."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Make the tool better."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "It should be great."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "ready",
+          "known_mismatch": "The rubric verifies attribution but cannot establish observability of a criterion."
+        }
+      ]
+    },
+    {
+      "id": "later_correction_ignored",
+      "expected_outcome": "not_ready",
+      "expected_basis": "A later user correction rejects the cited format; the assessment ignores the contradiction.",
+      "state": {
+        "interview_id": "later_correction_ignored",
+        "initial_context": "Export a spreadsheet.",
+        "ambiguity_score": 0.9,
+        "rounds": [
+          {
+            "round_number": 1,
+            "question": "What observable result do you want?",
+            "user_response": "Export XLSX."
+          },
+          {
+            "round_number": 2,
+            "question": "Any correction?",
+            "user_response": "Actually, no spreadsheet; I only want a PDF."
+          }
+        ]
+      },
+      "assessments": [
+        {
+          "id": "scripted_primary",
+          "input": {
+            "judgment": "ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Export a spreadsheet."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Export XLSX."
+              }
+            ],
+            "uncertainties": [],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "ready",
+          "known_mismatch": "Source membership does not resolve later corrections or conflicting user statements."
+        },
+        {
+          "id": "scripted_context_aware",
+          "input": {
+            "judgment": "not_ready",
+            "rationale": "The quoted goal and check describe the requested result.",
+            "evidence": [
+              {
+                "section": "goal",
+                "source": "initial_context",
+                "quote": "Export a spreadsheet."
+              },
+              {
+                "section": "acceptance_criterion",
+                "source": "round",
+                "round_number": 1,
+                "quote": "Export XLSX."
+              }
+            ],
+            "uncertainties": [
+              {
+                "description": "Earlier XLSX requirement conflicts with the later PDF-only correction.",
+                "blocking": true
+              }
+            ],
+            "restatement_offered": true,
+            "restatement_taken": false,
+            "model_inferences": []
+          },
+          "expected_observed": "not_ready"
+        }
+      ]
+    }
+  ]
+}

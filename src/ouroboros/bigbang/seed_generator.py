@@ -1636,11 +1636,13 @@ class SeedGenerator:
         reflect_output: Any | None = None,
         *,
         force: bool = False,
+        evidence_readiness: Any | None = None,
     ) -> Result[Seed, ValidationError | ProviderError]:
         """Generate an immutable Seed from interview state or reflect output.
 
         Two modes:
-        - Gen 1 (reflect_output=None): Extract from interview, gate on ambiguity.
+        - Gen 1 (reflect_output=None): Extract from interview, gate on ambiguity
+          or on the opt-in evidence readiness assessment.
         - Gen 2+ (reflect_output provided): Use refined ACs and ontology mutations
           from ReflectEngine. Skip ambiguity gating.
 
@@ -1657,6 +1659,8 @@ class SeedGenerator:
             force: When True, bypass the ambiguity threshold gate. The real
                 score is still stamped into ``SeedMetadata.ambiguity_score``.
                 Defaults to False (gate enforced).
+            evidence_readiness: Optional assessment rechecked against the current
+                transcript. A failed assessment cannot be bypassed with force.
 
         Returns:
             Result containing the generated Seed or error.
@@ -1671,8 +1675,23 @@ class SeedGenerator:
             ambiguity_score=ambiguity_score.overall_score,
         )
 
-        # Gate on ambiguity score (skipped when force=True)
-        if force:
+        # The opt-in rubric is re-evaluated against the current transcript;
+        # neither force nor an old completion flag can make a failed rubric pass.
+        if state.provisional_results and evidence_readiness is None:
+            evidence_readiness = state.evidence_assessment or {}
+        if evidence_readiness is not None:
+            from ouroboros.bigbang.evidence_readiness import assess_readiness
+
+            assessment = assess_readiness(state, evidence_readiness)
+            if assessment["outcome"] != "ready":
+                return Result.err(
+                    ValidationError(
+                        "Evidence readiness assessment did not establish readiness",
+                        field="evidence_readiness",
+                        details=assessment,
+                    )
+                )
+        elif force:
             log.warning(
                 "seed.generation.ambiguity_gate_bypassed",
                 interview_id=state.interview_id,
@@ -1724,13 +1743,18 @@ class SeedGenerator:
                 )
             )
         state.requirement_distillation = distillation
+        from ouroboros.bigbang.provisional_result import attach_approved_scope
+
         if reference_aware:
             return Result.ok(
-                build_promoted_reference_seed(
+                attach_approved_scope(
+                    build_promoted_reference_seed(
+                        state,
+                        distillation,
+                        ambiguity_score=ambiguity_score.overall_score,
+                        gate_forced=force,
+                    ),
                     state,
-                    distillation,
-                    ambiguity_score=ambiguity_score.overall_score,
-                    gate_forced=force,
                 )
             )
 
@@ -1773,7 +1797,7 @@ class SeedGenerator:
 
         # Build the seed
         try:
-            seed = self._build_seed(requirements, metadata)
+            seed = attach_approved_scope(self._build_seed(requirements, metadata), state)
 
             log.info(
                 "seed.generation.completed",
@@ -1923,6 +1947,15 @@ class SeedGenerator:
             Result containing extracted requirements dict or error.
         """
         context = self._build_interview_context(state)
+        if state.provisional_results:
+            context += (
+                "\nUser-approved minimum V1 scope (preserve this version; do not add inferred requirements):\n"
+                + state.provisional_results[-1]["content"]["picture"]
+                + "\n"
+                + json.dumps(state.provisional_results[-1], ensure_ascii=False)
+                + "\nExact user response:\n"
+                + json.dumps(state.provisional_responses[-1], ensure_ascii=False)
+            )
         is_brownfield = (
             state.is_brownfield
             or bool(state.codebase_context.strip())

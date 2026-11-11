@@ -12,7 +12,7 @@ import functools
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 import structlog
 
 from ouroboros.bigbang.answer_provenance import (
@@ -20,6 +20,7 @@ from ouroboros.bigbang.answer_provenance import (
     AnswerProvenance,
     classify_answer_provenance,
 )
+from ouroboros.bigbang.provisional_persistence import ensure_review_revision
 from ouroboros.config import get_llm_model_for_role
 from ouroboros.core.errors import ProviderError, ValidationError
 from ouroboros.core.file_lock import file_lock as _file_lock
@@ -268,6 +269,12 @@ class InterviewState(BaseModel):
     ambiguity_score: float | None = Field(default=None, ge=0.0, le=1.0)
     ambiguity_breakdown: dict[str, Any] | None = None
     completion_candidate_streak: int = Field(default=0, ge=0)
+    evidence_completion_fingerprint: str | None = None
+    evidence_completion_streak: int = Field(default=0, ge=0)
+    _loaded_content: str | None = PrivateAttr(default=None)
+    provisional_results: list[dict[str, Any]] = Field(default_factory=list)
+    provisional_responses: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_assessment: dict[str, Any] | None = None
     lateral_review_advised_milestones: list[str] = Field(default_factory=list)
     reference_cues: tuple[ReferenceCue, ...] = Field(default_factory=tuple)
     reference_resolutions: tuple[ReferenceContrastResolution, ...] = Field(default_factory=tuple)
@@ -1286,6 +1293,7 @@ class InterviewEngine:
 
             def _sync_write() -> bool:
                 with _file_lock(file_path, exclusive=True):
+                    ensure_review_revision(file_path, state)
                     return write_owner_only(file_path, content)
 
             durability_confirmed = await asyncio.to_thread(_sync_write)
@@ -1297,6 +1305,11 @@ class InterviewEngine:
                     file_path=str(file_path),
                 )
 
+            if not durability_confirmed and state.provisional_results:
+                return Result.err(
+                    ValidationError("Provisional result persistence durability unconfirmed")
+                )
+            state._loaded_content = content
             log.info(
                 "interview.state_saved",
                 interview_id=state.interview_id,
@@ -1350,6 +1363,7 @@ class InterviewEngine:
             content = await asyncio.to_thread(_sync_read)
 
             state = InterviewState.model_validate_json(content)
+            state._loaded_content = content
             state.discard_stale_requirement_distillation()
 
             log.info(

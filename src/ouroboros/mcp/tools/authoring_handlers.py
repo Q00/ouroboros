@@ -42,6 +42,8 @@ from ouroboros.bigbang.interview import (
     InterviewState,
     InterviewStatus,
 )
+from ouroboros.bigbang.provisional_persistence import ensure_review_revision
+from ouroboros.bigbang.provisional_result import attach_approved_scope, legacy_metadata_score
 from ouroboros.bigbang.requirement_distillation import (
     build_promoted_reference_seed,
     build_requirement_distillation,
@@ -52,6 +54,7 @@ from ouroboros.bigbang.seed_generator import SeedGenerator
 from ouroboros.bigbang.turn_planner import InterviewTurnPlanner
 from ouroboros.config import get_llm_backend_for_role, get_llm_model_for_role
 from ouroboros.core.errors import ValidationError
+from ouroboros.core.file_lock import file_lock
 from ouroboros.core.initial_context import resolve_initial_context_input
 from ouroboros.core.owner_only import secure_directory, write_owner_only
 from ouroboros.core.types import Result
@@ -74,6 +77,16 @@ from ouroboros.mcp.tools.interview_calibration import (
     _ask_next_question,
     handle_interview_calibration_turn,
     interview_calibration_parameters,
+)
+from ouroboros.mcp.tools.interview_completion_signal import (
+    _is_interview_completion_signal,
+    _is_safe_default_synthesis_completion,
+)
+from ouroboros.mcp.tools.provisional_result import (
+    provisional_result_parameters,
+    route_provisional_result,
+    seed_persistence_error,
+    session_policy,
 )
 from ouroboros.mcp.tools.question_advisory import (
     build_question_advisory_request,
@@ -202,34 +215,6 @@ def _client_gate_warning_text(gate_status: dict[str, Any]) -> str:
     return f"Client Gate Warning: {warning} Missing: {missing_display}.\n\n"
 
 
-_INTERVIEW_COMPLETION_SIGNALS = {
-    "done",
-    "complete",
-    "stop",
-    "enough",
-    "generate seed",
-    "create seed",
-    "seed",
-}
-
-_INTERVIEW_COMPLETION_PHRASES = (
-    "close the interview",
-    "close interview",
-    "close now",
-    "mark the interview complete",
-    "mark interview complete",
-    "generate the seed",
-    "create the seed",
-    "seed generation",
-    "ready for seed generation",
-    "hand off for seed generation",
-    "no remaining ambiguity",
-    "no ambiguity remains",
-    "no ambiguity left",
-)
-_INTERVIEW_STRUCTURED_COMPLETION_PREFIX = "[from-user][refined][closure]"
-
-
 def _interview_allowed_tools(runtime_backend: str | None) -> list[str] | None:
     """Return the policy-derived read-only tool envelope for interviews."""
     effective_backend = resolve_llm_backend(runtime_backend)
@@ -249,16 +234,6 @@ def _handler_llm_backend(configured_backend: str | None, role: str) -> str:
     return get_llm_backend_for_role(role, explicit_backend=configured_backend)
 
 
-_INTERVIEW_COMPLETION_NEGATIONS = (
-    "not done",
-    "not complete",
-    "not enough",
-    "not ready",
-    "do not close",
-    "dont close",
-    "don't close",
-)
-
 _INTERVIEW_LATERAL_REVIEW_PROSE_FALLBACK_INSTRUCTION = (
     "Follow skills/interview/SKILL.md milestone lateral-review dispatch: "
     "call ouroboros_lateral_think with meta.lateral_review_tool_args when "
@@ -270,85 +245,6 @@ _INTERVIEW_LATERAL_REVIEW_PROSE_FALLBACK_INSTRUCTION = (
     "tooling is unavailable, continue the interview and say the review could "
     "not be run."
 )
-
-
-def _normalize_interview_answer(answer: str) -> str:
-    """Normalize interview answers for lightweight intent matching."""
-    return " ".join(re.findall(r"[a-z0-9']+", answer.lower()))
-
-
-def _is_safe_default_synthesis_completion(answer: str | None) -> bool:
-    """Return True for the auto driver's auditable safe-default close signal."""
-    return bool(
-        answer is not None
-        and answer.lstrip().lower().startswith("[from-auto][safe-default-synthesis]")
-    )
-
-
-def _is_interview_completion_signal(answer: str | None) -> bool:
-    """Return True when the answer explicitly asks to end the interview.
-
-    Only ``[from-user]`` and prefix-less answers represent human intent to close.
-    The one deterministic non-human exception is the auto driver's
-    ``[from-auto][safe-default-synthesis]`` payload, which is emitted only after
-    the driver has already accepted auditable safe defaults for the remaining
-    required gaps and must close the persisted interview in the same turn.
-
-    The auto driver's ordinary ``_feature_acceptance_answer`` echoes the LLM question into
-    its answer text, which can accidentally include phrases like "no remaining
-    ambiguity" and trip the shortfall branch. Gate the heuristic by prefix so
-    ``[from-auto]`` / ``[from-code]`` / ``[from-research]`` answers — which carry
-    facts or auto-generated fillers, not user intent — never enter completion.
-
-    If a new ``[from-<source>]`` prefix is introduced in
-    ``skills/interview/SKILL.md`` (or the LLM-facing prompt at
-    ``bigbang/interview.py``), audit whether that source represents direct human
-    intent and update the guard below — otherwise it is silently default-denied,
-    which is safe (the user can still close with a prefix-less ``"done"``) but
-    may surprise callers.
-    """
-    if answer is None:
-        return False
-
-    stripped = answer.lstrip().lower()
-    # Auto-generated answers normally must not express user intent to close, but
-    # the safe-default finalizer is the one deterministic exception: the auto
-    # driver has already decided the remaining required gaps are conservative
-    # defaults and now needs the persisted interview session to close in the
-    # same turn that records those defaults.  Keep this allowance tied to the
-    # explicit synthesis tag so ordinary ``[from-auto]`` answers remain guarded.
-    allow_auto_safe_default_completion = _is_safe_default_synthesis_completion(answer)
-    if (
-        stripped.startswith("[from-")
-        and not stripped.startswith("[from-user]")
-        and not allow_auto_safe_default_completion
-    ):
-        return False
-
-    if stripped.startswith(_INTERVIEW_STRUCTURED_COMPLETION_PREFIX):
-        return True
-
-    normalized = _normalize_interview_answer(answer)
-    if not normalized:
-        return False
-
-    if normalized in _INTERVIEW_COMPLETION_SIGNALS:
-        return True
-
-    if any(phrase in normalized for phrase in _INTERVIEW_COMPLETION_NEGATIONS):
-        return False
-
-    if any(phrase in normalized for phrase in _INTERVIEW_COMPLETION_PHRASES):
-        return True
-
-    tokens = set(normalized.split())
-    if {"close", "interview"} <= tokens:
-        return True
-    if "seed" in tokens and tokens.intersection({"generate", "create", "ready"}):
-        return True
-    if "ambiguity" in tokens and "no" in tokens and tokens.intersection({"remaining", "left"}):
-        return True
-    return normalized.endswith(" done") or normalized == "done"
 
 
 def _count_answered_rounds(state: InterviewState) -> int:
@@ -1058,7 +954,9 @@ async def _plugin_save_state(state_dir: Path, state: InterviewState) -> Result[P
             # does, so it uses the same owner-only writer. This fourth site was
             # still on write_text and produced 0644 under a 022 umask.
             secure_directory(file_path.parent)
-            return write_owner_only(file_path, content)
+            with file_lock(file_path, exclusive=True):
+                ensure_review_revision(file_path, state)
+                return write_owner_only(file_path, content)
 
         durability_confirmed = await asyncio.to_thread(_sync_write)
         if not durability_confirmed:
@@ -1069,6 +967,9 @@ async def _plugin_save_state(state_dir: Path, state: InterviewState) -> Result[P
                 interview_id=state.interview_id,
                 file_path=str(file_path),
             )
+        if not durability_confirmed and state.provisional_results:
+            return Result.err("Provisional result persistence durability unconfirmed")
+        state._loaded_content = content
         return Result.ok(file_path)
     except (OSError, ValueError) as e:
         return Result.err(f"Failed to save interview state: {e}")
@@ -1089,6 +990,7 @@ async def _plugin_load_state(state_dir: Path, interview_id: str) -> Result[Inter
 
         content = await asyncio.to_thread(_sync_read)
         state = InterviewState.model_validate_json(content)
+        state._loaded_content = content
         state.discard_stale_requirement_distillation()
         return Result.ok(state)
     except (OSError, ValueError) as e:
@@ -1173,7 +1075,8 @@ class GenerateSeedHandler:
                 "incomplete submission returns gap questions, not a block). Offer "
                 "that proactively once goal, constraints, and success criteria are "
                 "settled; a Seed is useful even without running it. Interview "
-                "path requires ambiguity_score <= 0.2 unless force=true."
+                "The legacy interview path uses an ambiguity threshold unless force=true; the opt-in "
+                "evidence_readiness path uses transcript-grounded evidence instead."
             ),
             parameters=(
                 MCPToolParameter(
@@ -1226,6 +1129,16 @@ class GenerateSeedHandler:
                         "opt-in: the real score is still recorded in seed metadata for "
                         "provenance, and the bypass is emitted to the audit log. "
                         "Defaults to false."
+                    ),
+                    required=False,
+                ),
+                MCPToolParameter(
+                    name="evidence_readiness",
+                    type=ToolInputType.OBJECT,
+                    description=(
+                        "Opt in to transcript-grounded readiness. Supply judgment, rationale, "
+                        "evidence, uncertainties, restatement_offered and restatement_taken. "
+                        "The server rechecks evidence and safety safeguards against the session."
                     ),
                     required=False,
                 ),
@@ -1302,12 +1215,44 @@ class GenerateSeedHandler:
                     )
                 )
             interview_state = load_result.value
+            arguments = session_policy(arguments, interview_state)
+
+            if "evidence_readiness" in arguments:
+                from ouroboros.bigbang.evidence_readiness import assess_readiness
+
+                assessment = assess_readiness(interview_state, arguments["evidence_readiness"])
+                if assessment["outcome"] != "ready":
+                    return Result.err(
+                        MCPToolError(
+                            "Evidence readiness assessment did not establish readiness",
+                            tool_name="ouroboros_generate_seed",
+                            details=assessment,
+                        )
+                    )
+                if not interview_state.is_complete:
+                    return Result.err(
+                        MCPToolError(
+                            "Complete the interview using the evidence readiness flow first.",
+                            tool_name="ouroboros_generate_seed",
+                        )
+                    )
 
             # Determine best available ambiguity score for the gate.
             _THRESHOLD = 0.2
             effective_score = ambiguity_score_value  # caller-supplied
             if effective_score is None:
                 effective_score = interview_state.ambiguity_score  # persisted
+            if "evidence_readiness" in arguments and legacy_metadata_score(interview_state) is None:
+                return Result.err(
+                    MCPToolError(
+                        "Cannot populate legacy Seed score metadata: the session has no stored score. "
+                        "Readiness has not been rejected on that score.",
+                        tool_name="ouroboros_generate_seed",
+                        details=assessment,
+                    )
+                )
+            if "evidence_readiness" in arguments:
+                effective_score = legacy_metadata_score(interview_state)
 
             # force=True intentionally bypasses BOTH the ambiguity threshold
             # AND the "no score / no answered rounds" completeness guard for
@@ -1316,7 +1261,11 @@ class GenerateSeedHandler:
             # forwards the same flag past the same guards. The real ambiguity
             # score is still recorded in seed metadata for provenance and the
             # bypass is emitted to the audit log.
-            if not interview_state.is_complete and not force:
+            if (
+                not interview_state.is_complete
+                and not force
+                and "evidence_readiness" not in arguments
+            ):
                 answered_rounds = [r for r in interview_state.rounds if r.user_response is not None]
                 if effective_score is not None:
                     # Have a score — enforce threshold
@@ -1363,6 +1312,8 @@ class GenerateSeedHandler:
             interview_state.requirement_distillation = distillation
             cache_save_result = await _plugin_save_state(state_dir, interview_state)
             if cache_save_result.is_err:
+                if interview_state.provisional_results:
+                    return seed_persistence_error(cache_save_result.error)
                 log.warning(
                     "mcp.tool.generate_seed.persist_distillation_failed",
                     session_id=session_id,
@@ -1376,6 +1327,7 @@ class GenerateSeedHandler:
                     ambiguity_score=float(effective_score if effective_score is not None else 0.15),
                     gate_forced=force,
                 )
+                reference_seed = attach_approved_scope(reference_seed, interview_state)
                 seed_yaml = yaml.dump(
                     reference_seed.to_dict(),
                     default_flow_style=False,
@@ -1414,6 +1366,7 @@ class GenerateSeedHandler:
                 transcript=transcript,
                 client_gates=client_gate_status["accepted_client_gates"],
                 force=force,
+                evidence_readiness=(assessment if "evidence_readiness" in arguments else None),
                 requirement_distillation=(distillation if interview_state.reference_cues else None),
             )
             return await dispatch_plugin_terminal(
@@ -1463,6 +1416,27 @@ class GenerateSeedHandler:
                 )
 
             state: InterviewState = state_result.value
+            arguments = session_policy(arguments, state)
+
+            if "evidence_readiness" in arguments:
+                from ouroboros.bigbang.evidence_readiness import assess_readiness
+
+                assessment = assess_readiness(state, arguments["evidence_readiness"])
+                if assessment["outcome"] != "ready":
+                    return Result.err(
+                        MCPToolError(
+                            "Evidence readiness assessment did not establish readiness",
+                            tool_name="ouroboros_generate_seed",
+                            details=assessment,
+                        )
+                    )
+                if not state.is_complete:
+                    return Result.err(
+                        MCPToolError(
+                            "Complete the interview using the evidence readiness flow first.",
+                            tool_name="ouroboros_generate_seed",
+                        )
+                    )
 
             # Always use a trusted ambiguity score: persisted snapshot or
             # freshly computed.  The caller-supplied ``ambiguity_score``
@@ -1477,6 +1451,9 @@ class GenerateSeedHandler:
                 )
 
             ambiguity_score = self._load_stored_ambiguity_score(state)
+            historical_score = legacy_metadata_score(state) if state.provisional_results else None
+            if ambiguity_score is None and historical_score is not None:
+                ambiguity_score = self._build_ambiguity_score_from_value(historical_score)
             if ambiguity_score is None:
                 scorer = AmbiguityScorer(
                     llm_adapter=llm_adapter,
@@ -1498,6 +1475,8 @@ class GenerateSeedHandler:
                 )
                 save_result = await interview_engine.save_state(state)
                 if save_result.is_err:
+                    if state.provisional_results:
+                        return seed_persistence_error(save_result.error)
                     log.warning(
                         "mcp.tool.generate_seed.persist_ambiguity_failed",
                         session_id=session_id,
@@ -1513,7 +1492,15 @@ class GenerateSeedHandler:
             # Generate seed; force bypasses the ambiguity threshold gate inside
             # SeedGenerator.generate while still stamping the real score into
             # SeedMetadata for provenance.
-            seed_result = await generator.generate(state, ambiguity_score, force=force)
+            if "evidence_readiness" in arguments:
+                seed_result = await generator.generate(
+                    state,
+                    ambiguity_score,
+                    force=force,
+                    evidence_readiness=arguments["evidence_readiness"],
+                )
+            else:
+                seed_result = await generator.generate(state, ambiguity_score, force=force)
 
             if seed_result.is_err:
                 error = seed_result.error
@@ -2027,6 +2014,13 @@ class InterviewHandler:
                     ),
                     required=False,
                 ),
+                *provisional_result_parameters(),
+                MCPToolParameter(
+                    name="evidence_readiness",
+                    type=ToolInputType.OBJECT,
+                    description="Opt-in evidence assessment to accompany an explicit done request.",
+                    required=False,
+                ),
                 MCPToolParameter(
                     name="interview_id",
                     type=ToolInputType.STRING,
@@ -2169,6 +2163,26 @@ class InterviewHandler:
                 calibration_input.strip(),
                 session_id=session_id,
             )
+
+        review_result = await route_provisional_result(self, arguments, action=action)
+        if review_result is not None:
+            return review_result
+
+        if "evidence_readiness" in arguments:
+            if (
+                action != "answer"
+                or not _is_interview_completion_signal(answer)
+                or _is_safe_default_synthesis_completion(answer)
+            ):
+                return Result.err(
+                    MCPToolError(
+                        "Evidence readiness is supported only with an explicit done answer.",
+                        tool_name="ouroboros_interview",
+                    )
+                )
+            from ouroboros.mcp.tools.evidence_completion import complete_with_evidence
+
+            return await complete_with_evidence(self, arguments)
 
         # --- Subagent dispatch: gate on runtime + opencode_mode ---
         if should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode):

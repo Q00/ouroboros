@@ -1,0 +1,27 @@
+# Interview readiness continuation snapshot
+
+- Goal: concrete provisional minimum V1 + exact version-bound user response + evidence-based Seed readiness, without invented consent or a new numeric cutoff.
+- Constraints: preserve prior partial/untracked work; no reset/clean/stash/deletion/install/push/PR/merge/deploy/config changes. No processes stopped; single heavy pytest suite.
+- Host/path: ourolabs (Omarchy), existing isolated Ralph worktree recorded in provenance; no worktree created/removed.
+- Branch/HEAD: ooo/ralph-c8e0e5eba08a6280b0f4049fe8840e / 2730afe3bea6a171f7de156dc5269fb08c889f10.
+- Merge base: locally recorded origin/main 592c667f076c3dad7ef68d7844e91480d80135d0. No claim of a fresh remote ref check in this execution.
+- Writer/resource audit: /proc cwd/cmdline before edits found current Codex exec 1899948 and its tools, no distinct prior writer; co status ~7GiB available and 1.7GiB /tmp used. No previous worker interrupted.
+- Prior design/verification/provenance and sibling prototype code/tests read in place; no sibling modifications. Existing valuable files retained; unchanged provenance, completion guard and cases fixture hashes revalidated.
+- Environment: historical venv import mcp fails (reproduced); existing /home/lee3q/work/repos/Q00/ouroboros-issue/.venv Python 3.13 has pytest/mcp/LiteLLM. PYTHONPATH=src resolves this worktree; no dependency sync/install.
+- Implemented: typed proposal content, source-attributed user statements, assumptions, consequential unknowns, concrete picture, feasibility/minimum-scope basis; exact content/version/hash/transcript and response history.
+- Responses: explicit approve vN or 승인 vN; freeform correction/reject/unknown persisted; corrections enter transcript and require new synthesis/approval. Missing/stale/malformed/nonhuman evidence never supplies consent.
+- Integrated: sticky session policy across resume/closure and both MCP Seed modes, domain generation, reference-aware shortcuts, generator/subagent input, exact approved scope in Seed constraints. Existing safeguards/client gates retained.
+- Metadata: actual historical numeric snapshot with source fingerprint retained after correction and labeled metadata-only; a never-measured plugin session still reports legacy schema limitation instead of inventing a score.
+- Persistence: both writers compare incoming revision against disk under exclusive lock whenever either side is in review mode, including stale pre-opt-in writers; owner-only/legacy atomic-error behavior retained. Failed/uncertain review persistence blocks success.
+- Independent review: reused one gpt-6.1-sol reviewer, no recursion/clones. Found/fixed reference shortcut omission, correction metadata, lost turn context, automatic closure bypass and pre-opt-in stale writer. Final read-only review reported no further blocker; not independent test execution.
+- Final feature tests: PYTHONPATH=src /home/lee3q/work/repos/Q00/ouroboros-issue/.venv/bin/python -m pytest tests/unit/mcp/tools/test_provisional_result.py -q => 37 passed (2.26s).
+- Wider related regression: entire bigbang + interview/generate_seed/evidence/provisional/subagent selection => 1551 passed (39.05s), before two final added fixture cases; final 37-case suite covers those additions. Do not sum overlapping counts.
+- Type check: PYTHONPATH=src /home/lee3q/work/repos/Q00/ouroboros-issue/.venv/bin/mypy src/ouroboros => success, 761 source files. Targeted Ruff lint/format passed. git diff --check and module-size passed (760 modules).
+- Whole project command: PYTHONPATH=src UV_PROJECT_ENVIRONMENT=/home/lee3q/work/repos/Q00/ouroboros-issue/.venv UV_NO_SYNC=1 UV_OFFLINE=1 uv run pytest tests/ -x -q => 1 failed, 2463 passed, 17 skipped, 1 xfailed in 478.19s. Unchanged preflight SHELL test disagrees with host sh auto-initializing SHELL; reproduced actual shell behavior without config changes.
+- Whole bigbang+MCP tools: 1 failed, 1759 passed; unchanged evaluate-to-Ralph test's 2s poll expires during real Claude CLI drift call. Single-case replay fails too (12.12s); sources unchanged. Not a controlled live readiness experiment.
+- In-scope intermediate failures fixed: non-JSON legacy writer replacement behavior; malformed assessment persistence; new test fixture's response API and obsolete extraction format. Final feature suite passes.
+- Exact actual review v1 and submitted prompt/options: docs/research/provisional-v1-review.md. User response NOT received; no option selected by inference. Product approval and final model/workflow choice remain open. Synthetic approvals only tests.
+- Requirement audit: docs/research/provisional-result-acceptance-audit.md. Commands/results/limits: docs/research/evidence-readiness-verification.md. Usage: docs/guides/evidence-readiness.md.
+- Limits: no green whole-project run, live readiness generation study, real human scope approval or semantic feasibility proof. Trusted MCP caller forwards human text; quotation checks do not prove entailment/completeness/usability.
+- Local Git: existing 5 tracked modified files plus original and new untracked files, no commit, no remote writes. See git status -sb; exact touched paths in final receipt.
+- Next: preserve current tree; obtain actual review response and update its exact record without inferring consent. Resolve/report host-SHELL test mismatch and unrelated live-Claude test isolation within separately authorized scope before claiming a green whole-project suite. No implementation test is still running.
