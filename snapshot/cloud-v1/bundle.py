@@ -1,0 +1,419 @@
+"""Deterministic tar bundles for portable cloud state and Git patches."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tarfile
+import tempfile
+
+from ouroboros.cloud.state import CloudState, CloudStateStore
+from ouroboros.runtime.child_env import build_child_env
+
+_MAX_MEMBER_SIZE = 2 * 1024 * 1024
+_STATE_NAME = ".ouroboros-cloud/state.json"
+_PATCH_NAME = ".ouroboros-cloud/execution.patch"
+_MANIFEST_NAME = ".ouroboros-cloud/manifest.json"
+_BOOTSTRAP_NAME = "bootstrap.sh"
+
+
+def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
+    """Export a reproducible state bundle, including a Git execution patch.
+
+    The patch is relative to the revision recorded when the cloud run was
+    initialized. It excludes the portable state directory itself. Every
+    payload is listed in a manifest so imports can reject corruption before
+    writing anything to the destination.
+    """
+    store = CloudStateStore(workspace)
+    destination_path = Path(destination).expanduser().resolve()
+    with store.lock():
+        state = store.initialize()
+        state_payload = _json_bytes(state.to_dict())
+        patch_payload = _git_patch(store.workspace, state)
+        files = {_STATE_NAME: state_payload}
+        if patch_payload:
+            files[_PATCH_NAME] = patch_payload
+        files[_BOOTSTRAP_NAME] = _bootstrap_payload()
+        files[_MANIFEST_NAME] = _json_bytes(_manifest(files, state))
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_deterministic_tar(destination_path, files)
+    return destination_path
+
+
+def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
+    """Validate and restore a bundle, applying its patch only on its base.
+
+    Validation is performed entirely in memory first. A malformed state or
+    checksum therefore cannot replace a previously good checkpoint. A patch
+    is applied only when the destination repository's ``HEAD`` exactly equals
+    the cloud run's recorded base revision; this prevents silently applying a
+    cloud result to a local ``main`` that moved meanwhile.
+    """
+    destination = Path(workspace).expanduser().resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    store = CloudStateStore(destination)
+    with store.lock():
+        return _import_bundle_locked(Path(bundle).expanduser().resolve(), destination)
+
+
+def _import_bundle_locked(bundle: Path, destination: Path) -> Path:
+    """Import a validated bundle while holding the destination workspace lock."""
+    target = destination / ".ouroboros-cloud"
+    if target.is_symlink():
+        raise ValueError("cloud import directory must not be a symlink")
+
+    files = _read_and_validate_bundle(bundle)
+    manifest = _decode_manifest(files.get(_MANIFEST_NAME))
+    _verify_manifest(manifest, files)
+    state = _decode_state(files[_STATE_NAME])
+    patch = files.get(_PATCH_NAME)
+    if patch:
+        _check_patch_base(destination, state)
+        _check_patch(destination, patch)
+
+    _validate_import_targets(destination)
+    target_existed = target.exists()
+    state_path = target / "state.json"
+    bootstrap_path = destination / "bootstrap.sh"
+    previous_state = _snapshot_file(state_path)
+    previous_bootstrap = _snapshot_file(bootstrap_path)
+    target.mkdir(parents=True, exist_ok=True)
+    patch_applied = False
+    try:
+        if patch:
+            _apply_patch(destination, patch)
+            patch_applied = True
+        _write_regular_file(state_path, files[_STATE_NAME], mode=0o600)
+        _write_regular_file(bootstrap_path, files[_BOOTSTRAP_NAME], mode=0o755)
+        # Re-read after the atomic state replacement as a final schema check.
+        CloudStateStore(destination).load()
+    except Exception:
+        rollback_errors: list[Exception] = []
+        if patch_applied:
+            try:
+                _reverse_patch(destination, patch)
+            except (OSError, RuntimeError, ValueError) as rollback_error:
+                rollback_errors.append(rollback_error)
+        for path, previous in ((state_path, previous_state), (bootstrap_path, previous_bootstrap)):
+            try:
+                _restore_file(path, previous)
+            except (OSError, RuntimeError, ValueError) as rollback_error:
+                rollback_errors.append(rollback_error)
+        if not target_existed and target.is_dir() and not any(target.iterdir()):
+            target.rmdir()
+        if rollback_errors:
+            raise ValueError("cloud bundle import rollback failed") from rollback_errors[0]
+        raise
+    return target / "state.json"
+
+
+def _json_bytes(value: object) -> bytes:
+    return (json.dumps(value, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _bootstrap_payload() -> bytes:
+    return b"""#!/bin/sh
+# Portable Ouroboros cloud bundle; no daemon, network, or auth required.
+set -eu
+workspace=${1:-.}
+state="$workspace/.ouroboros-cloud/state.json"
+if [ ! -f "$state" ]; then
+  echo "missing cloud state: $state" >&2
+  exit 1
+fi
+echo "Ouroboros cloud state: $state"
+exec ${OUROBOROS_CLOUD_CLI:-ouroboros} cloud verify --workspace "$workspace"
+"""
+
+
+def _git_patch(workspace: Path, state: CloudState) -> bytes:
+    base = state.git_base_revision
+    if not base:
+        return b""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                base,
+                "--",
+                ".",
+                ":(exclude).ouroboros-cloud/**",
+            ],
+            cwd=workspace,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot capture cloud execution patch: {exc}") from exc
+    if result.returncode != 0:
+        raise ValueError("cannot capture cloud execution patch")
+    return result.stdout
+
+
+def _manifest(files: dict[str, bytes], state: CloudState) -> dict[str, object]:
+    return {
+        "format": 2,
+        "files": {
+            name: {"sha256": _checksum(payload), "size": len(payload)}
+            for name, payload in sorted(files.items())
+        },
+        "git": {
+            "base_revision": state.git_base_revision,
+            "branch": state.git_branch,
+            "patch": _PATCH_NAME if _PATCH_NAME in files else None,
+        },
+    }
+
+
+def _checksum(payload: bytes) -> str:
+    return sha256(payload).hexdigest()
+
+
+def _write_deterministic_tar(destination: Path, files: dict[str, bytes]) -> None:
+    with destination.open("wb") as raw:
+        # Fix gzip's timestamp as well as tar's metadata. This makes two
+        # exports of the same workspace byte-for-byte identical.
+        import gzip
+
+        with gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed, tarfile.open(
+            fileobj=compressed, mode="w"
+        ) as archive:
+            for name in sorted(files):
+                info = tarfile.TarInfo(name)
+                info.size = len(files[name])
+                info.mode = 0o755 if name == _BOOTSTRAP_NAME else 0o644
+                info.mtime = 0
+                archive.addfile(info, io.BytesIO(files[name]))
+
+
+def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:
+    allowed = {_STATE_NAME, _PATCH_NAME, _MANIFEST_NAME, _BOOTSTRAP_NAME}
+    try:
+        with tarfile.open(bundle, "r:gz") as archive:
+            members = archive.getmembers()
+            if len({member.name for member in members}) != len(members):
+                raise ValueError("bundle contains duplicate members")
+            if any(
+                member.name not in allowed
+                or not member.isfile()
+                or member.issym()
+                or member.islnk()
+                or member.size > _MAX_MEMBER_SIZE
+                for member in members
+            ):
+                raise ValueError("bundle contains an unsupported or unsafe member")
+            files: dict[str, bytes] = {}
+            for member in members:
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError("bundle member has no content")
+                files[member.name] = source.read()
+    except (tarfile.TarError, OSError) as exc:
+        raise ValueError(f"cannot read cloud bundle: {exc}") from exc
+    required = {_STATE_NAME, _BOOTSTRAP_NAME}
+    if not required <= files.keys():
+        raise ValueError("bundle is missing required members")
+    return files
+
+
+def _decode_state(payload: bytes) -> CloudState:
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("cloud checkpoint is corrupted") from exc
+    if not isinstance(value, dict):
+        raise ValueError("cloud checkpoint is corrupted")
+    try:
+        return CloudState.from_dict(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("cloud checkpoint is corrupted") from exc
+
+
+def _decode_manifest(payload: bytes | None) -> dict[str, object]:
+    if payload is None:
+        # Bundles from the first prototype had no manifest. They remain
+        # importable, but cannot carry a patch and receive no checksum claim.
+        return {}
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("cloud bundle manifest is corrupted") from exc
+    if not isinstance(value, dict) or value.get("format") != 2:
+        raise ValueError("unsupported cloud bundle manifest")
+    return value
+
+
+def _verify_manifest(manifest: dict[str, object], files: dict[str, bytes]) -> None:
+    if not manifest:
+        if _PATCH_NAME in files:
+            raise ValueError("cloud patch requires a checksum manifest")
+        return
+    entries = manifest.get("files")
+    if not isinstance(entries, dict):
+        raise ValueError("cloud bundle manifest is corrupted")
+    expected = set(entries)
+    actual = set(files) - {_MANIFEST_NAME}
+    if expected != actual:
+        raise ValueError("cloud bundle manifest does not match its members")
+    for name, entry in entries.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            raise ValueError("cloud bundle manifest is corrupted")
+        checksum = entry.get("sha256")
+        size = entry.get("size")
+        if checksum != _checksum(files[name]) or size != len(files[name]):
+            raise ValueError(f"cloud bundle checksum mismatch: {name}")
+
+
+def _git_head(workspace: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=workspace,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _check_patch_base(workspace: Path, state: CloudState) -> None:
+    current = _git_head(workspace)
+    if current != state.git_base_revision:
+        raise ValueError(
+            "cloud patch conflict: local HEAD moved since the cloud run "
+            f"(expected {state.git_base_revision}, found {current or 'none'})"
+        )
+
+
+def _check_patch(workspace: Path, patch: bytes) -> None:
+    try:
+        result = subprocess.run(
+            ["git", "apply", "--check", "--whitespace=nowarn", "-"],
+            cwd=workspace,
+            input=patch,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot validate cloud execution patch: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"cloud patch conflict: {detail or 'git apply --check failed'}")
+
+
+def _apply_patch(workspace: Path, patch: bytes) -> None:
+    try:
+        result = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=workspace,
+            input=patch,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot apply cloud execution patch: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"cloud patch conflict: {detail or 'git apply failed'}")
+
+
+def _write_regular_file(path: Path, payload: bytes, *, mode: int) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("bundle target must be a regular file")
+    fd, temporary = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with open(fd, "wb", closefd=True) as stream:
+            os.chmod(temporary, mode)
+            stream.write(payload)
+            stream.flush()
+        Path(temporary).replace(path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _snapshot_file(path: Path) -> tuple[bytes, int] | None:
+    if not path.exists():
+        return None
+    return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
+
+
+def _restore_file(path: Path, previous: tuple[bytes, int] | None) -> None:
+    if previous is None:
+        path.unlink(missing_ok=True)
+        return
+    payload, mode = previous
+    _write_regular_file(path, payload, mode=mode)
+
+
+def _reverse_patch(workspace: Path, patch: bytes) -> None:
+    try:
+        result = subprocess.run(
+            ["git", "apply", "--reverse", "--whitespace=nowarn", "-"],
+            cwd=workspace,
+            input=patch,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot roll back cloud execution patch: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"cannot roll back cloud execution patch: {detail or 'git apply failed'}")
+
+
+def _validate_import_targets(destination: Path) -> None:
+    """Reject unsafe targets before any state or patch mutation occurs."""
+    target = destination / ".ouroboros-cloud"
+    if target.exists() and (target.is_symlink() or not target.is_dir()):
+        raise ValueError("bundle cloud state directory must be a regular directory")
+    for path in (target / "state.json", destination / "bootstrap.sh"):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("bundle target must be a regular file")
+
+
+def _force_noninteractive_git(child_env: dict[str, str]) -> None:
+    child_env["GIT_TERMINAL_PROMPT"] = "0"
+
+
+__all__ = ["export_bundle", "import_bundle"]
