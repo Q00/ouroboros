@@ -9,16 +9,26 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import errno
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
+
+_MAX_STATE_BYTES = 2 * 1024 * 1024
+_MAX_PLAN_STEPS = 4096
+_MAX_PLAN_BYTES = 512 * 1024
+_MAX_VERIFICATION_RECEIPTS = 128
+_DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
+_LOCK_POLL_INTERVAL_SECONDS = 0.01
 
 
 def _validate_records(value: object, name: str) -> list[dict[str, Any]]:
@@ -48,15 +58,11 @@ class CloudState:
         version = value.get("version", 1)
         if type(version) is not int or version != 1:
             raise ValueError("unsupported cloud state version")
-        plan = value.get("plan", [])
+        plan = _validate_plan(value.get("plan", []))
         evidence = value.get("evidence", [])
         seed = value.get("seed", "")
         if not isinstance(seed, str):
             raise ValueError("cloud seed must be a string")
-        if not isinstance(plan, list) or not all(
-            isinstance(item, str) and item.strip() for item in plan
-        ):
-            raise ValueError("cloud plan must be a list of non-empty strings")
         if not isinstance(evidence, list) or not all(isinstance(item, dict) for item in evidence):
             raise ValueError("cloud evidence must be a list of objects")
         for item in evidence:
@@ -98,6 +104,8 @@ class CloudState:
         receipts = _validate_records(
             value.get("verification_receipts", []), "verification receipts"
         )
+        if len(receipts) > _MAX_VERIFICATION_RECEIPTS:
+            receipts = receipts[-_MAX_VERIFICATION_RECEIPTS:]
         return cls(
             version=version,
             seed=seed,
@@ -148,9 +156,10 @@ class CloudStateStore:
             raise ValueError("cloud state file must be a regular file")
 
     @contextmanager
-    def lock(self):
-        """Serialize a workspace run across processes and hosts."""
+    def lock(self, *, timeout_seconds: float = _DEFAULT_LOCK_TIMEOUT_SECONDS):
+        """Serialize a workspace run with bounded backpressure."""
         self._ensure_root()
+        deadline = _lock_deadline(timeout_seconds)
         lock_path = self.root / ".lock"
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
@@ -161,10 +170,7 @@ class CloudStateStore:
             raise ValueError("cloud state lock cannot be opened") from exc
         locked = False
         try:
-            if os.name == "nt":
-                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-            else:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            _acquire_lock(descriptor, deadline)
             locked = True
             yield
         finally:
@@ -186,9 +192,16 @@ class CloudStateStore:
     def load(self) -> CloudState:
         self._ensure_root()
         try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
+            with self.path.open("rb") as stream:
+                payload = stream.read(_MAX_STATE_BYTES + 1)
         except FileNotFoundError:
             return self.initialize()
+        if len(payload) > _MAX_STATE_BYTES:
+            raise ValueError(f"cloud state exceeds the {_MAX_STATE_BYTES}-byte limit")
+        try:
+            value = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("cloud state is corrupted") from exc
         if not isinstance(value, dict):
             raise ValueError("cloud state must be a JSON object")
         return CloudState.from_dict(value)
@@ -199,6 +212,9 @@ class CloudStateStore:
             payload = json.dumps(state.to_dict(), indent=2, sort_keys=True, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud state contains values that are not JSON serializable") from exc
+        encoded = (payload + "\n").encode("utf-8")
+        if len(encoded) > _MAX_STATE_BYTES:
+            raise ValueError(f"cloud state exceeds the {_MAX_STATE_BYTES}-byte limit")
         fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.root)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -227,3 +243,56 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _validate_plan(value: object) -> list[str]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ValueError("cloud plan must be a list of non-empty strings")
+    if len(value) > _MAX_PLAN_STEPS:
+        raise ValueError(f"cloud plan exceeds the {_MAX_PLAN_STEPS}-step limit")
+    if sum(len(item.encode("utf-8")) for item in value) > _MAX_PLAN_BYTES:
+        raise ValueError(f"cloud plan exceeds the {_MAX_PLAN_BYTES}-byte limit")
+    return list(value)
+
+
+def _lock_deadline(timeout_seconds: float) -> float:
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError("lock timeout must be a finite non-negative number")
+    if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
+        raise ValueError("lock timeout must be a finite non-negative number")
+    return time.monotonic() + timeout_seconds
+
+
+def _acquire_lock(descriptor: int, deadline: float) -> None:
+    if os.name == "nt":
+        _acquire_windows_lock(descriptor, deadline)
+        return
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            _wait_for_lock(deadline)
+
+
+def _acquire_windows_lock(descriptor: int, deadline: float) -> None:
+    if os.fstat(descriptor).st_size == 0:
+        os.write(descriptor, b"\0")
+    while True:
+        try:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            _wait_for_lock(deadline)
+
+
+def _wait_for_lock(deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("cloud state lock acquisition timed out")
+    time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))

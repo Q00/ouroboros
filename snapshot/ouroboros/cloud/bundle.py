@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from ouroboros.cloud.process import run_bounded_process
 from ouroboros.cloud.state import CloudState, CloudStateStore
 from ouroboros.runtime.child_env import build_child_env
 
@@ -20,6 +21,8 @@ _STATE_NAME = ".ouroboros-cloud/state.json"
 _PATCH_NAME = ".ouroboros-cloud/execution.patch"
 _MANIFEST_NAME = ".ouroboros-cloud/manifest.json"
 _BOOTSTRAP_NAME = "bootstrap.sh"
+_MAX_GIT_STDERR_BYTES = 64 * 1024
+_GIT_CAPTURE_TIMEOUT_SECONDS = 30.0
 
 
 def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
@@ -139,7 +142,7 @@ def _git_patch(workspace: Path, state: CloudState) -> bytes:
     if not base:
         return b""
     try:
-        result = subprocess.run(
+        result = run_bounded_process(
             [
                 "git",
                 "diff",
@@ -151,19 +154,25 @@ def _git_patch(workspace: Path, state: CloudState) -> bytes:
                 ":(exclude).ouroboros-cloud/**",
             ],
             cwd=workspace,
-            capture_output=True,
             env=build_child_env(
                 base_env=os.environ,
                 max_depth=1_000_000,
                 depth_error_factory=RuntimeError,
                 post_build=_force_noninteractive_git,
             ),
-            check=False,
+            stdout_limit=_MAX_MEMBER_SIZE,
+            stderr_limit=_MAX_GIT_STDERR_BYTES,
+            timeout_seconds=_GIT_CAPTURE_TIMEOUT_SECONDS,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"cannot capture cloud execution patch: {exc}") from exc
+    if result.timed_out:
+        raise ValueError("cannot capture cloud execution patch: git diff timed out")
+    if result.stdout_truncated:
+        raise ValueError(f"cloud execution patch exceeds the {_MAX_MEMBER_SIZE}-byte limit")
     if result.returncode != 0:
-        raise ValueError("cannot capture cloud execution patch")
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"cannot capture cloud execution patch: {detail or 'git diff failed'}")
     return result.stdout
 
 

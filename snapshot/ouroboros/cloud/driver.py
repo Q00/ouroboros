@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import subprocess
-from typing import Any, BinaryIO
+from typing import Any
 
-from ouroboros.cloud.state import CloudState, CloudStateStore
+from ouroboros.cloud.process import run_bounded_process
+from ouroboros.cloud.state import (
+    _DEFAULT_LOCK_TIMEOUT_SECONDS,
+    _MAX_PLAN_BYTES,
+    _MAX_PLAN_STEPS,
+    CloudState,
+    CloudStateStore,
+)
 from ouroboros.runtime.child_env import build_child_env
 
 _MAX_OUTPUT_BYTES = 1024 * 1024
 _MAX_VERIFICATION_RECEIPTS = 128
-_OUTPUT_READ_CHUNK = 64 * 1024
+_MAX_EVIDENCE_BYTES = 256 * 1024
+_DEFAULT_STEP_TIMEOUT_SECONDS = 30.0
+_STEP_TIMEOUT_RETURN_CODE = 124
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,15 +48,31 @@ class StepResult:
 class CloudDriver:
     """Stateful facade for init, planning, execution, evidence, and verify."""
 
-    def __init__(self, workspace: str | Path) -> None:
+    def __init__(
+        self,
+        workspace: str | Path,
+        *,
+        lock_timeout_seconds: float = _DEFAULT_LOCK_TIMEOUT_SECONDS,
+        step_timeout_seconds: float = _DEFAULT_STEP_TIMEOUT_SECONDS,
+    ) -> None:
         self.store = CloudStateStore(workspace)
+        if (
+            isinstance(step_timeout_seconds, bool)
+            or not isinstance(step_timeout_seconds, (int, float))
+            or not math.isfinite(step_timeout_seconds)
+        ):
+            raise ValueError("step timeout must be a finite positive number")
+        if step_timeout_seconds <= 0:
+            raise ValueError("step timeout must be a finite positive number")
+        self._lock_timeout_seconds = lock_timeout_seconds
+        self._step_timeout_seconds = step_timeout_seconds
 
     @property
     def state(self) -> CloudState:
         return self.store.load()
 
     def init(self, seed: str = "") -> CloudState:
-        with self.store.lock():
+        with self.store.lock(timeout_seconds=self._lock_timeout_seconds):
             state = self.store.initialize()
             self._record_git_baseline(state)
             if seed:
@@ -60,7 +85,11 @@ class CloudDriver:
             isinstance(step, str) and step.strip() for step in steps
         ):
             raise ValueError("cloud plan steps must be non-empty strings")
-        with self.store.lock():
+        if len(steps) > _MAX_PLAN_STEPS:
+            raise ValueError(f"cloud plan exceeds the {_MAX_PLAN_STEPS}-step limit")
+        if sum(len(step.encode("utf-8")) for step in steps) > _MAX_PLAN_BYTES:
+            raise ValueError(f"cloud plan exceeds the {_MAX_PLAN_BYTES}-byte limit")
+        with self.store.lock(timeout_seconds=self._lock_timeout_seconds):
             state = self.store.initialize()
             self._record_git_baseline(state)
             state.plan = list(steps)
@@ -116,7 +145,7 @@ class CloudDriver:
         env: Mapping[str, str] | None = None,
         retry_interrupted: bool = False,
     ) -> StepResult | None:
-        with self.store.lock():
+        with self.store.lock(timeout_seconds=self._lock_timeout_seconds):
             state = self.store.load()
             if state.active_step is not None:
                 if not retry_interrupted:
@@ -143,6 +172,7 @@ class CloudDriver:
                 command,
                 cwd=self.store.workspace,
                 env=child_env,
+                timeout_seconds=self._step_timeout_seconds,
             )
             state.next_step += 1
             state.active_step = None
@@ -163,8 +193,10 @@ class CloudDriver:
         try:
             json_value = _json_value(value)
         except (TypeError, ValueError) as exc:
+            if str(exc).startswith("cloud evidence exceeds"):
+                raise
             raise ValueError("cloud evidence must be JSON serializable") from exc
-        with self.store.lock():
+        with self.store.lock(timeout_seconds=self._lock_timeout_seconds):
             state = self.store.load()
             if step is not None and step >= len(state.plan):
                 raise ValueError("cloud evidence step is outside the planned steps")
@@ -179,7 +211,7 @@ class CloudDriver:
             return state
 
     def verify(self) -> bool:
-        with self.store.lock():
+        with self.store.lock(timeout_seconds=self._lock_timeout_seconds):
             state = self.store.load()
             checkpoints_complete = len(state.checkpoints) == len(state.plan)
             steps_succeeded = all(
@@ -232,6 +264,8 @@ def _json_value(value: Any) -> Any:
     import json
 
     encoded = json.dumps(value, allow_nan=False)
+    if len(encoded.encode("utf-8")) > _MAX_EVIDENCE_BYTES:
+        raise ValueError(f"cloud evidence exceeds the {_MAX_EVIDENCE_BYTES}-byte limit")
     return json.loads(encoded)
 
 
@@ -247,27 +281,29 @@ def _has_evidence(value: object) -> bool:
     return value is not None and value != [] and value != {}
 
 
-def _run_shell_command(command: str, *, cwd: Path, env: Mapping[str, str]) -> tuple[int, str, str]:
+def _run_shell_command(
+    command: str,
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout_seconds: float = _DEFAULT_STEP_TIMEOUT_SECONDS,
+) -> tuple[int, str, str]:
     """Run a step while draining both pipes and retaining bounded output."""
-    process = subprocess.Popen(
+    result = run_bounded_process(
         _shell_argv(command, env),
         cwd=cwd,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout_limit=_MAX_OUTPUT_BYTES,
+        stderr_limit=_MAX_OUTPUT_BYTES,
+        timeout_seconds=timeout_seconds,
     )
-    assert process.stdout is not None
-    assert process.stderr is not None
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        stdout_future = executor.submit(_drain_output, process.stdout)
-        stderr_future = executor.submit(_drain_output, process.stderr)
-        returncode = process.wait()
-        stdout, stdout_truncated = stdout_future.result()
-        stderr, stderr_truncated = stderr_future.result()
+    stderr = _decode_output(result.stderr, result.stderr_truncated)
+    if result.timed_out:
+        stderr += f"\n[step timed out after {timeout_seconds:g} seconds]\n"
     return (
-        returncode,
-        _decode_output(stdout, stdout_truncated),
-        _decode_output(stderr, stderr_truncated),
+        _STEP_TIMEOUT_RETURN_CODE if result.timed_out else result.returncode,
+        _decode_output(result.stdout, result.stdout_truncated),
+        stderr,
     )
 
 
@@ -276,18 +312,6 @@ def _shell_argv(command: str, env: Mapping[str, str]) -> tuple[str, ...]:
     if os.name == "nt":
         return (env.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command)
     return ("/bin/sh", "-c", command)
-
-
-def _drain_output(stream: BinaryIO) -> tuple[bytes, bool]:
-    retained = bytearray()
-    truncated = False
-    while chunk := stream.read(_OUTPUT_READ_CHUNK):
-        remaining = _MAX_OUTPUT_BYTES - len(retained)
-        if remaining > 0:
-            retained.extend(chunk[:remaining])
-        if len(chunk) > remaining:
-            truncated = True
-    return bytes(retained), truncated
 
 
 def _decode_output(payload: bytes, truncated: bool) -> str:
