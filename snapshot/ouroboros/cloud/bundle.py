@@ -189,6 +189,14 @@ def _checksum(payload: bytes) -> str:
 def _write_deterministic_tar(destination: Path, files: dict[str, bytes]) -> None:
     if destination.is_symlink() or (destination.exists() and not destination.is_file()):
         raise ValueError("cloud bundle destination must be a regular file")
+    oversized = next(
+        (name for name, payload in files.items() if len(payload) > _MAX_MEMBER_SIZE),
+        None,
+    )
+    if oversized is not None:
+        raise ValueError(
+            f"cloud bundle member exceeds the {_MAX_MEMBER_SIZE}-byte limit: {oversized}"
+        )
     fd, temporary = tempfile.mkstemp(
         prefix=f"{destination.name}.", suffix=".tmp", dir=destination.parent
     )

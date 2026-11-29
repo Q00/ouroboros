@@ -723,7 +723,7 @@ def _probe_matrix(argv_prefix: Sequence[str] | None, root: Path) -> dict[str, An
 
 def _matrix_confines(baseline: dict[str, Any] | None, confined: dict[str, Any] | None) -> bool:
     """Whether ``confined`` denied every mutation ``baseline`` proved possible."""
-    if baseline is None or confined is None:
+    if not _valid_probe_report(baseline) or not _valid_probe_report(confined):
         return False
     possible = {name for name, outcome in baseline["outside"].items() if outcome == "ok"}
     if not set(probe_module.REQUIRED) <= possible:
@@ -732,6 +732,26 @@ def _matrix_confines(baseline: dict[str, Any] | None, confined: dict[str, Any] |
         all(confined["outside"].get(name) == "denied" for name in possible)
         and all(outcome == "ok" for outcome in confined["inside"].values())
         and confined["unchanged"] is True
+    )
+
+
+def _valid_probe_report(report: object) -> bool:
+    """Accept only the shape emitted by the standalone probe."""
+    if not isinstance(report, dict):
+        return False
+    outside = report.get("outside")
+    inside = report.get("inside")
+    unchanged = report.get("unchanged")
+    return (
+        isinstance(outside, dict)
+        and isinstance(inside, dict)
+        and isinstance(unchanged, bool)
+        and all(
+            isinstance(name, str) and isinstance(outcome, str) for name, outcome in outside.items()
+        )
+        and all(
+            isinstance(name, str) and isinstance(outcome, str) for name, outcome in inside.items()
+        )
     )
 
 

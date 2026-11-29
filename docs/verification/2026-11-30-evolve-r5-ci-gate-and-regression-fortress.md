@@ -1,8 +1,8 @@
 # Round 5 CI gate and regression-fortress audit
 
-Date: 2026-11-30  
-Stage: `evolve-r5-ci-gate-and-regression-fortress`  
-Baseline: `origin/main` at `35ce8911`  
+Date: 2026-11-30
+Stage: `evolve-r5-ci-gate-and-regression-fortress`
+Baseline: `origin/main` at `35ce8911`
 Head under audit: `72d4ee96`
 
 ## Scope and live CI

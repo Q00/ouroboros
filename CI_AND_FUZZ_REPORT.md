@@ -115,3 +115,14 @@ Round 3 verification passed with `49 passed in 3.45s`, scoped Ruff, `py_compile`
 The live recheck observed PR #3129 as Draft with its new Python 3.12, Windows sandbox, and Claude SDK jobs passing. The earlier Windows failure remains explained by the public log's sandbox probe timeout in run `46311664418`. PR #3130 remains Draft with its fresh Python 3.12 and Windows jobs pending while its other listed checks pass. Draft PR #3133 initially failed the issue-link gate because it had no issue reference or exemption label. The documented `no-issue` label was applied, which reruns that check. These remote observations do not claim that the fuzz-lab branch is the production PR head.
 
 The power-loss path was tested at the fsync contract level. A physical power cut and paid provider execution were not exercised. Draft PR #3133 initially failed its issue-link gate because the no-issue exemption label was absent. The label was added and the check rerun. No PR was merged and no secret or token was written.
+
+## Round 6 follow-up — 2026-11-30
+
+The end-to-end realistic-user-journey audit found and fixed four additional gaps in the captured cloud and runtime snapshots.
+
+- Bundle export now rejects generated members larger than the importer's 2 MiB member limit, preventing an export from producing an artifact that its own importer must reject.
+- Persisted evidence now rejects step indexes outside the current plan during state parsing, matching the live driver's input boundary and preserving the original state bytes on failure.
+- Sandbox probe report validation now treats malformed `outside`, `inside`, or `unchanged` fields as an unavailable backend instead of raising an unexpected exception during capability detection.
+- Cloud command execution now selects the native Windows `COMSPEC` command interpreter while retaining the POSIX shell path on Unix hosts.
+
+The new Round 6 suite simulates a failed step, replan and recovery, evidence recording, bundle export/import, post-import verification, malformed state recovery, oversized patch rejection, native shell selection, and a real confined child process. It passed `67 passed` across the complete fuzz suite, including the six new Round 6 tests. The local macOS sandbox run selected `sandbox_exec`, allowed the declared-root write, denied the outside write, and left the outside directory unchanged. Detailed dated evidence is in `docs/verification/2026-11-30-evolve-r6-real-runtime-e2e-simulation.md`.

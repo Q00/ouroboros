@@ -250,7 +250,7 @@ def _has_evidence(value: object) -> bool:
 def _run_shell_command(command: str, *, cwd: Path, env: Mapping[str, str]) -> tuple[int, str, str]:
     """Run a step while draining both pipes and retaining bounded output."""
     process = subprocess.Popen(
-        ["/bin/sh", "-c", command],
+        _shell_argv(command, env),
         cwd=cwd,
         env=env,
         stdout=subprocess.PIPE,
@@ -269,6 +269,13 @@ def _run_shell_command(command: str, *, cwd: Path, env: Mapping[str, str]) -> tu
         _decode_output(stdout, stdout_truncated),
         _decode_output(stderr, stderr_truncated),
     )
+
+
+def _shell_argv(command: str, env: Mapping[str, str]) -> tuple[str, ...]:
+    """Select the host command interpreter without assuming a POSIX path."""
+    if os.name == "nt":
+        return (env.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command)
+    return ("/bin/sh", "-c", command)
 
 
 def _drain_output(stream: BinaryIO) -> tuple[bytes, bool]:
