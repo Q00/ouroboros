@@ -11,6 +11,6 @@
 - 블로커: 없음
 
 ## 🤖 AI 실행 맥락
-- 마지막 커밋: working tree round-2 fixes pending commit
-- 지금 손댄 파일: `_keyed_locks.py`, VM runtime/host adapter, focused tests, verification report
-- 다음 할 일: required gate 실행 후 커밋·푸시하고 Draft PR #3130 checks 확인
+- 마지막 커밋: b1901bee (round-2 lock lifecycle and response hardening)
+- 지금 손댄 파일: committed; Draft PR #3130 checks are refreshing
+- 다음 할 일: PR checks를 확인하고 Draft 상태와 live Grokbot 미검증 범위를 유지
