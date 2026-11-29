@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+
+from ouroboros.cloud.bootstrap import bootstrap_bundle
+from ouroboros.cloud.bundle import export_bundle, import_bundle
+from ouroboros.cloud.driver import CloudDriver
+from ouroboros.cloud.environment import detect_environment
+from ouroboros.cloud.state import CloudStateStore
+
+
+def test_detects_cloud_mount_and_restricted_runtime(monkeypatch, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    environment = {
+        "CODEX_CLOUD": "1",
+        "HOME": str(tmp_path / "missing-home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "missing-xdg"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "OUROBOROS_NO_SOCKETS": "1",
+    }
+    monkeypatch.chdir(workspace)
+    facts = detect_environment(workspace, environment)
+    assert facts.is_cloud
+    assert facts.home_restricted
+    assert facts.xdg_restricted
+    assert facts.git_noninteractive
+    assert facts.daemon_limited and facts.socket_limited
+    assert facts.state_root == workspace / ".ouroboros-cloud"
+    assert facts.zero_daemon
+
+
+def test_workspace_mount_is_a_cloud_signal(tmp_path: Path) -> None:
+    facts = detect_environment("/workspace", {"HOME": str(tmp_path / "home")})
+    assert facts.is_cloud
+    assert facts.workspace_mount
+    assert facts.state_root == Path("/workspace/.ouroboros-cloud")
+
+
+def test_detects_explicit_runtime_limits(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    facts = detect_environment(
+        workspace,
+        {
+            "HOME": str(tmp_path / "home"),
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "OUROBOROS_DAEMON_LIMITED": "yes",
+            "OUROBOROS_SOCKET_LIMITED": "true",
+            "GIT_TERMINAL_PROMPT": "0",
+        },
+    )
+    assert not facts.is_cloud
+    assert facts.git_noninteractive
+    assert facts.daemon_limited and facts.socket_limited
+    assert facts.home_restricted and facts.xdg_restricted
+
+
+def test_missing_home_and_xdg_are_restricted(tmp_path: Path) -> None:
+    facts = detect_environment(tmp_path / "project", {"CODEX_CLOUD": "0"})
+    assert facts.home_restricted and facts.xdg_restricted
+    assert facts.home_ephemeral and facts.xdg_ephemeral
+    assert facts.state_root == (tmp_path / "project").resolve() / ".ouroboros-cloud"
+
+
+def test_local_host_with_portable_runtime_dir_is_not_marked_limited(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: "/tmp")
+    home = Path.home()
+    xdg = home / ".config"
+    runtime = home / ".runtime"
+    facts = detect_environment(
+        tmp_path / "project",
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(xdg),
+            "XDG_RUNTIME_DIR": str(runtime),
+        },
+    )
+    assert not facts.home_restricted
+    assert not facts.xdg_restricted
+    assert not facts.daemon_limited
+    assert not facts.socket_limited
+
+
+def test_state_persists_without_home_or_xdg(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "unwritable-home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "unwritable-xdg"))
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    driver = CloudDriver(workspace)
+    driver.init("build a tool")
+    driver.plan(["printf cloud > result.txt"])
+    result = driver.next()
+    assert result is not None and result.returncode == 0
+    assert (workspace / "result.txt").read_text() == "cloud"
+    restored = CloudStateStore(workspace).load()
+    assert restored.seed == "build a tool"
+    assert restored.next_step == 1
+    assert restored.checkpoints[0]["returncode"] == 0
+
+
+def test_git_prompt_cannot_be_reenabled_by_step_environment(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(['test "$GIT_TERMINAL_PROMPT" = 0'])
+    result = driver.next(env={"GIT_TERMINAL_PROMPT": "1"})
+    assert result is not None and result.returncode == 0
+
+
+def test_bundle_roundtrip_is_self_contained(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    CloudDriver(source).plan(["true"])
+    bundle = export_bundle(source, tmp_path / "run.tar.gz")
+    assert bundle.exists()
+    imported = import_bundle(bundle, destination)
+    assert imported == destination / ".ouroboros-cloud" / "state.json"
+    assert json.loads(imported.read_text())["plan"] == ["true"]
+    assert not list(destination.glob("**/*.sock"))
+    bootstrapped = bootstrap_bundle(bundle, destination / "bootstrapped")
+    assert json.loads(bootstrapped.read_text())["plan"] == ["true"]
+
+
+def test_bundle_import_rejects_path_traversal(tmp_path: Path) -> None:
+    bundle = tmp_path / "unsafe.tar.gz"
+    with tarfile.open(bundle, "w:gz") as archive:
+        info = tarfile.TarInfo("../outside.txt")
+        payload = b"unsafe"
+        info.size = len(payload)
+        import io
+
+        archive.addfile(info, io.BytesIO(payload))
+    try:
+        import_bundle(bundle, tmp_path / "restored")
+    except ValueError as exc:
+        assert "unsupported" in str(exc)
+    else:
+        raise AssertionError("unsafe bundle was accepted")
+
+
+def test_bundle_import_rejects_symlink_target(tmp_path: Path) -> None:
+    bundle = tmp_path / "state.tar.gz"
+    source = tmp_path / "source"
+    source.mkdir()
+    CloudDriver(source).init("safe")
+    export_bundle(source, bundle)
+
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("leave me", encoding="utf-8")
+    state_dir = destination / ".ouroboros-cloud"
+    state_dir.mkdir()
+    (state_dir / "state.json").symlink_to(outside)
+
+    try:
+        import_bundle(bundle, destination)
+    except ValueError as exc:
+        assert "regular file" in str(exc)
+    else:
+        raise AssertionError("symlink target was accepted")
+    assert outside.read_text(encoding="utf-8") == "leave me"
+
+
+def test_driver_evidence_and_verify(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+    driver.plan([])
+    driver.record_evidence("tests", "passed")
+    assert driver.verify()
+    assert driver.state.verification_receipts[-1]["complete"] is True
+
+
+def test_verify_rejects_empty_required_step_evidence(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    result = driver.next()
+    assert result is not None and result.returncode == 0
+
+    assert not driver.verify()
+    receipt = driver.state.verification_receipts[-1]
+    assert receipt["missing_evidence_steps"] == [0]
+
+
+def test_verify_rejects_evidence_without_required_step(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    driver.record_evidence("unscoped", "observed", step=None)
+    result = driver.next()
+    assert result is not None and result.returncode == 0
+
+    assert not driver.verify()
+    assert driver.state.verification_receipts[-1]["missing_evidence_steps"] == [0]
+
+
+def test_verify_rejects_failed_step_even_with_evidence(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["false"])
+    result = driver.next()
+    assert result is not None and result.returncode != 0
+    driver.record_evidence("command", "observed failure")
+
+    assert not driver.verify()
+    receipt = driver.state.verification_receipts[-1]
+    assert receipt["failed_steps"] == [0]
+
+
+def test_verify_rejects_empty_step_evidence(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    result = driver.next()
+    assert result is not None and result.returncode == 0
+    driver.record_evidence("command", "")
+
+    assert not driver.verify()
+    assert driver.state.verification_receipts[-1]["missing_evidence_steps"] == [0]
+
+
+def test_record_evidence_rejects_non_integer_step(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+
+    try:
+        driver.record_evidence("command", "observed", step="0")  # type: ignore[arg-type]
+    except ValueError as exc:
+        assert "non-negative integer" in str(exc)
+    else:
+        raise AssertionError("non-integer evidence step was accepted")
+
+
+def test_record_evidence_can_target_a_specific_step(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true", "true"])
+    assert driver.next() is not None
+    assert driver.next() is not None
+    driver.record_evidence("first", "ok", step=0)
+    driver.record_evidence("second", "ok", step=1)
+
+    assert driver.verify()
+
+
+def test_default_workspace_is_current_directory(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    facts = detect_environment(environ={"HOME": str(tmp_path)})
+    assert facts.workspace == tmp_path

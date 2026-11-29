@@ -1,0 +1,134 @@
+"""Atomic workspace-local state for the portable cloud runtime.
+
+The state file is deliberately boring JSON.  A ChatGPT Work or Codex Cloud
+turn can inspect it, edit neither credentials nor a daemon database, and pass
+the directory to the next turn or to another machine.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any
+
+
+def _validate_records(value: object, name: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError(f"cloud {name} must be a list of objects")
+    return [dict(item) for item in value]
+
+
+@dataclass(slots=True)
+class CloudState:
+    version: int = 1
+    seed: str = ""
+    plan: list[str] = field(default_factory=list)
+    next_step: int = 0
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    verification_receipts: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> CloudState:
+        plan = value.get("plan", [])
+        evidence = value.get("evidence", [])
+        if not isinstance(plan, list) or not all(isinstance(item, str) for item in plan):
+            raise ValueError("cloud plan must be a list of strings")
+        if not isinstance(evidence, list) or not all(isinstance(item, dict) for item in evidence):
+            raise ValueError("cloud evidence must be a list of objects")
+        for item in evidence:
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("cloud evidence names must be non-empty strings")
+            step = item.get("step")
+            if step is not None and (
+                isinstance(step, bool) or not isinstance(step, int) or step < 0
+            ):
+                raise ValueError("cloud evidence steps must be non-negative integers")
+        next_step = value.get("next_step", 0)
+        if isinstance(next_step, bool) or not isinstance(next_step, int) or next_step < 0:
+            raise ValueError("cloud next_step must be a non-negative integer")
+        checkpoints = _validate_records(value.get("checkpoints", []), "checkpoints")
+        for item in checkpoints:
+            returncode = item.get("returncode")
+            if isinstance(returncode, bool) or not isinstance(returncode, int):
+                raise ValueError("cloud checkpoint returncodes must be integers")
+        receipts = _validate_records(
+            value.get("verification_receipts", []), "verification receipts"
+        )
+        return cls(
+            version=int(value.get("version", 1)),
+            seed=str(value.get("seed", "")),
+            plan=plan,
+            next_step=next_step,
+            evidence=evidence,
+            checkpoints=checkpoints,
+            verification_receipts=receipts,
+        )
+
+
+class CloudStateStore:
+    """Persist a cloud run beneath ``<workspace>/.ouroboros-cloud``."""
+
+    filename = "state.json"
+
+    def __init__(self, workspace: str | Path) -> None:
+        self.workspace = Path(workspace).expanduser().resolve()
+        self.root = self.workspace / ".ouroboros-cloud"
+        self.path = self.root / self.filename
+
+    def _ensure_root(self) -> None:
+        if self.workspace.exists() and not self.workspace.is_dir():
+            raise ValueError(f"cloud workspace is not a directory: {self.workspace}")
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        if self.root.is_symlink():
+            raise ValueError("cloud state directory must not be a symlink")
+        self.root.mkdir(parents=True, exist_ok=True)
+        if not self.root.is_dir():
+            raise ValueError(f"cloud state path is not a directory: {self.root}")
+        if self.path.is_symlink():
+            raise ValueError("cloud state file must not be a symlink")
+
+    def initialize(self) -> CloudState:
+        self._ensure_root()
+        if self.path.exists():
+            return self.load()
+        state = CloudState()
+        self.save(state)
+        return state
+
+    def load(self) -> CloudState:
+        self._ensure_root()
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return self.initialize()
+        if not isinstance(value, dict):
+            raise ValueError("cloud state must be a JSON object")
+        return CloudState.from_dict(value)
+
+    def save(self, state: CloudState) -> None:
+        self._ensure_root()
+        try:
+            json.dumps(state.to_dict())
+        except (TypeError, ValueError) as exc:
+            raise ValueError("cloud state contains values that are not JSON serializable") from exc
+        fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(state.to_dict(), stream, indent=2, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            try:
+                Path(temporary).unlink()
+            except FileNotFoundError:
+                pass
