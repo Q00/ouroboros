@@ -209,12 +209,23 @@ class VMExecutionRequest:
                 raise VMRuntimeError("idempotency_key must be non-empty text")
             if "\x00" in self.idempotency_key:
                 raise VMRuntimeError("idempotency_key must not contain NUL bytes")
-        if not isinstance(self.timeout_seconds, (int, float)) or not math.isfinite(
-            self.timeout_seconds
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
         ):
             raise VMRuntimeError("timeout_seconds must be finite")
         if self.timeout_seconds <= 0:
             raise VMRuntimeError("timeout_seconds must be positive")
+        if isinstance(self.artifact_paths, (str, bytes)) or not isinstance(
+            self.artifact_paths, Iterable
+        ):
+            raise VMRuntimeError("artifact_paths must be an iterable of text paths")
+        for path in self.artifact_paths:
+            if not isinstance(path, str) or not path.strip():
+                raise VMRuntimeError("artifact_paths must contain non-empty text paths")
+            if "\x00" in path:
+                raise VMRuntimeError("artifact_paths must not contain NUL bytes")
 
     @property
     def correlation_key(self) -> str:
@@ -626,8 +637,10 @@ class VMPersonalAgentRuntime:
         default_timeout_seconds: float = 300.0,
         max_output_chars: int = 64 * 1024,
     ) -> None:
-        if not isinstance(default_timeout_seconds, (int, float)) or not math.isfinite(
-            default_timeout_seconds
+        if (
+            isinstance(default_timeout_seconds, bool)
+            or not isinstance(default_timeout_seconds, (int, float))
+            or not math.isfinite(default_timeout_seconds)
         ):
             raise VMRuntimeError("default_timeout_seconds must be finite")
         if default_timeout_seconds <= 0:
@@ -657,6 +670,8 @@ class VMPersonalAgentRuntime:
         idempotency_key: str | None = None,
     ) -> VMExecutionReceipt:
         """Execute one command, or return the durable receipt for its retry."""
+        if isinstance(artifact_paths, (str, bytes)):
+            raise VMRuntimeError("artifact_paths must be an iterable of text paths")
         request = VMExecutionRequest(
             dispatch_id=dispatch_id,
             session_id=session_id,

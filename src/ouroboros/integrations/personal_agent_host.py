@@ -16,8 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import hashlib
 import json
+import os
+from pathlib import Path
 import shlex
+import tempfile
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -230,6 +234,7 @@ class HostExecutionReceipt:
     auto_session_id: str
     job_id: str
     status: str
+    start_key: str = ""
     cursor: int = 0
     is_terminal: bool = False
     result_available: bool = False
@@ -261,6 +266,7 @@ class HostExecutionReceipt:
             "auto_session_id": self.auto_session_id,
             "job_id": self.job_id,
             "status": self.status,
+            "start_key": self.start_key,
             "cursor": self.cursor,
             "is_terminal": self.is_terminal,
             "result_available": self.result_available,
@@ -281,6 +287,98 @@ class HostExecutionReceipt:
                 "arguments": self.resume_arguments,
             },
         }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> HostExecutionReceipt:
+        """Restore durable lifecycle state without live MCP response objects."""
+        return _host_receipt_from_dict(cls, value)
+
+
+class HostReceiptStore(Protocol):
+    """Persistence seam for explicit host starts across adapter restarts."""
+
+    def get(self, key: str) -> HostExecutionReceipt | None:
+        """Read one receipt."""
+
+    def put(self, key: str, receipt: HostExecutionReceipt) -> None:
+        """Persist one receipt."""
+
+    def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
+        """Atomically persist a first receipt for a key."""
+
+
+class MemoryHostReceiptStore:
+    """Small in-memory store for hosts that do not need process restart recovery."""
+
+    def __init__(self) -> None:
+        self._receipts: dict[str, HostExecutionReceipt] = {}
+
+    def get(self, key: str) -> HostExecutionReceipt | None:
+        return self._receipts.get(key)
+
+    def put(self, key: str, receipt: HostExecutionReceipt) -> None:
+        self._receipts[key] = receipt
+
+    def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
+        existing = self._receipts.get(key)
+        if existing is not None:
+            return existing
+        self._receipts[key] = receipt
+        return None
+
+
+class JsonHostReceiptStore:
+    """Atomic JSON store for host receipts that must survive process restarts."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory).expanduser().resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, key: str) -> Path:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return self.directory / f"{digest}.json"
+
+    def get(self, key: str) -> HostExecutionReceipt | None:
+        path = self._path(key)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise HostAdapterError(f"corrupt host receipt for {key!r}") from exc
+        if not isinstance(raw, Mapping):
+            raise HostAdapterError(f"corrupt host receipt for {key!r}")
+        return HostExecutionReceipt.from_dict(raw)
+
+    def put(self, key: str, receipt: HostExecutionReceipt) -> None:
+        path = self._path(key)
+        fd, temporary = tempfile.mkstemp(prefix=".host-receipt-", suffix=".tmp", dir=self.directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
+        path = self._path(key)
+        fd, temporary = tempfile.mkstemp(prefix=".host-receipt-", suffix=".tmp", dir=self.directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                return self.get(key)
+            return None
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
 
 @dataclass(slots=True)
@@ -429,17 +527,21 @@ def _new_request_id() -> str:
 def _start_key(
     invocation: HostInvocation,
     cwd: str | None,
-) -> tuple[str | None, str, str, str]:
+) -> str:
     action = (
         f"resume:{invocation.resume_auto_session_id}"
         if invocation.is_resume
         else f"goal:{invocation.goal}"
     )
-    return (
-        invocation.host_session_id,
-        invocation.command_prefix.casefold(),
-        action,
-        cwd or "",
+    return json.dumps(
+        [
+            invocation.host_session_id,
+            invocation.command_prefix.casefold(),
+            action,
+            cwd or "",
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
     )
 
 
@@ -543,13 +645,15 @@ class PersonalAgentHostAdapter:
         host_name: str = "personal_agent",
         invocation_prefixes: Iterable[str] = _DEFAULT_INVOCATION_PREFIXES,
         expected_runtime_backend: str | None = "host",
+        receipt_store: HostReceiptStore | None = None,
     ) -> None:
         self.transport = transport
         self.host_name = host_name
         self.invocation_prefixes = tuple(invocation_prefixes)
         self.expected_runtime_backend = expected_runtime_backend
+        self.receipt_store = receipt_store or MemoryHostReceiptStore()
         self._start_locks = KeyedAsyncLockPool()
-        self._start_receipts: dict[tuple[str | None, str, str, str], HostExecutionReceipt] = {}
+        self._start_receipts: dict[str, HostExecutionReceipt] = {}
 
     @property
     def required_tools(self) -> tuple[str, ...]:
@@ -615,6 +719,10 @@ class PersonalAgentHostAdapter:
             cached = self._start_receipts.get(key)
             if cached is not None:
                 return cached
+            persisted = self.receipt_store.get(key)
+            if persisted is not None:
+                self._start_receipts[key] = persisted
+                return persisted
             response = await self._call(START_AUTO_TOOL, arguments)
             payload = response.payload
             runtime_backend = payload.get("runtime_backend")
@@ -638,9 +746,12 @@ class PersonalAgentHostAdapter:
                 payload=payload,
                 response=response,
                 start_response=response,
+                start_key=key,
             )
-            self._start_receipts[key] = receipt
-            return receipt
+            claim = self.receipt_store.put_if_absent(key, receipt)
+            cached = claim or receipt
+            self._start_receipts[key] = cached
+            return cached
 
     async def wait(
         self,
@@ -669,8 +780,12 @@ class PersonalAgentHostAdapter:
             },
         )
         payload = response.payload
-        pending = _pending_dispatches(payload.get("pending_host_dispatches"), JOB_WAIT_TOOL)
-        return _updated_receipt(receipt, payload, response, pending=pending)
+        pending = (
+            _pending_dispatches(payload["pending_host_dispatches"], JOB_WAIT_TOOL)
+            if "pending_host_dispatches" in payload
+            else receipt.pending_host_dispatches
+        )
+        return self._persist_receipt(_updated_receipt(receipt, payload, response, pending=pending))
 
     async def submit_dispatch(
         self,
@@ -732,25 +847,42 @@ class PersonalAgentHostAdapter:
             for item in receipt.pending_host_dispatches
             if item.dispatch_id != dispatch.dispatch_id
         )
-        return replace(receipt, pending_host_dispatches=remaining, last_submission=payload)
+        return self._persist_receipt(
+            replace(receipt, pending_host_dispatches=remaining, last_submission=payload)
+        )
 
     async def result(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Fetch and preserve terminal Seed/execution/evaluation evidence."""
         response = await self._call(JOB_RESULT_TOOL, {"job_id": receipt.job_id})
         payload = response.payload
-        pending = _pending_dispatches(payload.get("pending_host_dispatches"), JOB_RESULT_TOOL)
-        return _updated_receipt(
-            receipt,
-            payload,
-            response,
-            pending=pending,
-            result_response=response,
+        pending = (
+            _pending_dispatches(payload["pending_host_dispatches"], JOB_RESULT_TOOL)
+            if "pending_host_dispatches" in payload
+            else receipt.pending_host_dispatches
+        )
+        return self._persist_receipt(
+            _updated_receipt(
+                receipt,
+                payload,
+                response,
+                pending=pending,
+                result_response=response,
+            )
         )
 
     async def cancel(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Request cancellation while retaining the correlated receipt."""
         response = await self._call(CANCEL_JOB_TOOL, {"job_id": receipt.job_id})
-        return _updated_receipt(receipt, response.payload, response, pending=())
+        return self._persist_receipt(
+            _updated_receipt(receipt, response.payload, response, pending=())
+        )
+
+    def _persist_receipt(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        """Persist and refresh the in-process cache after every lifecycle response."""
+        if receipt.start_key:
+            self.receipt_store.put(receipt.start_key, receipt)
+            self._start_receipts[receipt.start_key] = receipt
+        return receipt
 
     async def _call(self, tool_name: str, arguments: dict[str, Any]) -> HostToolResponse:
         caller = getattr(self.transport, "call_tool", self.transport)
@@ -785,12 +917,14 @@ class GrokBotHostAdapter(PersonalAgentHostAdapter):
         *,
         invocation_prefixes: Iterable[str] = _DEFAULT_INVOCATION_PREFIXES,
         vm_profile: GrokBotVMProfile = GROK_BOT_VM_PROFILE,
+        receipt_store: HostReceiptStore | None = None,
     ) -> None:
         super().__init__(
             transport,
             host_name=GROK_BOT_HOST_NAME,
             invocation_prefixes=invocation_prefixes,
             expected_runtime_backend="host",
+            receipt_store=receipt_store,
         )
         self.vm_profile = vm_profile
 
@@ -877,6 +1011,7 @@ def _receipt_from_payload(
     payload: Mapping[str, Any],
     response: HostToolResponse,
     start_response: HostToolResponse,
+    start_key: str = "",
 ) -> HostExecutionReceipt:
     state = dict(payload)
     return HostExecutionReceipt(
@@ -885,6 +1020,7 @@ def _receipt_from_payload(
         auto_session_id=auto_session_id,
         job_id=job_id,
         status=str(payload.get("status") or "queued"),
+        start_key=start_key,
         cursor=_non_negative_cursor(payload.get("cursor")),
         is_terminal=bool(payload.get("is_terminal", False)),
         result_available=bool(payload.get("result_available", False)),
@@ -905,6 +1041,76 @@ def _receipt_from_payload(
     )
 
 
+def _host_receipt_from_dict(
+    receipt_type: type[HostExecutionReceipt], value: Mapping[str, Any]
+) -> HostExecutionReceipt:
+    request = _model_mapping(value.get("request"))
+    if request is None:
+        raise HostAdapterError("host receipt is missing request state")
+
+    def optional_text(item: Any) -> str | None:
+        return item.strip() if isinstance(item, str) and item.strip() else None
+
+    invocation = HostInvocation(
+        request_id=_required_text(request, "request_id", "host receipt"),
+        host_session_id=optional_text(request.get("host_session_id")),
+        raw_message=_required_text(request, "raw_message", "host receipt"),
+        command_prefix=_required_text(request, "command_prefix", "host receipt"),
+        goal=optional_text(request.get("goal")),
+        resume_auto_session_id=optional_text(request.get("resume_auto_session_id")),
+        explicit=request.get("explicit") is True,
+    )
+    pending_value = value.get("pending_host_dispatches", ())
+    if not isinstance(pending_value, Sequence) or isinstance(
+        pending_value, (str, bytes, bytearray)
+    ):
+        raise HostAdapterError("host receipt pending dispatches must be a list")
+    pending: list[PendingHostDispatch] = []
+    for item in pending_value:
+        raw = _model_mapping(item)
+        if raw is None:
+            raise HostAdapterError("host receipt pending dispatch must be an object")
+        working_directory = raw.get("working_directory")
+        if working_directory is not None and not isinstance(working_directory, str):
+            raise HostAdapterError("host receipt working_directory must be text")
+        pending.append(
+            PendingHostDispatch(
+                dispatch_id=_required_text(raw, "dispatch_id", "host receipt"),
+                fanout_id=_required_text(raw, "fanout_id", "host receipt"),
+                session_id=_required_text(raw, "session_id", "host receipt"),
+                result_correlation_key=_required_text(
+                    raw, "result_correlation_key", "host receipt"
+                ),
+                submit_tool=_required_text(raw, "submit_tool", "host receipt"),
+                prompt=_required_text(raw, "prompt", "host receipt"),
+                working_directory=working_directory,
+                actionable=raw.get("actionable") is True,
+                raw=_mapping_value(raw.get("raw")),
+            )
+        )
+    return receipt_type(
+        host_name=_required_text(value, "host", "host receipt"),
+        invocation=invocation,
+        auto_session_id=_required_text(value, "auto_session_id", "host receipt"),
+        job_id=_required_text(value, "job_id", "host receipt"),
+        status=str(value.get("status") or "queued"),
+        start_key=str(value.get("start_key") or _start_key(invocation, None)),
+        cursor=_non_negative_cursor(value.get("cursor")),
+        is_terminal=value.get("is_terminal") is True,
+        result_available=value.get("result_available") is True,
+        links=_mapping_value(value.get("links")),
+        pending_host_dispatches=tuple(pending),
+        seed=_mapping_value(value.get("seed")),
+        execution=_mapping_value(value.get("execution")),
+        evaluation=_mapping_value(value.get("evaluation")),
+        verification=_mapping_value(value.get("verification")),
+        failure=_mapping_value(value.get("failure")),
+        recovery=_mapping_value(value.get("recovery")),
+        state=_mapping_value(value.get("state")),
+        last_submission=_mapping_value(value.get("last_submission")),
+    )
+
+
 def _updated_receipt(
     receipt: HostExecutionReceipt,
     payload: Mapping[str, Any],
@@ -917,7 +1123,7 @@ def _updated_receipt(
     return replace(
         receipt,
         status=str(payload.get("status") or receipt.status),
-        cursor=_non_negative_cursor(payload.get("cursor", receipt.cursor)),
+        cursor=max(receipt.cursor, _non_negative_cursor(payload.get("cursor", receipt.cursor))),
         is_terminal=bool(
             payload.get(
                 "is_terminal",
@@ -1026,10 +1232,13 @@ __all__ = [
     "HostAdapterError",
     "HostCapabilityNegotiation",
     "HostExecutionReceipt",
+    "HostReceiptStore",
     "HostInvocation",
     "HostSubmissionError",
     "HostToolResponse",
     "HostToolTransport",
+    "JsonHostReceiptStore",
+    "MemoryHostReceiptStore",
     "MCPToolTransport",
     "PendingHostDispatch",
     "PersonalAgentHostAdapter",

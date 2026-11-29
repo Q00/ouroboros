@@ -11,7 +11,9 @@ The runtime maps an approved host workspace to the VM workspace, persists a
 structured receipt for each `session_id` and `dispatch_id`, and records output,
 exit status, execution IDs, and artifact hashes. `JsonVMReceiptStore` can be
 placed under the project’s `.ouroboros` state directory so a host restart can
-find the previous receipt.
+find the previous receipt. Input boundaries reject a single string passed as an
+artifact iterable and reject boolean timeout values, which otherwise look
+numeric in Python but do not represent a deliberate runtime setting.
 
 Host dispatches may identify their working directory in either approved host
 path notation or approved VM path notation. Both forms are canonicalized and

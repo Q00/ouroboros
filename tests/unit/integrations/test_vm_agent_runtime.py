@@ -184,6 +184,32 @@ def test_invalid_explicit_idempotency_keys_are_rejected(key: str) -> None:
         )
 
 
+def test_vm_request_rejects_boolean_timeout_and_string_artifact_iterables() -> None:
+    with pytest.raises(VMRuntimeError, match="timeout_seconds must be finite"):
+        VMExecutionRequest(
+            dispatch_id="dispatch",
+            session_id="session",
+            command="echo test",
+            timeout_seconds=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_execute_command_rejects_a_single_artifact_string(tmp_path: Path) -> None:
+    runtime = VMPersonalAgentRuntime(
+        RecordingCommand(),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    with pytest.raises(VMRuntimeError, match="artifact_paths must be an iterable"):
+        await runtime.execute_command(
+            "pytest -q",
+            dispatch_id="artifact-string",
+            session_id="session",
+            artifact_paths="result.json",
+        )
+
+
 @pytest.mark.asyncio
 async def test_command_transport_maps_cwd_and_idempotency_key(tmp_path: Path) -> None:
     target = RecordingCommand()

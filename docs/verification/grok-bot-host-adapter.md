@@ -266,7 +266,63 @@ uv run ruff check src/ouroboros/integrations tests/unit/integrations tests/integ
 All checks passed!
 ```
 
-The root scratch `STATUS.md` was removed from the branch as required by the
-independent hygiene review. The live paid Grok Bot account and provider-side VM
-execution remain unverified. The runtime evidence in this entry uses
-deterministic fake command and MCP transports.
+No root `STATUS.md` exists in the final worktree or branch diff; the tracked
+root `STATE.md` remains the required execution anchor. The live paid Grok Bot
+account and provider-side VM execution remain unverified. The runtime evidence
+in this entry uses deterministic fake command and MCP transports.
+
+## Evolution round 4 continuation: durable host state and sparse polling
+
+Date: 2026-11-30 (Asia/Seoul)
+
+This follow-up audit re-read the full integration diff and compared the
+documented restart contract with the actual host adapter lifecycle. Three
+additional concrete gaps were reproduced before the fixes:
+
+- The host adapter's duplicate-start cache existed only in memory. Recreating
+  the adapter after a host restart called `ouroboros_start_auto` again for the
+  same explicit conversation request.
+- A normal `ouroboros_job_wait` snapshot can omit
+  `pending_host_dispatches` when there is no new event. The adapter previously
+  treated omission as an empty list and lost an actionable dispatch. A stale
+  lower cursor could also move the local cursor backwards and replay events.
+- Python accepted `True` as a timeout and a string as an iterable of artifact
+  paths. Those values crossed the VM request boundary as misleading runtime
+  settings (`1` second or one-character paths).
+
+The adapter now provides `JsonHostReceiptStore`, uses a deterministic key from
+the host session, explicit command, goal/resume target, and cwd, and atomically
+stores the latest receipt after start, wait, submission, result, and cancel.
+Sparse polling preserves pending dispatches when the field is absent and keeps
+the cursor monotonic. `VMExecutionRequest` and `VMPersonalAgentRuntime` reject
+the ambiguous VM inputs before a transport call.
+
+New automated coverage proves all three fixes:
+
+- `test_json_receipt_store_prevents_a_duplicate_start_after_host_restart`
+  persists a cursor update and reloads it through a fresh adapter while the
+  fake host receives only one start call.
+- `test_sparse_wait_snapshot_preserves_pending_dispatch_and_cursor` verifies
+  pending dispatch retention and stale-cursor rejection.
+- `test_vm_request_rejects_boolean_timeout_and_string_artifact_iterables` and
+  `test_execute_command_rejects_a_single_artifact_string` verify the VM input
+  boundary.
+
+Round-4 continuation evidence:
+
+```text
+uv run pytest tests/unit/integrations/ tests/integration/host/ -q
+87 passed
+uv run ruff check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+All checks passed!
+uv run mypy src/ouroboros
+Success: no issues found in 819 source files
+python3 scripts/check-module-size.py --baseline-ref origin/main
+module-size: OK (818 modules, cap 2000, 23 grandfathered)
+```
+
+The durable receipt store, fake MCP/command transports, and sparse polling
+cases are **[Verified locally]**. VM and host execution remain
+**[Simulated VM/Fake Host E2E]**. A paid live Grok Bot account, provider VM,
+private Bot API, and cloud-side execution remain **[Unverified: live paid
+Grokbot account]**.

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
 from ouroboros.integrations.personal_agent_host import (
     HostAdapterError,
+    JsonHostReceiptStore,
     MCPToolTransport,
     PersonalAgentHostAdapter,
     normalize_tool_response,
@@ -161,3 +163,110 @@ async def test_adapter_rejects_a_non_host_runtime_before_claiming_execution() ->
 
     with pytest.raises(HostAdapterError, match="expected host runtime"):
         await adapter.start("/ouroboros do work")
+
+
+@pytest.mark.asyncio
+async def test_json_receipt_store_prevents_a_duplicate_start_after_host_restart(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-persisted",
+                    "auto_session_id": "auto-persisted",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        assert name == "ouroboros_job_wait"
+        return {
+            "meta": {
+                "job_id": "job-persisted",
+                "auto_session_id": "auto-persisted",
+                "runtime_backend": "host",
+                "status": "running",
+                "cursor": 4,
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    first_adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    first = await first_adapter.start(
+        "/ouroboros persist this request",
+        host_session_id="conversation-1",
+        cwd="/workspace",
+    )
+    assert first is not None
+    await first_adapter.wait(first)
+
+    second = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros persist this request",
+        host_session_id="conversation-1",
+        cwd="/workspace",
+    )
+
+    assert second is not None
+    assert second.cursor == 4
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_sparse_wait_snapshot_preserves_pending_dispatch_and_cursor() -> None:
+    pending = {
+        "dispatch_id": "dispatch-1",
+        "fanout_id": "fanout-1",
+        "session_id": "auto-1",
+        "result_correlation_key": "result",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "actionable": True,
+        "subagents": [{"prompt": "run it", "context": {}}],
+    }
+    wait_calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal wait_calls
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-1",
+                    "auto_session_id": "auto-1",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        wait_calls += 1
+        if wait_calls == 1:
+            return {
+                "meta": {
+                    "job_id": "job-1",
+                    "auto_session_id": "auto-1",
+                    "runtime_backend": "host",
+                    "status": "running",
+                    "cursor": 2,
+                    "pending_host_dispatches": [pending],
+                }
+            }
+        return {
+            "meta": {
+                "job_id": "job-1",
+                "auto_session_id": "auto-1",
+                "runtime_backend": "host",
+                "status": "running",
+                "cursor": 1,
+            }
+        }
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    receipt = await adapter.start("/ouroboros sparse polling")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    repeated = await adapter.wait(waiting)
+
+    assert len(repeated.pending_host_dispatches) == 1
+    assert repeated.pending_host_dispatches[0].dispatch_id == "dispatch-1"
+    assert repeated.cursor == 2

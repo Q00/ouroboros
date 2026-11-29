@@ -66,9 +66,16 @@ an MCP SDK dependency to the base package.
 The smallest host implementation is equivalent to:
 
 ```python
-from ouroboros.integrations import GrokBotHostAdapter, MCPToolTransport
+from ouroboros.integrations import (
+    GrokBotHostAdapter,
+    JsonHostReceiptStore,
+    MCPToolTransport,
+)
 
-adapter = GrokBotHostAdapter(MCPToolTransport(mcp_client))
+adapter = GrokBotHostAdapter(
+    MCPToolTransport(mcp_client),
+    receipt_store=JsonHostReceiptStore(".ouroboros/host-receipts"),
+)
 receipt = await adapter.start(
     message,
     host_session_id=host_conversation_id,
@@ -97,7 +104,12 @@ correlation-mismatched dispatch is rejected and must not be replayed.
 The receipt records the host name, request ID, host session ID, Auto session ID,
 job ID, cursor, current state, pending dispatch identity, Seed, execution,
 evaluation, verification, failure, recovery, and a resume call. Unknown server
-fields remain in `state` for forward compatibility.
+fields remain in `state` for forward compatibility. `JsonHostReceiptStore`
+atomically stores the receipt after every lifecycle response, so a restarted
+adapter reloads the latest cursor and pending dispatches instead of starting a
+second Auto session for the same explicit request. Use a stable
+`host_session_id` for each conversation; without one, identical requests share
+the deterministic fallback key.
 
 ## Runtime and execution location
 
@@ -130,8 +142,9 @@ existing session-scope limitation is removed.
 
 ## Recovery and failure handling
 
-- Persist `auto_session_id`, `job_id`, and the latest `cursor` after every
-  response.
+- Configure `JsonHostReceiptStore` and let the adapter persist
+  `auto_session_id`, `job_id`, the latest monotonic `cursor`, and pending
+  dispatches after every response.
 - Resume with `ouroboros_start_auto` and `{"resume": "<auto_session_id>"}`;
   do not start a new goal when recovering an existing session.
 - Poll `ouroboros_job_wait` after a transport or host restart. Persisted Auto
