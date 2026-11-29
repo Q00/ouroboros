@@ -30,21 +30,22 @@ def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
     writing anything to the destination.
     """
     store = CloudStateStore(workspace)
-    state = store.initialize()
-    state_payload = _json_bytes(state.to_dict())
-    patch_payload = _git_patch(store.workspace, state)
-    files = {_STATE_NAME: state_payload}
-    if patch_payload:
-        files[_PATCH_NAME] = patch_payload
-    files[_BOOTSTRAP_NAME] = _bootstrap_payload()
-    if any(len(payload) > _MAX_MEMBER_SIZE for payload in files.values()):
-        raise ValueError(f"cloud bundle member exceeds {_MAX_MEMBER_SIZE} bytes")
-    files[_MANIFEST_NAME] = _json_bytes(_manifest(files, state))
+    with store.lock():
+        state = store.initialize()
+        state_payload = _json_bytes(state.to_dict())
+        patch_payload = _git_patch(store.workspace, state)
+        files = {_STATE_NAME: state_payload}
+        if patch_payload:
+            files[_PATCH_NAME] = patch_payload
+        files[_BOOTSTRAP_NAME] = _bootstrap_payload()
+        if any(len(payload) > _MAX_MEMBER_SIZE for payload in files.values()):
+            raise ValueError(f"cloud bundle member exceeds {_MAX_MEMBER_SIZE} bytes")
+        files[_MANIFEST_NAME] = _json_bytes(_manifest(files, state))
 
-    destination_path = Path(destination).expanduser().resolve()
-    destination_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_deterministic_tar(destination_path, files)
-    return destination_path
+        destination_path = Path(destination).expanduser().resolve()
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_deterministic_tar(destination_path, files)
+        return destination_path
 
 
 def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
@@ -61,27 +62,28 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
     target = destination / ".ouroboros-cloud"
     if target.is_symlink():
         raise ValueError("cloud import directory must not be a symlink")
+    store = CloudStateStore(destination)
+    with store.lock():
+        files = _read_and_validate_bundle(Path(bundle).expanduser().resolve())
+        manifest = _decode_manifest(files.get(_MANIFEST_NAME))
+        _verify_manifest(manifest, files)
+        state = _decode_state(files[_STATE_NAME])
+        patch = files.get(_PATCH_NAME)
+        if patch:
+            _check_patch_base(destination, state)
+            _check_patch(destination, patch)
 
-    files = _read_and_validate_bundle(Path(bundle).expanduser().resolve())
-    manifest = _decode_manifest(files.get(_MANIFEST_NAME))
-    _verify_manifest(manifest, files)
-    state = _decode_state(files[_STATE_NAME])
-    patch = files.get(_PATCH_NAME)
-    if patch:
-        _check_patch_base(destination, state)
-        _check_patch(destination, patch)
-
-    _validate_import_targets(destination)
-    if patch:
-        # Keep the existing portable checkpoint until the patch has applied.
-        # A host or injected subprocess failure must not publish half an import.
-        _apply_patch(destination, patch)
-    target.mkdir(parents=True, exist_ok=True)
-    _write_regular_file(target / "state.json", files[_STATE_NAME])
-    _write_regular_file(destination / "bootstrap.sh", files[_BOOTSTRAP_NAME])
-    # Re-read after the atomic state replacement as a final schema check.
-    CloudStateStore(destination).load()
-    return target / "state.json"
+        _validate_import_targets(destination)
+        if patch:
+            # Keep the existing portable checkpoint until the patch has applied.
+            # A host or injected subprocess failure must not publish half an import.
+            _apply_patch(destination, patch)
+        target.mkdir(parents=True, exist_ok=True)
+        _write_regular_file(target / "state.json", files[_STATE_NAME])
+        _write_regular_file(destination / "bootstrap.sh", files[_BOOTSTRAP_NAME])
+        # Re-read after the atomic state replacement as a final schema check.
+        store.load()
+        return target / "state.json"
 
 
 def _json_bytes(value: object) -> bytes:

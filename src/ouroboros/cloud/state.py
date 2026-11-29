@@ -7,12 +7,16 @@ the directory to the next turn or to another machine.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
 import tempfile
 from typing import Any
+
+from ouroboros.core.file_lock import file_lock
 
 _SUPPORTED_VERSION = 1
 
@@ -137,9 +141,16 @@ class CloudStateStore:
         if not self.root.is_dir():
             raise ValueError(f"cloud state path is not a directory: {self.root}")
         if self.path.is_symlink():
-            raise ValueError("cloud state file must not be a symlink")
+            raise ValueError("cloud state file must be a regular file")
         if self.path.exists() and not self.path.is_file():
             raise ValueError("cloud state file must be a regular file")
+
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        """Serialize cloud state transactions across host-turn processes."""
+        self._ensure_root()
+        with file_lock(self.path):
+            yield
 
     def initialize(self) -> CloudState:
         self._ensure_root()
@@ -161,14 +172,15 @@ class CloudStateStore:
 
     def save(self, state: CloudState) -> None:
         self._ensure_root()
+        payload = state.to_dict()
         try:
-            json.dumps(state.to_dict())
+            json.dumps(payload)
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud state contains values that are not JSON serializable") from exc
         fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.root)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(state.to_dict(), stream, indent=2, sort_keys=True)
+                json.dump(payload, stream, indent=2, sort_keys=True)
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())

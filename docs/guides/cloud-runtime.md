@@ -23,6 +23,14 @@ ooo cloud bundle-export portable.tar.gz --workspace .
 ooo cloud bundle-import portable.tar.gz --workspace ./restored
 ```
 
+Verification is fail-closed. A valid run has at least one planned step, one
+persisted checkpoint, successful return codes, and non-whitespace evidence
+covering every planned step. The most recent 64 verification receipts are
+retained so repeated host-turn checks cannot grow the state file without
+bound. Cloud state mutations and bundle transfers use a workspace-local file
+lock, so concurrent host turns consume each planned step exactly once and an
+export observes one consistent state-and-patch snapshot.
+
 Bundles contain the JSON state, a bootstrap marker, and (when the workspace is
 a Git checkout) a binary-safe `execution.patch` relative to the revision
 recorded when the run was initialized. The patch includes safe, non-ignored

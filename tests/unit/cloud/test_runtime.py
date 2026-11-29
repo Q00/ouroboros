@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 from ouroboros.cloud.bootstrap import bootstrap_bundle
 import ouroboros.cloud.bundle as bundle_module
 from ouroboros.cloud.bundle import _bootstrap_payload, export_bundle, import_bundle
-from ouroboros.cloud.driver import CloudDriver
+from ouroboros.cloud.driver import _MAX_VERIFICATION_RECEIPTS, CloudDriver
 from ouroboros.cloud.environment import detect_environment
 from ouroboros.cloud.state import CloudStateStore
 
@@ -74,10 +75,15 @@ def test_missing_home_and_xdg_are_restricted(tmp_path: Path) -> None:
 def test_local_host_with_portable_runtime_dir_is_not_marked_limited(
     tmp_path: Path, monkeypatch
 ) -> None:
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: "/tmp")
-    home = Path.home()
+    home = tmp_path / "portable-home"
     xdg = home / ".config"
     runtime = home / ".runtime"
+    home.mkdir()
+    xdg.mkdir()
+    runtime.mkdir()
+    host_tmp = tmp_path / "host-tmp"
+    host_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(host_tmp))
     facts = detect_environment(
         tmp_path / "project",
         {
@@ -311,10 +317,35 @@ def test_bundle_patch_rejects_local_branch_that_moved(tmp_path: Path) -> None:
 def test_driver_evidence_and_verify(tmp_path: Path) -> None:
     driver = CloudDriver(tmp_path)
     driver.init()
-    driver.plan([])
+    driver.plan(["true"])
+    assert driver.next() is not None
     driver.record_evidence("tests", "passed")
     assert driver.verify()
     assert driver.state.verification_receipts[-1]["complete"] is True
+
+
+def test_verify_rejects_init_only_state(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+
+    assert not driver.verify()
+
+
+def test_verify_rejects_empty_plan(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan([])
+    driver.record_evidence("run", "observed")
+
+    assert not driver.verify()
+
+
+def test_verify_rejects_whitespace_only_evidence(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    assert driver.next() is not None
+    driver.record_evidence("command", " \n\t ")
+
+    assert not driver.verify()
 
 
 def test_verify_rejects_empty_required_step_evidence(tmp_path: Path) -> None:
@@ -462,6 +493,44 @@ def test_record_evidence_can_target_a_specific_step(tmp_path: Path) -> None:
     driver.record_evidence("second", "ok", step=1)
 
     assert driver.verify()
+
+
+def test_concurrent_next_calls_serialize_the_state_cursor(tmp_path: Path) -> None:
+    if not Path("/bin/sh").exists():
+        pytest.skip("cloud host-turn execution requires /bin/sh")
+    driver = CloudDriver(tmp_path)
+    step_count = 24
+    driver.plan(["sleep 0.01; printf x >> output.txt"] * step_count)
+
+    def drain() -> list[int]:
+        worker = CloudDriver(tmp_path)
+        indexes: list[int] = []
+        while True:
+            result = worker.next()
+            if result is None:
+                return indexes
+            indexes.append(result.index)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [future.result() for future in (pool.submit(drain) for _ in range(4))]
+
+    indexes = [index for worker_indexes in results for index in worker_indexes]
+    assert sorted(indexes) == list(range(step_count))
+    assert CloudDriver(tmp_path).state.next_step == step_count
+    assert (tmp_path / "output.txt").read_text(encoding="utf-8") == "x" * step_count
+
+
+def test_verify_retains_bounded_receipt_history(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    assert driver.next() is not None
+    driver.record_evidence("command", "observed")
+
+    for _ in range(_MAX_VERIFICATION_RECEIPTS + 8):
+        assert driver.verify()
+
+    state = driver.state
+    assert len(state.verification_receipts) == _MAX_VERIFICATION_RECEIPTS
 
 
 def test_default_workspace_is_current_directory(tmp_path: Path, monkeypatch) -> None:

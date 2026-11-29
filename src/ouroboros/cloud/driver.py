@@ -12,6 +12,8 @@ from typing import Any
 from ouroboros.cloud.state import CloudState, CloudStateStore
 from ouroboros.runtime.child_env import build_child_env
 
+_MAX_VERIFICATION_RECEIPTS = 64
+
 
 @dataclass(frozen=True, slots=True)
 class StepResult:
@@ -39,27 +41,30 @@ class CloudDriver:
 
     @property
     def state(self) -> CloudState:
-        return self.store.load()
+        with self.store.lock():
+            return self.store.load()
 
     def init(self, seed: str = "") -> CloudState:
-        state = self.store.initialize()
-        self._record_git_baseline(state)
-        if seed:
-            state.seed = seed
-        self.store.save(state)
-        return state
+        with self.store.lock():
+            state = self.store.initialize()
+            self._record_git_baseline(state)
+            if seed:
+                state.seed = seed
+            self.store.save(state)
+            return state
 
     def plan(self, steps: list[str]) -> CloudState:
-        state = self.store.initialize()
-        self._record_git_baseline(state)
         if not all(isinstance(step, str) and step.strip() for step in steps):
             raise ValueError("cloud plan steps must be non-empty strings")
-        state.plan = list(steps)
-        state.next_step = 0
-        state.checkpoints.clear()
-        state.verification_receipts.clear()
-        self.store.save(state)
-        return state
+        with self.store.lock():
+            state = self.store.initialize()
+            self._record_git_baseline(state)
+            state.plan = list(steps)
+            state.next_step = 0
+            state.checkpoints.clear()
+            state.verification_receipts.clear()
+            self.store.save(state)
+            return state
 
     def _record_git_baseline(self, state: CloudState) -> None:
         """Remember the immutable revision to which a cloud patch belongs."""
@@ -100,36 +105,39 @@ class CloudDriver:
         state.git_branch = branch.stdout.strip() or None
 
     def next(self, *, env: Mapping[str, str] | None = None) -> StepResult | None:
-        state = self.store.load()
-        if state.next_step >= len(state.plan):
-            return None
-        index = state.next_step
-        command = state.plan[index]
-        child_env = build_child_env(
-            base_env={**os.environ, **(env or {})},
-            max_depth=1_000_000,
-            depth_error_factory=RuntimeError,
-            post_build=_force_noninteractive_git,
-        )
-        completed = subprocess.run(
-            ["/bin/sh", "-c", command],
-            cwd=self.store.workspace,
-            env=child_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        state.next_step += 1
-        state.checkpoints.append(
-            {
-                **StepResult(
-                    index, command, completed.returncode, completed.stdout, completed.stderr
-                ).to_dict(),
-                "next_step": state.next_step,
-            }
-        )
-        self.store.save(state)
-        return StepResult(index, command, completed.returncode, completed.stdout, completed.stderr)
+        with self.store.lock():
+            state = self.store.load()
+            if state.next_step >= len(state.plan):
+                return None
+            index = state.next_step
+            command = state.plan[index]
+            child_env = build_child_env(
+                base_env={**os.environ, **(env or {})},
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            )
+            completed = subprocess.run(
+                ["/bin/sh", "-c", command],
+                cwd=self.store.workspace,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            state.next_step += 1
+            state.checkpoints.append(
+                {
+                    **StepResult(
+                        index, command, completed.returncode, completed.stdout, completed.stderr
+                    ).to_dict(),
+                    "next_step": state.next_step,
+                }
+            )
+            self.store.save(state)
+            return StepResult(
+                index, command, completed.returncode, completed.stdout, completed.stderr
+            )
 
     def record_evidence(self, name: str, value: Any, step: int | None = None) -> CloudState:
         if not name.strip():
@@ -140,55 +148,63 @@ class CloudDriver:
             json_value = _json_value(value)
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud evidence must be JSON serializable") from exc
-        state = self.store.load()
-        if step is not None and step >= len(state.plan):
-            raise ValueError("cloud evidence step is outside the planned steps")
-        evidence_step = step
-        if evidence_step is None and state.next_step > 0:
-            evidence_step = state.next_step - 1
-        record: dict[str, Any] = {"name": name, "value": json_value}
-        if evidence_step is not None:
-            record["step"] = evidence_step
-        state.evidence.append(record)
-        self.store.save(state)
-        return state
+        with self.store.lock():
+            state = self.store.load()
+            if step is not None and step >= len(state.plan):
+                raise ValueError("cloud evidence step is outside the planned steps")
+            evidence_step = step
+            if evidence_step is None and state.next_step > 0:
+                evidence_step = state.next_step - 1
+            record: dict[str, Any] = {"name": name, "value": json_value}
+            if evidence_step is not None:
+                record["step"] = evidence_step
+            state.evidence.append(record)
+            self.store.save(state)
+            return state
 
     def verify(self) -> bool:
-        state = self.store.load()
-        checkpoints_complete = len(state.checkpoints) == len(state.plan)
-        steps_succeeded = all(checkpoint.get("returncode") == 0 for checkpoint in state.checkpoints)
-        checkpoint_errors = _checkpoint_errors(state)
-        required_steps = set(range(len(state.plan)))
-        evidence_steps = {
-            item.get("step")
-            for item in state.evidence
-            if isinstance(item.get("step"), int) and _has_evidence(item.get("value"))
-        }
-        evidence_complete = evidence_steps >= required_steps
-        complete = (
-            state.next_step == len(state.plan)
-            and checkpoints_complete
-            and steps_succeeded
-            and not checkpoint_errors
-            and evidence_complete
-        )
-        receipt = {
-            "complete": complete,
-            "next_step": state.next_step,
-            "planned_steps": len(state.plan),
-            "checkpoint_count": len(state.checkpoints),
-            "evidence_count": len(state.evidence),
-            "failed_steps": [
-                checkpoint.get("index")
-                for checkpoint in state.checkpoints
-                if checkpoint.get("returncode") != 0
-            ],
-            "invalid_checkpoints": checkpoint_errors,
-            "missing_evidence_steps": sorted(required_steps - evidence_steps),
-        }
-        state.verification_receipts.append(receipt)
-        self.store.save(state)
-        return complete
+        with self.store.lock():
+            state = self.store.load()
+            checkpoints_complete = len(state.checkpoints) == len(state.plan)
+            steps_succeeded = all(
+                checkpoint.get("returncode") == 0 for checkpoint in state.checkpoints
+            )
+            checkpoint_errors = _checkpoint_errors(state)
+            required_steps = set(range(len(state.plan)))
+            evidence_steps = {
+                item.get("step")
+                for item in state.evidence
+                if isinstance(item.get("step"), int) and _has_evidence(item.get("value"))
+            }
+            evidence_complete = evidence_steps >= required_steps
+            complete = (
+                bool(state.plan)
+                and bool(state.checkpoints)
+                and bool(evidence_steps)
+                and state.next_step == len(state.plan)
+                and checkpoints_complete
+                and steps_succeeded
+                and not checkpoint_errors
+                and evidence_complete
+            )
+            receipt = {
+                "complete": complete,
+                "next_step": state.next_step,
+                "planned_steps": len(state.plan),
+                "checkpoint_count": len(state.checkpoints),
+                "evidence_count": len(state.evidence),
+                "failed_steps": [
+                    checkpoint.get("index")
+                    for checkpoint in state.checkpoints
+                    if checkpoint.get("returncode") != 0
+                ],
+                "invalid_checkpoints": checkpoint_errors,
+                "missing_evidence_steps": sorted(required_steps - evidence_steps),
+            }
+            state.verification_receipts.append(receipt)
+            del state.verification_receipts[:-_MAX_VERIFICATION_RECEIPTS]
+            self.store.save(state)
+            return complete
 
 
 def _json_value(value: Any) -> Any:
@@ -206,7 +222,9 @@ def _force_noninteractive_git(child_env: dict[str, str]) -> None:
 
 def _has_evidence(value: object) -> bool:
     """Return whether a recorded value contains an observable result."""
-    return value is not None and value != "" and value != [] and value != {}
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None and value != [] and value != {}
 
 
 def _checkpoint_errors(state: CloudState) -> list[int]:
