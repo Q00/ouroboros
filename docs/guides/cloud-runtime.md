@@ -23,9 +23,18 @@ ooo cloud bundle-export portable.tar.gz --workspace .
 ooo cloud bundle-import portable.tar.gz --workspace ./restored
 ```
 
-Bundles contain only the JSON state and a bootstrap marker. Import validates
-member names and rejects links, so it requires no network, authentication, or
-nested runtime process.
+Bundles contain the JSON state, a bootstrap marker, and (when the workspace is
+a Git checkout) a binary-safe `execution.patch` relative to the revision
+recorded when the run was initialized. A sorted SHA-256 manifest covers every
+payload, and tar/gzip metadata is normalized so repeated exports are
+byte-for-byte identical. Import validates every member and checksum before
+writing; a corrupted checkpoint therefore cannot replace a good one.
+
+When a patch is present, import first checks that local `HEAD` still equals the
+cloud base revision and runs `git apply --check`. If local `main` advanced or
+the patch no longer applies, import fails with a conflict and does not apply
+the patch. The state-only legacy bundle form remains readable, but an
+execution patch always requires the manifest.
 
 ## Live ChatGPT Work check (2026-11-30)
 

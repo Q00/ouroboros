@@ -10,6 +10,7 @@ import subprocess
 from typing import Any
 
 from ouroboros.cloud.state import CloudState, CloudStateStore
+from ouroboros.runtime.child_env import build_child_env
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,13 +43,15 @@ class CloudDriver:
 
     def init(self, seed: str = "") -> CloudState:
         state = self.store.initialize()
+        self._record_git_baseline(state)
         if seed:
             state.seed = seed
-            self.store.save(state)
+        self.store.save(state)
         return state
 
     def plan(self, steps: list[str]) -> CloudState:
         state = self.store.initialize()
+        self._record_git_baseline(state)
         if not all(isinstance(step, str) and step.strip() for step in steps):
             raise ValueError("cloud plan steps must be non-empty strings")
         state.plan = list(steps)
@@ -58,19 +61,56 @@ class CloudDriver:
         self.store.save(state)
         return state
 
+    def _record_git_baseline(self, state: CloudState) -> None:
+        """Remember the immutable revision to which a cloud patch belongs."""
+        if state.git_base_revision is not None:
+            return
+        try:
+            revision = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"],
+                cwd=self.store.workspace,
+                capture_output=True,
+                text=True,
+                env=build_child_env(
+                    base_env=os.environ,
+                    max_depth=1_000_000,
+                    depth_error_factory=RuntimeError,
+                    post_build=_force_noninteractive_git,
+                ),
+                check=False,
+            )
+            if revision.returncode != 0:
+                return
+            branch = subprocess.run(
+                ["git", "branch", "--show-current"],
+                cwd=self.store.workspace,
+                capture_output=True,
+                text=True,
+                env=build_child_env(
+                    base_env=os.environ,
+                    max_depth=1_000_000,
+                    depth_error_factory=RuntimeError,
+                    post_build=_force_noninteractive_git,
+                ),
+                check=False,
+            )
+        except OSError:
+            return
+        state.git_base_revision = revision.stdout.strip() or None
+        state.git_branch = branch.stdout.strip() or None
+
     def next(self, *, env: Mapping[str, str] | None = None) -> StepResult | None:
         state = self.store.load()
         if state.next_step >= len(state.plan):
             return None
         index = state.next_step
         command = state.plan[index]
-        child_env = dict(os.environ)
-        if env:
-            child_env.update(env)
-        # A cloud host must never pause for an unavailable private GitHub
-        # credential.  This assignment intentionally comes last so callers
-        # cannot accidentally re-enable interactive Git authentication.
-        child_env["GIT_TERMINAL_PROMPT"] = "0"
+        child_env = build_child_env(
+            base_env={**os.environ, **(env or {})},
+            max_depth=1_000_000,
+            depth_error_factory=RuntimeError,
+            post_build=_force_noninteractive_git,
+        )
         completed = subprocess.run(
             ["/bin/sh", "-c", command],
             cwd=self.store.workspace,
@@ -152,6 +192,11 @@ def _json_value(value: Any) -> Any:
 
     encoded = json.dumps(value)
     return json.loads(encoded)
+
+
+def _force_noninteractive_git(child_env: dict[str, str]) -> None:
+    """Keep cloud host turns from prompting for unavailable Git credentials."""
+    child_env["GIT_TERMINAL_PROMPT"] = "0"
 
 
 def _has_evidence(value: object) -> bool:

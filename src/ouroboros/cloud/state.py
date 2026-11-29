@@ -25,6 +25,8 @@ def _validate_records(value: object, name: str) -> list[dict[str, Any]]:
 class CloudState:
     version: int = 1
     seed: str = ""
+    git_base_revision: str | None = None
+    git_branch: str | None = None
     plan: list[str] = field(default_factory=list)
     next_step: int = 0
     evidence: list[dict[str, Any]] = field(default_factory=list)
@@ -65,12 +67,22 @@ class CloudState:
         return cls(
             version=int(value.get("version", 1)),
             seed=str(value.get("seed", "")),
+            git_base_revision=_optional_string(value.get("git_base_revision"), "git base revision"),
+            git_branch=_optional_string(value.get("git_branch"), "git branch"),
             plan=plan,
             next_step=next_step,
             evidence=evidence,
             checkpoints=checkpoints,
             verification_receipts=receipts,
         )
+
+
+def _optional_string(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"cloud {name} must be a string or null")
+    return value
 
 
 class CloudStateStore:

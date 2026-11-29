@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
+
+import pytest
 
 from ouroboros.cloud.bootstrap import bootstrap_bundle
 from ouroboros.cloud.bundle import export_bundle, import_bundle
@@ -166,6 +170,90 @@ def test_bundle_import_rejects_symlink_target(tmp_path: Path) -> None:
     else:
         raise AssertionError("symlink target was accepted")
     assert outside.read_text(encoding="utf-8") == "leave me"
+
+
+def test_bundle_export_is_byte_for_byte_deterministic(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    CloudDriver(source).plan(["true"])
+
+    first = export_bundle(source, tmp_path / "first.tar.gz")
+    second = export_bundle(source, tmp_path / "second.tar.gz")
+
+    assert first.read_bytes() == second.read_bytes()
+
+
+def test_corrupt_bundle_does_not_replace_valid_checkpoint(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    CloudDriver(source).init("good")
+    valid = export_bundle(source, tmp_path / "valid.tar.gz")
+    import_bundle(valid, destination)
+    expected = (destination / ".ouroboros-cloud/state.json").read_bytes()
+
+    corrupted = tmp_path / "corrupted.tar.gz"
+    with tarfile.open(valid, "r:gz") as reader, tarfile.open(corrupted, "w:gz") as writer:
+        for member in reader.getmembers():
+            payload = reader.extractfile(member)
+            assert payload is not None
+            data = payload.read()
+            if member.name == ".ouroboros-cloud/state.json":
+                data = b'{"checkpoints": [null]}\n'
+                member.size = len(data)
+            writer.addfile(member, io.BytesIO(data))
+
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        import_bundle(corrupted, destination)
+    assert (destination / ".ouroboros-cloud/state.json").read_bytes() == expected
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+def _git_repo(path: Path) -> None:
+    path.mkdir()
+    _git(path, "init", "--quiet")
+    _git(path, "config", "user.email", "cloud-test@example.invalid")
+    _git(path, "config", "user.name", "Cloud Test")
+    (path / "result.txt").write_text("base\n", encoding="utf-8")
+    _git(path, "add", "result.txt")
+    _git(path, "commit", "--quiet", "-m", "base")
+
+
+def test_bundle_patch_roundtrip_applies_on_recorded_git_base(tmp_path: Path) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    _git_repo(cloud)
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    CloudDriver(cloud).init("patch")
+    (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "patch.tar.gz")
+
+    import_bundle(bundle, local)
+
+    assert (local / "result.txt").read_text(encoding="utf-8") == "cloud result\n"
+
+
+def test_bundle_patch_rejects_local_branch_that_moved(tmp_path: Path) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    _git_repo(cloud)
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    CloudDriver(cloud).init("patch")
+    (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "patch.tar.gz")
+
+    (local / "result.txt").write_text("local result\n", encoding="utf-8")
+    _git(local, "add", "result.txt")
+    _git(local, "commit", "--quiet", "-m", "local move")
+
+    with pytest.raises(ValueError, match="cloud patch conflict"):
+        import_bundle(bundle, local)
+    assert not (local / ".ouroboros-cloud" / "state.json").exists()
 
 
 def test_driver_evidence_and_verify(tmp_path: Path) -> None:
