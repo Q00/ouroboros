@@ -29,6 +29,7 @@ from ouroboros.integrations.vm_agent_profile import (
     VMPersonalAgentProfile,
 )
 from ouroboros.integrations.vm_agent_runtime import (
+    CancellableVMTransport,
     CommandVMTransport,
     JsonVMReceiptStore,
     MCPVMTransport,
@@ -43,6 +44,7 @@ from ouroboros.integrations.vm_agent_runtime import (
     VMRuntimeError,
     VMTransportDisconnected,
     VMTransportError,
+    VMTransportTimeout,
     VMWorkspaceMapper,
 )
 
@@ -67,6 +69,7 @@ __all__ = [
     "GrokBotVMProfile",
     "VMPersonalAgentProfile",
     "CommandVMTransport",
+    "CancellableVMTransport",
     "JsonVMReceiptStore",
     "MCPVMTransport",
     "MemoryVMReceiptStore",
@@ -79,6 +82,7 @@ __all__ = [
     "VMPathError",
     "VMRuntimeError",
     "VMTransportDisconnected",
+    "VMTransportTimeout",
     "VMTransportError",
     "VMWorkspaceMapper",
 ]

@@ -14,8 +14,10 @@ host can reach the public Ouroboros MCP tools and, when the selected runtime is
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import json
 import shlex
 from typing import Any, Protocol
 from uuid import uuid4
@@ -39,6 +41,27 @@ REQUIRED_HOST_TOOLS: tuple[str, ...] = (
     JOB_WAIT_TOOL,
     JOB_RESULT_TOOL,
     SUBMIT_FANOUT_TOOL,
+)
+
+_HOST_RESPONSE_KEYS = frozenset(
+    {
+        "auto_session_id",
+        "cursor",
+        "evaluation",
+        "failure",
+        "fanout_id",
+        "is_terminal",
+        "job_id",
+        "links",
+        "pending_host_dispatches",
+        "recovery",
+        "result_available",
+        "result_payload",
+        "runtime_backend",
+        "seed",
+        "status",
+        "verification",
+    }
 )
 
 _DEFAULT_INVOCATION_PREFIXES: tuple[str, ...] = ("/ouroboros", "ooo auto")
@@ -311,6 +334,18 @@ def normalize_tool_response(tool_name: str, value: Any) -> HostToolResponse:
     value = _unwrap_result(value)
     if isinstance(value, HostToolResponse):
         return value
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise HostAdapterError(
+                "MCP response contained invalid JSON", tool_name=tool_name
+            ) from exc
+        if not isinstance(value, Mapping):
+            raise HostAdapterError(
+                "MCP JSON response must be an object",
+                tool_name=tool_name,
+            )
 
     # Avoid importing the optional MCP package; the internal result exposes
     # the same attributes as the SDK mapping boundary.
@@ -344,9 +379,23 @@ def normalize_tool_response(tool_name: str, value: Any) -> HostToolResponse:
             # MCP calls still use the standard envelope.
             structured = direct_payload
 
+    if structured is not None and not isinstance(structured, Mapping):
+        raise HostAdapterError(
+            "MCP structured content must be an object",
+            tool_name=tool_name,
+        )
+
     text = _content_text(content)
     if not text and isinstance(value, str):
         text = value
+    payload_keys = set(meta)
+    if isinstance(structured, Mapping):
+        payload_keys.update(structured)
+    if not is_error and not payload_keys.intersection(_HOST_RESPONSE_KEYS):
+        raise HostAdapterError(
+            "MCP response did not contain a recognized Ouroboros payload",
+            tool_name=tool_name,
+        )
     return HostToolResponse(
         tool_name=tool_name,
         is_error=is_error,
@@ -375,6 +424,23 @@ def _content_text(content: Any) -> str:
 
 def _new_request_id() -> str:
     return f"hostreq_{uuid4().hex}"
+
+
+def _start_key(
+    invocation: HostInvocation,
+    cwd: str | None,
+) -> tuple[str | None, str, str, str]:
+    action = (
+        f"resume:{invocation.resume_auto_session_id}"
+        if invocation.is_resume
+        else f"goal:{invocation.goal}"
+    )
+    return (
+        invocation.host_session_id,
+        invocation.command_prefix.casefold(),
+        action,
+        cwd or "",
+    )
 
 
 def _normalized_session_id(value: str | None) -> str | None:
@@ -482,6 +548,8 @@ class PersonalAgentHostAdapter:
         self.host_name = host_name
         self.invocation_prefixes = tuple(invocation_prefixes)
         self.expected_runtime_backend = expected_runtime_backend
+        self._start_locks: dict[tuple[str | None, str, str, str], asyncio.Lock] = {}
+        self._start_receipts: dict[tuple[str | None, str, str, str], HostExecutionReceipt] = {}
 
     @property
     def required_tools(self) -> tuple[str, ...]:
@@ -535,36 +603,45 @@ class PersonalAgentHostAdapter:
             arguments = {"resume": invocation.resume_auto_session_id}
         else:
             arguments = {"goal": invocation.goal}
+        normalized_cwd: str | None = None
         if cwd is not None:
             normalized_cwd = cwd.strip()
             if not normalized_cwd:
                 raise HostAdapterError("cwd must not be empty")
             arguments["cwd"] = normalized_cwd
 
-        response = await self._call(START_AUTO_TOOL, arguments)
-        payload = response.payload
-        runtime_backend = payload.get("runtime_backend")
-        if (
-            self.expected_runtime_backend is not None
-            and runtime_backend != self.expected_runtime_backend
-        ):
-            raise HostAdapterError(
-                "Ouroboros start_auto did not negotiate the expected host runtime "
-                f"(expected={self.expected_runtime_backend!r}, received={runtime_backend!r})",
-                tool_name=START_AUTO_TOOL,
+        key = _start_key(invocation, normalized_cwd)
+        lock = self._start_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self._start_receipts.get(key)
+            if cached is not None:
+                return cached
+            response = await self._call(START_AUTO_TOOL, arguments)
+            payload = response.payload
+            runtime_backend = payload.get("runtime_backend")
+            if (
+                self.expected_runtime_backend is not None
+                and runtime_backend != self.expected_runtime_backend
+            ):
+                raise HostAdapterError(
+                    "Ouroboros start_auto did not negotiate the expected host runtime "
+                    f"(expected={self.expected_runtime_backend!r}, received={runtime_backend!r})",
+                    tool_name=START_AUTO_TOOL,
+                    response=response,
+                )
+            auto_session_id = _required_text(payload, "auto_session_id", START_AUTO_TOOL)
+            job_id = _required_text(payload, "job_id", START_AUTO_TOOL)
+            receipt = _receipt_from_payload(
+                host_name=self.host_name,
+                invocation=invocation,
+                auto_session_id=auto_session_id,
+                job_id=job_id,
+                payload=payload,
                 response=response,
+                start_response=response,
             )
-        auto_session_id = _required_text(payload, "auto_session_id", START_AUTO_TOOL)
-        job_id = _required_text(payload, "job_id", START_AUTO_TOOL)
-        return _receipt_from_payload(
-            host_name=self.host_name,
-            invocation=invocation,
-            auto_session_id=auto_session_id,
-            job_id=job_id,
-            payload=payload,
-            response=response,
-            start_response=response,
-        )
+            self._start_receipts[key] = receipt
+            return receipt
 
     async def wait(
         self,
@@ -605,11 +682,21 @@ class PersonalAgentHostAdapter:
         undispatched: bool = False,
     ) -> HostExecutionReceipt:
         """Submit one host worker result through Ouroboros's fail-closed seam."""
-        if not any(
-            item.dispatch_id == dispatch.dispatch_id for item in receipt.pending_host_dispatches
-        ):
+        current = next(
+            (
+                item
+                for item in receipt.pending_host_dispatches
+                if item.dispatch_id == dispatch.dispatch_id
+            ),
+            None,
+        )
+        if current is None:
             raise HostSubmissionError(
                 f"dispatch {dispatch.dispatch_id} is not pending for job {receipt.job_id}"
+            )
+        if not _same_dispatch_claim(current, dispatch):
+            raise HostSubmissionError(
+                f"dispatch {dispatch.dispatch_id} has a stale correlation token"
             )
         if not dispatch.actionable:
             raise HostSubmissionError(f"dispatch {dispatch.dispatch_id} is informational only")
@@ -916,6 +1003,19 @@ def _validate_host_content(content: Any) -> None:
     )
     if not substantive:
         raise HostSubmissionError("successful host execution content needs substantive output")
+
+
+def _same_dispatch_claim(left: PendingHostDispatch, right: PendingHostDispatch) -> bool:
+    return (
+        left.dispatch_id == right.dispatch_id
+        and left.fanout_id == right.fanout_id
+        and left.session_id == right.session_id
+        and left.result_correlation_key == right.result_correlation_key
+        and left.submit_tool == right.submit_tool
+        and left.prompt == right.prompt
+        and left.working_directory == right.working_directory
+        and left.actionable == right.actionable
+    )
 
 
 __all__ = [

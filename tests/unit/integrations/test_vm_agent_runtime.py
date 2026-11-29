@@ -14,10 +14,12 @@ from ouroboros.integrations import (
     GrokBotHostAdapter,
     JsonVMReceiptStore,
     MCPVMTransport,
+    VMExecutionRequest,
     VMPathError,
     VMPersonalAgentRuntime,
     VMRuntimeError,
     VMTransportDisconnected,
+    VMTransportError,
     VMWorkspaceMapper,
 )
 
@@ -191,6 +193,50 @@ async def test_mcp_transport_uses_a_generic_public_command_surface(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    ["{malformed", "[]", {"structuredContent": ["not an object"]}, {"unknown": True}],
+)
+async def test_mcp_transport_rejects_malformed_payloads(
+    payload: object,
+    tmp_path: Path,
+) -> None:
+    class MalformedMCP:
+        async def call_tool(self, _name: str, _arguments: dict[str, Any]) -> object:
+            return payload
+
+    request = VMExecutionRequest(
+        dispatch_id="malformed",
+        session_id="session",
+        command="echo test",
+        vm_workspace="/workspace",
+    )
+
+    with pytest.raises(VMTransportError):
+        await MCPVMTransport(MalformedMCP()).execute(request)
+
+
+@pytest.mark.asyncio
+async def test_oversized_stdout_is_truncated_and_receipt_raw_is_bounded(tmp_path: Path) -> None:
+    class VerboseCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "completed", "exit_code": 0, "stdout": "x" * 100}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(VerboseCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_output_chars=32,
+    )
+
+    receipt = await runtime.execute_command("verbose", dispatch_id="verbose", session_id="s")
+
+    assert len(receipt.stdout) == 32
+    assert receipt.stdout_truncated is True
+    assert receipt.stdout.endswith("stdout truncated]")
+    assert receipt.raw["stdout"] == receipt.stdout
+
+
+@pytest.mark.asyncio
 async def test_completed_dispatch_is_idempotent_and_never_runs_twice(tmp_path: Path) -> None:
     target = RecordingCommand()
     runtime = VMPersonalAgentRuntime(
@@ -352,6 +398,52 @@ async def test_timeout_without_execution_id_is_recovery_required_and_not_replaye
     assert timed_out.status == "timed_out"
     assert recovered.status == "recovery_required"
     assert "refusing to replay" in (recovered.error or "")
+
+
+@pytest.mark.asyncio
+async def test_partial_timeout_cancels_the_remote_execution_before_receipt_is_stored(
+    tmp_path: Path,
+) -> None:
+    class ZombieTransport:
+        def __init__(self) -> None:
+            self.execute_calls = 0
+            self.resume_calls = 0
+            self.cancelled: list[str] = []
+
+        async def execute(self, _request: Any) -> Any:
+            self.execute_calls += 1
+            return {"status": "running", "execution_id": "remote-zombie"}
+
+        async def resume(self, _request: Any, execution_id: str) -> Any:
+            self.resume_calls += 1
+            assert execution_id == "remote-zombie"
+            await asyncio.sleep(1)
+            return {"status": "completed", "exit_code": 0}
+
+        async def cancel(self, _request: Any, execution_id: str) -> Any:
+            self.cancelled.append(execution_id)
+            return {"status": "cancelled", "execution_id": execution_id}
+
+    transport = ZombieTransport()
+    runtime = VMPersonalAgentRuntime(
+        transport,
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    running = await runtime.execute_command("long task", dispatch_id="zombie", session_id="s")
+    timed_out = await runtime.execute_command(
+        "long task",
+        dispatch_id="zombie",
+        session_id="s",
+        timeout_seconds=0.01,
+    )
+
+    assert running.status == "running"
+    assert timed_out.status == "timed_out"
+    assert timed_out.recovery_required is True
+    assert transport.execute_calls == 1
+    assert transport.resume_calls == 1
+    assert transport.cancelled == ["remote-zombie"]
 
 
 @pytest.mark.asyncio

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from typing import Any
 
 import pytest
 
 from ouroboros.integrations.personal_agent_host import (
+    START_AUTO_TOOL,
     GrokBotHostAdapter,
     HostSubmissionError,
 )
@@ -139,6 +141,21 @@ class FakeHostTransport:
         raise AssertionError(f"unexpected tool call: {name}")
 
 
+class DelayedStartHostTransport(FakeHostTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.start_entered = asyncio.Event()
+        self.release_start = asyncio.Event()
+        self.start_calls = 0
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == START_AUTO_TOOL:
+            self.start_calls += 1
+            self.start_entered.set()
+            await self.release_start.wait()
+        return await super().call_tool(name, arguments)
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_grok_profile_round_trips_explicit_request_and_verification() -> None:
@@ -215,6 +232,30 @@ async def test_resume_uses_the_persisted_auto_session_without_new_goal() -> None
     )
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_ouroboros_triggers_share_one_start_receipt() -> None:
+    fake_host = DelayedStartHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+
+    first_task = asyncio.create_task(
+        adapter.start("/ouroboros run the verification", host_session_id="grok-duplicate")
+    )
+    await fake_host.start_entered.wait()
+    second_task = asyncio.create_task(
+        adapter.start("/ouroboros run the verification", host_session_id="grok-duplicate")
+    )
+    await asyncio.sleep(0)
+    fake_host.release_start.set()
+
+    first, second = await asyncio.gather(first_task, second_task)
+
+    assert first is not None
+    assert second == first
+    assert fake_host.start_calls == 1
+    assert [name for name, _ in fake_host.calls] == [START_AUTO_TOOL]
+
+
 class FailureHostTransport(FakeHostTransport):
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "ouroboros_job_wait" and self.submitted:
@@ -274,5 +315,33 @@ async def test_invalid_content_does_not_call_submit_tool() -> None:
 
     with pytest.raises(HostSubmissionError):
         await adapter.submit_dispatch(waiting, dispatch, {})
+
+    assert len(fake_host.calls) == call_count
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stale_dispatch_correlation_token_is_rejected() -> None:
+    fake_host = FakeHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+    receipt = await adapter.start("/ouroboros make the change")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    dispatch = waiting.pending_host_dispatches[0]
+    stale_dispatch = dispatch.__class__(
+        dispatch_id=dispatch.dispatch_id,
+        fanout_id=dispatch.fanout_id,
+        session_id=dispatch.session_id,
+        result_correlation_key="stale-token",
+        submit_tool=dispatch.submit_tool,
+        prompt=dispatch.prompt,
+        working_directory=dispatch.working_directory,
+        actionable=dispatch.actionable,
+        raw=dispatch.raw,
+    )
+    call_count = len(fake_host.calls)
+
+    with pytest.raises(HostSubmissionError, match="stale correlation token"):
+        await adapter.submit_dispatch(waiting, stale_dispatch, {"final_message": "late"})
 
     assert len(fake_host.calls) == call_count

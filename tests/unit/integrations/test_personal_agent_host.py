@@ -103,6 +103,15 @@ def test_wire_response_normalization_preserves_structured_content() -> None:
     assert response.payload == {"status": "queued", "job_id": "job_1"}
 
 
+@pytest.mark.parametrize(
+    "payload",
+    ["{malformed", "[]", {"structuredContent": ["not an object"]}, {"unknown": True}],
+)
+def test_malformed_mcp_payloads_fail_closed(payload: object) -> None:
+    with pytest.raises(HostAdapterError):
+        normalize_tool_response("ouroboros_job_wait", payload)
+
+
 @pytest.mark.asyncio
 async def test_mcp_transport_wraps_an_async_tool_object() -> None:
     class Target:

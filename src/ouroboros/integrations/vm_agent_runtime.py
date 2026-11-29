@@ -43,6 +43,14 @@ class VMTransportDisconnected(VMTransportError):
         self.execution_id = execution_id
 
 
+class VMTransportTimeout(VMTransportError):
+    """The VM accepted an operation but did not finish before the timeout."""
+
+    def __init__(self, message: str, *, execution_id: str | None = None) -> None:
+        super().__init__(message)
+        self.execution_id = execution_id
+
+
 @dataclass(frozen=True, slots=True)
 class VMWorkspaceMapper:
     """Map paths between one approved host root and one VM root."""
@@ -178,6 +186,7 @@ class VMExecutionReceipt:
     execution_id: str | None = None
     exit_code: int | None = None
     stdout: str = ""
+    stdout_truncated: bool = False
     stderr: str = ""
     artifacts: tuple[VMArtifact, ...] = ()
     error: str | None = None
@@ -203,6 +212,7 @@ class VMExecutionReceipt:
             "execution_id": self.execution_id,
             "exit_code": self.exit_code,
             "stdout": self.stdout,
+            "stdout_truncated": self.stdout_truncated,
             "stderr": self.stderr,
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
             "error": self.error,
@@ -242,6 +252,7 @@ class VMExecutionReceipt:
             execution_id=(str(value["execution_id"]) if value.get("execution_id") else None),
             exit_code=(int(value["exit_code"]) if value.get("exit_code") is not None else None),
             stdout=str(value.get("stdout", "")),
+            stdout_truncated=bool(value.get("stdout_truncated", False)),
             stderr=str(value.get("stderr", "")),
             artifacts=tuple(artifacts),
             error=(str(value["error"]) if value.get("error") is not None else None),
@@ -346,6 +357,13 @@ class ResumableVMTransport(VMTransport, Protocol):
         """Resume an execution already accepted by the VM."""
 
 
+class CancellableVMTransport(VMTransport, Protocol):
+    """Optional transport extension for cleaning up timed-out executions."""
+
+    async def cancel(self, request: VMExecutionRequest, execution_id: str) -> Any:
+        """Cancel or terminate an execution already accepted by the VM."""
+
+
 @dataclass(slots=True)
 class CommandVMTransport:
     """Adapt an async VM shell/command callable to ``VMTransport``."""
@@ -382,6 +400,21 @@ class CommandVMTransport:
             )
         )
 
+    async def cancel(self, request: VMExecutionRequest, execution_id: str) -> Any:
+        caller = getattr(self.target, "cancel_execution", None)
+        if caller is None:
+            caller = getattr(self.target, "terminate_execution", None)
+        if not callable(caller):
+            raise VMTransportError("command transport cannot cancel execution")
+        return await _await_if_needed(
+            caller(
+                execution_id,
+                cwd=request.vm_workspace,
+                timeout_seconds=request.timeout_seconds,
+                idempotency_key=request.correlation_key,
+            )
+        )
+
 
 VMCommandTransport = CommandVMTransport
 
@@ -393,6 +426,7 @@ class MCPVMTransport:
     target: Any
     execute_tool: str = "vm.execute"
     resume_tool: str = "vm.resume"
+    cancel_tool: str = "vm.cancel"
 
     async def execute(self, request: VMExecutionRequest) -> Any:
         return await self._call(
@@ -414,6 +448,20 @@ class MCPVMTransport:
             self.resume_tool,
             {
                 "operation": "resume",
+                "execution_id": execution_id,
+                "cwd": request.vm_workspace,
+                "timeout_seconds": request.timeout_seconds,
+                "idempotency_key": request.correlation_key,
+                "dispatch_id": request.dispatch_id,
+                "session_id": request.session_id,
+            },
+        )
+
+    async def cancel(self, request: VMExecutionRequest, execution_id: str) -> Any:
+        return await self._call(
+            self.cancel_tool,
+            {
+                "operation": "cancel",
                 "execution_id": execution_id,
                 "cwd": request.vm_workspace,
                 "timeout_seconds": request.timeout_seconds,
@@ -450,13 +498,17 @@ class VMPersonalAgentRuntime:
         workspace: VMWorkspaceMapper,
         receipt_store: VMReceiptStore | None = None,
         default_timeout_seconds: float = 300.0,
+        max_output_chars: int = 64 * 1024,
     ) -> None:
         if default_timeout_seconds <= 0:
             raise VMRuntimeError("default_timeout_seconds must be positive")
+        if max_output_chars <= 0:
+            raise VMRuntimeError("max_output_chars must be positive")
         self.transport = transport
         self.workspace = workspace
         self.receipt_store = receipt_store or MemoryVMReceiptStore()
         self.default_timeout_seconds = default_timeout_seconds
+        self.max_output_chars = max_output_chars
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def execute_command(
@@ -643,16 +695,20 @@ class VMPersonalAgentRuntime:
                 else self.transport.execute(request)
             )
             raw = await asyncio.wait_for(operation, timeout=request.timeout_seconds)
-        except TimeoutError:
-            updated = replace(
+        except VMTransportTimeout as exc:
+            return await self._store_timeout(
                 receipt,
-                status="timed_out",
-                error="VM execution exceeded its timeout",
-                recovery_required=receipt.execution_id is not None,
-                finished_at=_now(),
+                request,
+                execution_id=exc.execution_id or receipt.execution_id,
+                detail=str(exc),
             )
-            self.receipt_store.put(updated)
-            return updated
+        except TimeoutError:
+            return await self._store_timeout(
+                receipt,
+                request,
+                execution_id=receipt.execution_id,
+                detail="VM execution exceeded its timeout",
+            )
         except VMTransportDisconnected as exc:
             updated = replace(
                 receipt,
@@ -675,6 +731,38 @@ class VMPersonalAgentRuntime:
             return updated
 
         updated = self._receipt_from_response(receipt, request, raw)
+        self.receipt_store.put(updated)
+        return updated
+
+    async def _store_timeout(
+        self,
+        receipt: VMExecutionReceipt,
+        request: VMExecutionRequest,
+        *,
+        execution_id: str | None,
+        detail: str,
+    ) -> VMExecutionReceipt:
+        cleanup_error: str | None = None
+        if execution_id is not None:
+            cancel = getattr(self.transport, "cancel", None)
+            if callable(cancel):
+                try:
+                    await asyncio.wait_for(
+                        _await_if_needed(cancel(request, execution_id)),
+                        timeout=1.0,
+                    )
+                except Exception as exc:  # cleanup evidence belongs in the receipt
+                    cleanup_error = f"; VM cleanup failed: {exc}"
+            else:
+                cleanup_error = "; VM transport has no cancellation hook"
+        updated = replace(
+            receipt,
+            status="timed_out",
+            execution_id=execution_id,
+            error=f"{detail}{cleanup_error or ''}",
+            recovery_required=execution_id is not None,
+            finished_at=_now(),
+        )
         self.receipt_store.put(updated)
         return updated
 
@@ -706,18 +794,28 @@ class VMPersonalAgentRuntime:
             status = "running"
         exit_code = _optional_int(payload, "exit_code", None)
         artifacts = self.collect_artifacts(_artifact_paths(payload, request.artifact_paths))
+        stdout, stdout_truncated = _truncate_text(
+            _optional_text(payload, "stdout") or _optional_text(payload, "output") or "",
+            self.max_output_chars,
+        )
+        raw_payload = dict(payload)
+        if "stdout" in raw_payload:
+            raw_payload["stdout"] = stdout
+        if "output" in raw_payload:
+            raw_payload["output"] = stdout
         return replace(
             receipt,
             status=status,
             execution_id=execution_id,
             exit_code=exit_code,
-            stdout=_optional_text(payload, "stdout") or _optional_text(payload, "output") or "",
+            stdout=stdout,
+            stdout_truncated=stdout_truncated,
             stderr=_optional_text(payload, "stderr") or "",
             artifacts=artifacts,
             error=_optional_text(payload, "error"),
             recovery_required=status in {"running", "disconnected", "accepted", "queued"},
             finished_at=None if status == "running" else _now(),
-            raw=payload,
+            raw=raw_payload,
         )
 
     def _store_recovery(self, receipt: VMExecutionReceipt, error: str) -> VMExecutionReceipt:
@@ -748,6 +846,14 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _payload(value: Any) -> dict[str, Any]:
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise VMTransportError("VM transport returned invalid JSON") from exc
+        if not isinstance(decoded, Mapping):
+            raise VMTransportError("VM JSON payload must be an object")
+        value = decoded
     mapping = dict(_mapping(value))
     if not mapping:
         structured = getattr(value, "structured_content", None)
@@ -760,6 +866,10 @@ def _payload(value: Any) -> dict[str, Any]:
         }
     structured = mapping.get("structuredContent", mapping.get("structured_content"))
     meta = mapping.get("meta")
+    if structured is not None and not isinstance(structured, Mapping):
+        raise VMTransportError("VM structured content must be an object")
+    if meta is not None and not isinstance(meta, Mapping):
+        raise VMTransportError("VM metadata must be an object")
     payload = {
         str(key): item
         for key, item in mapping.items()
@@ -770,6 +880,22 @@ def _payload(value: Any) -> dict[str, Any]:
         payload.update(meta)
     if isinstance(structured, Mapping):
         payload.update(structured)
+    if not payload:
+        raise VMTransportError("VM transport returned an empty or malformed payload")
+    if not any(
+        key in payload
+        for key in (
+            "status",
+            "exit_code",
+            "execution_id",
+            "stdout",
+            "stderr",
+            "output",
+            "artifacts",
+            "error",
+        )
+    ):
+        raise VMTransportError("VM transport returned an unrecognized payload")
     return payload
 
 
@@ -824,6 +950,15 @@ def _artifact_paths(payload: Mapping[str, Any], requested: Iterable[str]) -> tup
     return tuple(dict.fromkeys(paths))
 
 
+def _truncate_text(value: str, limit: int) -> tuple[str, bool]:
+    if len(value) <= limit:
+        return value, False
+    marker = "\n...[stdout truncated]"
+    if limit <= len(marker):
+        return marker[:limit], True
+    return value[: limit - len(marker)] + marker, True
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(key): _json_value(item) for key, item in value.items()}
@@ -840,6 +975,7 @@ __all__ = [
     "MCPVMTransport",
     "MemoryVMReceiptStore",
     "ResumableVMTransport",
+    "CancellableVMTransport",
     "VMArtifact",
     "VMCommandTransport",
     "VMExecutionReceipt",
@@ -851,6 +987,7 @@ __all__ = [
     "VMRuntimeError",
     "VMTransport",
     "VMTransportDisconnected",
+    "VMTransportTimeout",
     "VMTransportError",
     "VMWorkspaceMapper",
 ]
