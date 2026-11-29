@@ -37,6 +37,9 @@ class CloudState:
     next_step: int = 0
     evidence: list[dict[str, Any]] = field(default_factory=list)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    # A durable intent written before a host command starts.  It prevents a
+    # disconnect after the command's side effect from silently replaying it.
+    in_flight: dict[str, Any] | None = None
     verification_receipts: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -97,6 +100,22 @@ class CloudState:
                 raise ValueError("cloud checkpoint next_step must be a non-negative integer")
             if not isinstance(item.get("stdout"), str) or not isinstance(item.get("stderr"), str):
                 raise ValueError("cloud checkpoint output must be strings")
+        in_flight = value.get("in_flight")
+        if in_flight is not None:
+            if not isinstance(in_flight, dict):
+                raise ValueError("cloud in-flight step must be an object or null")
+            in_flight_index = in_flight.get("index")
+            if (
+                isinstance(in_flight_index, bool)
+                or not isinstance(in_flight_index, int)
+                or in_flight_index < 0
+                or in_flight_index >= len(plan)
+            ):
+                raise ValueError("cloud in-flight step index is invalid")
+            if in_flight_index != next_step:
+                raise ValueError("cloud in-flight step must match next_step")
+            if in_flight.get("command") != plan[in_flight_index]:
+                raise ValueError("cloud in-flight command does not match the plan")
         receipts = _validate_records(
             value.get("verification_receipts", []), "verification receipts"
         )
@@ -109,6 +128,7 @@ class CloudState:
             next_step=next_step,
             evidence=evidence,
             checkpoints=checkpoints,
+            in_flight=dict(in_flight) if in_flight is not None else None,
             verification_receipts=receipts,
         )
 

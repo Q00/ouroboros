@@ -15,6 +15,10 @@ from ouroboros.runtime.child_env import build_child_env
 _MAX_VERIFICATION_RECEIPTS = 64
 
 
+class CloudRecoveryRequired(RuntimeError):
+    """A host turn ended with a command whose outcome must be acknowledged."""
+
+
 @dataclass(frozen=True, slots=True)
 class StepResult:
     index: int
@@ -62,6 +66,7 @@ class CloudDriver:
             state.plan = list(steps)
             state.next_step = 0
             state.checkpoints.clear()
+            state.in_flight = None
             state.verification_receipts.clear()
             self.store.save(state)
             return state
@@ -107,10 +112,18 @@ class CloudDriver:
     def next(self, *, env: Mapping[str, str] | None = None) -> StepResult | None:
         with self.store.lock():
             state = self.store.load()
+            if state.in_flight is not None:
+                index = state.in_flight["index"]
+                raise CloudRecoveryRequired(
+                    f"cloud step {index} has an unresolved execution; "
+                    "inspect its external effects and call cloud recover"
+                )
             if state.next_step >= len(state.plan):
                 return None
             index = state.next_step
             command = state.plan[index]
+            state.in_flight = {"index": index, "command": command}
+            self.store.save(state)
             child_env = build_child_env(
                 base_env={**os.environ, **(env or {})},
                 max_depth=1_000_000,
@@ -134,10 +147,35 @@ class CloudDriver:
                     "next_step": state.next_step,
                 }
             )
+            state.in_flight = None
             self.store.save(state)
             return StepResult(
                 index, command, completed.returncode, completed.stdout, completed.stderr
             )
+
+    def recover(self, *, returncode: int, stdout: str = "", stderr: str = "") -> StepResult:
+        """Acknowledge an interrupted step without executing it again.
+
+        The caller supplies the observed result after inspecting the host. This
+        is deliberately explicit because a disconnected process cannot prove
+        whether its child finished before the disconnect.
+        """
+        if isinstance(returncode, bool) or not isinstance(returncode, int):
+            raise ValueError("cloud recovery returncode must be an integer")
+        if not isinstance(stdout, str) or not isinstance(stderr, str):
+            raise ValueError("cloud recovery output must be strings")
+        with self.store.lock():
+            state = self.store.load()
+            if state.in_flight is None:
+                raise ValueError("cloud state has no interrupted step to recover")
+            index = state.in_flight["index"]
+            command = state.in_flight["command"]
+            result = StepResult(index, command, returncode, stdout, stderr)
+            state.next_step = index + 1
+            state.checkpoints.append({**result.to_dict(), "next_step": state.next_step})
+            state.in_flight = None
+            self.store.save(state)
+            return result
 
     def record_evidence(self, name: str, value: Any, step: int | None = None) -> CloudState:
         if not name.strip():
@@ -182,6 +220,7 @@ class CloudDriver:
                 and bool(state.checkpoints)
                 and bool(evidence_steps)
                 and state.next_step == len(state.plan)
+                and state.in_flight is None
                 and checkpoints_complete
                 and steps_succeeded
                 and not checkpoint_errors
@@ -200,6 +239,7 @@ class CloudDriver:
                 ],
                 "invalid_checkpoints": checkpoint_errors,
                 "missing_evidence_steps": sorted(required_steps - evidence_steps),
+                "recovery_required": state.in_flight is not None,
             }
             state.verification_receipts.append(receipt)
             del state.verification_receipts[:-_MAX_VERIFICATION_RECEIPTS]
@@ -230,6 +270,8 @@ def _has_evidence(value: object) -> bool:
 def _checkpoint_errors(state: CloudState) -> list[int]:
     """Reject forged, duplicated, skipped, or plan-mismatched checkpoints."""
     errors: list[int] = []
+    if state.in_flight is not None:
+        errors.append(state.in_flight["index"])
     if state.next_step != len(state.checkpoints):
         errors.extend(range(len(state.checkpoints)))
     for position, checkpoint in enumerate(state.checkpoints):

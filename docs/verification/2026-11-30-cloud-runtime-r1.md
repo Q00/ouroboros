@@ -79,3 +79,46 @@ performed in the assigned worktree on branch
 `CloudDriver.next()` intentionally has no subprocess timeout, so a host-turn
 command can occupy its caller indefinitely. Adding a timeout would change the
 declared execution contract and remains a separate, explicitly owned follow-up.
+
+## Round 3 — crash, disconnect, and restart audit
+
+Round 3 audited the `58797a932dfaa5f64f88616e054c9196595aa899` tree before
+changes and concentrated on host-turn interruption boundaries. Three concrete
+gaps were reproduced:
+
+1. A command could perform an external side effect and then lose its caller
+   before the checkpoint write, causing the next host turn to execute it again.
+2. A fresh `CloudDriver` process had no dedicated regression proving that a
+   completed cursor remains a no-op after restart.
+3. A hand-edited or transferred mid-step state had no schema contract for the
+   interrupted command, so recovery behavior was undefined.
+
+The fix adds a durable `in_flight` intent before every subprocess launch,
+rejects replay with `CloudRecoveryRequired`, adds `cloud recover` for explicit
+outcome acknowledgement, validates the intent against `next_step` and the
+planned command, and clears it only when the checkpoint is persisted. Replanning
+explicitly discards an abandoned intent. Parametrized crash tests cover every
+step position in a three-step workflow and assert the side-effect stream remains
+exactly `012`.
+
+The negative verification contract was rechecked: `init`-only, empty-plan,
+failed-returncode, missing/empty evidence, whitespace-only evidence, and
+interrupted-step states all return `False`; the CLI emits exit code 1 for the
+failed and whitespace evidence workflows. A completed workflow in a fresh
+driver returns no pending step and does not replay its side effect.
+
+Round 3 evidence in the working tree:
+
+- `uv run pytest tests/unit/cloud tests/unit/cli/test_cli_telemetry.py -q` —
+  **51 passed**.
+- `uv run pytest tests/ -k 'cloud' -q` — **56 passed, 8 skipped**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK**.
+- `uv run mypy src/ouroboros` — **OK**.
+
+The ChatGPT Work / Aside Linux smoke result in the earlier section is retained
+as historical evidence from the prior round. Round 3 did not open a new web
+chat or claim a new live result; all Round 3 crash and recovery evidence is
+local and deterministic. The external task log was outside the assigned
+worktree and was not modified.

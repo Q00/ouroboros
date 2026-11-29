@@ -53,6 +53,18 @@ def next(workspace: Annotated[Path | None, typer.Option("--workspace")] = None) 
     typer.echo("no pending step" if result is None else json.dumps(asdict(result), sort_keys=True))
 
 
+@app.command()
+def recover(
+    returncode: int,
+    stdout: str = "",
+    stderr: str = "",
+    workspace: Annotated[Path | None, typer.Option("--workspace")] = None,
+) -> None:
+    """Acknowledge an interrupted step after inspecting its host-side effects."""
+    result = _driver(workspace).recover(returncode=returncode, stdout=stdout, stderr=stderr)
+    typer.echo(json.dumps(asdict(result), sort_keys=True))
+
+
 @record_app.command("evidence")
 def record_evidence(
     name: str,

@@ -17,6 +17,9 @@ once each, from the workspace with `GIT_TERMINAL_PROMPT=0`. Typical use is:
 ooo cloud init --workspace . --seed "Build a report"
 ooo cloud plan --workspace . 'python -m compileall -q src' 'uv run pytest tests/unit/cloud -q'
 ooo cloud next --workspace .
+# If a host turn disconnects while the command is running, inspect its effect
+# and acknowledge the durable in-flight record instead of replaying it.
+ooo cloud recover 0 --workspace .
 ooo cloud record-evidence tests passed --workspace .
 ooo cloud verify --workspace .
 ooo cloud bundle-export portable.tar.gz --workspace .
@@ -30,6 +33,11 @@ retained so repeated host-turn checks cannot grow the state file without
 bound. Cloud state mutations and bundle transfers use a workspace-local file
 lock, so concurrent host turns consume each planned step exactly once and an
 export observes one consistent state-and-patch snapshot.
+Before executing a command, the driver persists an `in_flight` intent. A
+disconnect after the command's side effect therefore blocks automatic replay;
+the next host turn must inspect the effect and use `cloud recover` to record the
+observed result. This gives host turns an explicit at-most-once restart boundary
+without pretending that a killed process can know whether its child finished.
 
 Bundles contain the JSON state, a bootstrap marker, and (when the workspace is
 a Git checkout) a binary-safe `execution.patch` relative to the revision

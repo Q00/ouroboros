@@ -13,7 +13,8 @@ import pytest
 from ouroboros.cloud.bootstrap import bootstrap_bundle
 import ouroboros.cloud.bundle as bundle_module
 from ouroboros.cloud.bundle import _bootstrap_payload, export_bundle, import_bundle
-from ouroboros.cloud.driver import _MAX_VERIFICATION_RECEIPTS, CloudDriver
+import ouroboros.cloud.driver as driver_module
+from ouroboros.cloud.driver import _MAX_VERIFICATION_RECEIPTS, CloudDriver, CloudRecoveryRequired
 from ouroboros.cloud.environment import detect_environment
 from ouroboros.cloud.state import CloudStateStore
 
@@ -337,6 +338,87 @@ def test_verify_rejects_empty_plan(tmp_path: Path) -> None:
     driver.record_evidence("run", "observed")
 
     assert not driver.verify()
+
+
+def test_completed_step_is_restart_idempotent(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["printf x >> side-effect.txt"])
+    assert driver.next() is not None
+
+    restarted = CloudDriver(tmp_path)
+    assert restarted.next() is None
+    assert (tmp_path / "side-effect.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_interrupted_step_is_not_replayed_and_can_be_recovered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["printf x >> side-effect.txt"])
+
+    def crash_after_side_effect(*_args: object, **_kwargs: object) -> object:
+        (tmp_path / "side-effect.txt").write_text("x", encoding="utf-8")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(driver_module.subprocess, "run", crash_after_side_effect)
+    with pytest.raises(KeyboardInterrupt):
+        driver.next()
+
+    restarted = CloudDriver(tmp_path)
+    assert restarted.state.in_flight == {"index": 0, "command": "printf x >> side-effect.txt"}
+    with pytest.raises(CloudRecoveryRequired, match="unresolved execution"):
+        restarted.next()
+
+    recovered = restarted.recover(returncode=0, stdout="observed")
+    assert recovered.index == 0
+    restarted.record_evidence("command", "observed")
+    assert restarted.verify()
+    assert (tmp_path / "side-effect.txt").read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.parametrize("crash_index", [0, 1, 2])
+def test_recovery_preserves_exactly_once_cursor_across_each_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_index: int
+) -> None:
+    driver = CloudDriver(tmp_path)
+    commands = [f"printf {index} >> steps.txt" for index in range(3)]
+    driver.plan(commands)
+    for _ in range(crash_index):
+        assert driver.next() is not None
+
+    def crash_after_side_effect(*_args: object, **_kwargs: object) -> object:
+        with (tmp_path / "steps.txt").open("a", encoding="utf-8") as stream:
+            stream.write(str(crash_index))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(driver_module.subprocess, "run", crash_after_side_effect)
+    with pytest.raises(KeyboardInterrupt):
+        driver.next()
+    monkeypatch.undo()
+
+    restarted = CloudDriver(tmp_path)
+    restarted.recover(returncode=0)
+    while restarted.next() is not None:
+        pass
+    assert (tmp_path / "steps.txt").read_text(encoding="utf-8") == "012"
+
+
+def test_state_rejects_in_flight_step_that_does_not_match_cursor(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    driver.store.path.write_text(
+        json.dumps(
+            {
+                "plan": ["true"],
+                "next_step": 0,
+                "in_flight": {"index": 1, "command": "true"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="in-flight step index"):
+        driver.store.load()
 
 
 def test_verify_rejects_whitespace_only_evidence(tmp_path: Path) -> None:
