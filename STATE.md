@@ -15,6 +15,7 @@
 - Round-4 focused suite after fixes: 83 passed.
 - Full Ruff format, Ruff lint, MyPy, module-size, focused acceptance, and touched-path lint gates passed after Round 4.
 - Draft PR #3130 remains open and must stay unmerged.
+- Remote PR checks for implementation commit `97544129` all passed, including Python 3.12 and Windows sandbox.
 
 ## Round-4 changes
 - Preserve absolute host paths when host and VM roots overlap, while retaining resolved VM containment checks.
@@ -24,5 +25,4 @@
 - Add regression tests for all three audit findings.
 
 ## Next actions
-- Append Round-4 evidence and verified-vs-unverified matrix to the Draft PR body.
-- Commit and push the branch, then inspect the refreshed Draft PR checks.
+- No implementation action remains. Keep PR #3130 in Draft state for maintainer review.
