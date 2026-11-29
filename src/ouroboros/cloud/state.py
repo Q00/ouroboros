@@ -10,15 +10,34 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+import time
 from typing import Any
 
+from ouroboros.cloud.limits import (
+    DEFAULT_LOCK_TIMEOUT_SECONDS,
+    LOCK_POLL_INTERVAL_SECONDS,
+    MAX_CHECKPOINTS,
+    MAX_COMMAND_BYTES,
+    MAX_EVIDENCE_RECORDS,
+    MAX_EVIDENCE_VALUE_BYTES,
+    MAX_OUTPUT_BYTES,
+    MAX_PLAN_STEPS,
+    MAX_RECEIPTS,
+    MAX_SEED_BYTES,
+)
 from ouroboros.core.file_lock import file_lock
 
 _SUPPORTED_VERSION = 1
+
+
+class CloudStateLockTimeout(TimeoutError):
+    """A host turn exceeded the bounded wait for the workspace state lock."""
 
 
 def _validate_records(value: object, name: str) -> list[dict[str, Any]]:
@@ -57,14 +76,21 @@ class CloudState:
         seed = value.get("seed", "")
         if not isinstance(seed, str):
             raise ValueError("cloud seed must be a string")
+        _check_text_size(seed, MAX_SEED_BYTES, "cloud seed")
         plan = value.get("plan", [])
+        if not isinstance(plan, list) or len(plan) > MAX_PLAN_STEPS:
+            raise ValueError(f"cloud plan must contain at most {MAX_PLAN_STEPS} steps")
         evidence = value.get("evidence", [])
         if not isinstance(plan, list) or not all(
             isinstance(item, str) and item.strip() for item in plan
         ):
             raise ValueError("cloud plan must be a list of non-empty strings")
+        for command in plan:
+            _check_text_size(command, MAX_COMMAND_BYTES, "cloud command")
         if not isinstance(evidence, list) or not all(isinstance(item, dict) for item in evidence):
             raise ValueError("cloud evidence must be a list of objects")
+        if len(evidence) > MAX_EVIDENCE_RECORDS:
+            raise ValueError(f"cloud evidence must contain at most {MAX_EVIDENCE_RECORDS} records")
         for item in evidence:
             name = item.get("name")
             if not isinstance(name, str) or not name.strip():
@@ -76,12 +102,15 @@ class CloudState:
                 raise ValueError("cloud evidence steps must be non-negative integers")
             if step is not None and step >= len(plan):
                 raise ValueError("cloud evidence step is outside the planned steps")
+            _check_json_size(item.get("value"), MAX_EVIDENCE_VALUE_BYTES, "cloud evidence value")
         next_step = value.get("next_step", 0)
         if isinstance(next_step, bool) or not isinstance(next_step, int) or next_step < 0:
             raise ValueError("cloud next_step must be a non-negative integer")
         if next_step > len(plan):
             raise ValueError("cloud next_step cannot exceed the plan length")
         checkpoints = _validate_records(value.get("checkpoints", []), "checkpoints")
+        if len(checkpoints) > MAX_CHECKPOINTS:
+            raise ValueError(f"cloud checkpoints must contain at most {MAX_CHECKPOINTS} records")
         for item in checkpoints:
             returncode = item.get("returncode")
             if isinstance(returncode, bool) or not isinstance(returncode, int):
@@ -100,6 +129,8 @@ class CloudState:
                 raise ValueError("cloud checkpoint next_step must be a non-negative integer")
             if not isinstance(item.get("stdout"), str) or not isinstance(item.get("stderr"), str):
                 raise ValueError("cloud checkpoint output must be strings")
+            _check_text_size(item["stdout"], MAX_OUTPUT_BYTES, "cloud checkpoint stdout")
+            _check_text_size(item["stderr"], MAX_OUTPUT_BYTES, "cloud checkpoint stderr")
         in_flight = value.get("in_flight")
         if in_flight is not None:
             if not isinstance(in_flight, dict):
@@ -119,6 +150,8 @@ class CloudState:
         receipts = _validate_records(
             value.get("verification_receipts", []), "verification receipts"
         )
+        if len(receipts) > MAX_RECEIPTS:
+            raise ValueError(f"cloud verification receipts must contain at most {MAX_RECEIPTS}")
         return cls(
             version=version,
             seed=seed,
@@ -146,10 +179,18 @@ class CloudStateStore:
 
     filename = "state.json"
 
-    def __init__(self, workspace: str | Path) -> None:
+    def __init__(
+        self,
+        workspace: str | Path,
+        *,
+        lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    ) -> None:
         self.workspace = Path(workspace).expanduser().resolve()
         self.root = self.workspace / ".ouroboros-cloud"
         self.path = self.root / self.filename
+        if lock_timeout is not None and lock_timeout < 0:
+            raise ValueError("cloud lock timeout must be non-negative or None")
+        self.lock_timeout = lock_timeout
 
     def _ensure_root(self) -> None:
         if self.workspace.exists() and not self.workspace.is_dir():
@@ -169,8 +210,32 @@ class CloudStateStore:
     def lock(self) -> Iterator[None]:
         """Serialize cloud state transactions across host-turn processes."""
         self._ensure_root()
-        with file_lock(self.path):
-            yield
+        deadline = None if self.lock_timeout is None else time.monotonic() + self.lock_timeout
+        while True:
+            lock = file_lock(self.path, blocking=False)
+            try:
+                lock.__enter__()
+            except OSError as exc:
+                if exc.errno not in {
+                    errno.EAGAIN,
+                    errno.EACCES,
+                    errno.EDEADLK,
+                }:
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise CloudStateLockTimeout(
+                        f"cloud state lock was busy for {self.lock_timeout:.3f}s"
+                    ) from exc
+                time.sleep(LOCK_POLL_INTERVAL_SECONDS)
+                continue
+            try:
+                yield
+            except BaseException:
+                lock.__exit__(*sys.exc_info())
+                raise
+            else:
+                lock.__exit__(None, None, None)
+            return
 
     def initialize(self) -> CloudState:
         self._ensure_root()
@@ -197,6 +262,7 @@ class CloudStateStore:
             json.dumps(payload)
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud state contains values that are not JSON serializable") from exc
+        _validate_resource_limits(state)
         fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.root)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -210,3 +276,42 @@ class CloudStateStore:
                 Path(temporary).unlink()
             except FileNotFoundError:
                 pass
+
+
+def _check_text_size(value: str, limit: int, name: str) -> None:
+    if len(value.encode("utf-8")) > limit:
+        raise ValueError(f"{name} exceeds the {limit}-byte resource ceiling")
+
+
+def _check_json_size(value: object, limit: int, name: str) -> None:
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be JSON serializable") from exc
+    if len(encoded) > limit:
+        raise ValueError(f"{name} exceeds the {limit}-byte resource ceiling")
+
+
+def _validate_resource_limits(state: CloudState) -> None:
+    """Check growth ceilings without rejecting intentionally forged test state."""
+    _check_text_size(state.seed, MAX_SEED_BYTES, "cloud seed")
+    if len(state.plan) > MAX_PLAN_STEPS:
+        raise ValueError(f"cloud plan must contain at most {MAX_PLAN_STEPS} steps")
+    for command in state.plan:
+        if isinstance(command, str):
+            _check_text_size(command, MAX_COMMAND_BYTES, "cloud command")
+    if len(state.evidence) > MAX_EVIDENCE_RECORDS:
+        raise ValueError(f"cloud evidence must contain at most {MAX_EVIDENCE_RECORDS} records")
+    for item in state.evidence:
+        if isinstance(item, dict):
+            _check_json_size(item.get("value"), MAX_EVIDENCE_VALUE_BYTES, "cloud evidence value")
+    if len(state.checkpoints) > MAX_CHECKPOINTS:
+        raise ValueError(f"cloud checkpoints must contain at most {MAX_CHECKPOINTS} records")
+    for item in state.checkpoints:
+        if isinstance(item, dict):
+            for key in ("stdout", "stderr"):
+                value = item.get(key)
+                if isinstance(value, str):
+                    _check_text_size(value, MAX_OUTPUT_BYTES, f"cloud checkpoint {key}")
+    if len(state.verification_receipts) > MAX_RECEIPTS:
+        raise ValueError(f"cloud verification receipts must contain at most {MAX_RECEIPTS}")

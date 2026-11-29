@@ -304,3 +304,46 @@ returned Linux `6.18.57` and `{'roundtrip': True}` for the requested smoke
 test. The deterministic cloud gate recorded **67 passed, 8 skipped** after the
 post-change run. The full-suite attempt is reported separately because it
 includes unrelated baseline failures outside the cloud selection.
+
+## Round 7 — P99 tail, backpressure, and resource ceilings
+
+The adversarial review identified three concrete runtime gaps in the Round 6
+implementation:
+
+1. Plans, evidence, checkpoints, and captured command output had no explicit
+   size or count ceiling. A large host turn could grow the JSON checkpoint and
+   increase every later read/write tail.
+2. A host command had no execution deadline. A blocked shell command could hold
+   the workspace transaction indefinitely and prevent later turns from making
+   progress.
+3. Lock acquisition waited without a queue deadline. Concurrent host turns
+   could accumulate behind a long step with no bounded failure signal.
+
+The fixes are local to `ouroboros.cloud`: plans are capped at 256 steps,
+commands at 16 KiB, evidence values at 128 KiB, captured stdout/stderr at
+64 KiB, and evidence at 1,024 records. Steps default to a 300-second deadline
+and record return code 124 when the deadline expires. Output that exceeds the
+capture ceiling records return code 125. State lock acquisition defaults to a
+30-second bounded wait and raises `CloudStateLockTimeout` when a turn cannot
+enter the queue.
+
+### Round 7 empirical evidence
+
+- `uv run pytest tests/unit/cloud/ tests/unit/cli/test_cli_telemetry.py -q` —
+  66 passed.
+- An 8-worker, 32-step concurrent host-turn simulation completed in 266.9 ms;
+  measured p99 call latency was 266.0 ms, with 6,344 bytes of persisted state
+  and 32 bytes of command output. The run produced exactly one output byte per
+  planned step.
+- New negative tests cover plan/evidence ceilings, bounded output failure,
+  timeout failure receipts, and cross-process lock backpressure.
+- The existing CLI telemetry allowlist, failed-step verification, empty
+  evidence verification, process-journey recovery, and bundle roundtrip tests
+  remain green.
+
+### Round 7 residual risks
+
+The default deadline and ceilings are process-local policy values; callers that
+need a different host budget must construct `CloudDriver` with explicit limits.
+The command remains shell-based by design, so the runtime does not claim to
+contain effects produced by a command that launches its own detached children.

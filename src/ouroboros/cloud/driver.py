@@ -4,15 +4,28 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
+from ouroboros.cloud.limits import (
+    DEFAULT_LOCK_TIMEOUT_SECONDS,
+    DEFAULT_STEP_TIMEOUT_SECONDS,
+    MAX_COMMAND_BYTES,
+    MAX_EVIDENCE_RECORDS,
+    MAX_EVIDENCE_VALUE_BYTES,
+    MAX_OUTPUT_BYTES,
+    MAX_PLAN_STEPS,
+    MAX_RECEIPTS,
+)
 from ouroboros.cloud.state import CloudState, CloudStateStore
 from ouroboros.runtime.child_env import build_child_env
 
-_MAX_VERIFICATION_RECEIPTS = 64
+_MAX_VERIFICATION_RECEIPTS = MAX_RECEIPTS
+_TIMEOUT_RETURN_CODE = 124
+_OUTPUT_LIMIT_RETURN_CODE = 125
 
 
 class CloudRecoveryRequired(RuntimeError):
@@ -40,8 +53,17 @@ class StepResult:
 class CloudDriver:
     """Stateful facade for init, planning, execution, evidence, and verify."""
 
-    def __init__(self, workspace: str | Path) -> None:
-        self.store = CloudStateStore(workspace)
+    def __init__(
+        self,
+        workspace: str | Path,
+        *,
+        step_timeout: float | None = DEFAULT_STEP_TIMEOUT_SECONDS,
+        lock_timeout: float | None = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    ) -> None:
+        if step_timeout is not None and step_timeout <= 0:
+            raise ValueError("cloud step timeout must be positive or None")
+        self.store = CloudStateStore(workspace, lock_timeout=lock_timeout)
+        self.step_timeout = step_timeout
 
     @property
     def state(self) -> CloudState:
@@ -58,8 +80,12 @@ class CloudDriver:
             return state
 
     def plan(self, steps: list[str]) -> CloudState:
+        if len(steps) > MAX_PLAN_STEPS:
+            raise ValueError(f"cloud plan must contain at most {MAX_PLAN_STEPS} steps")
         if not all(isinstance(step, str) and step.strip() for step in steps):
             raise ValueError("cloud plan steps must be non-empty strings")
+        if any(len(step.encode("utf-8")) > MAX_COMMAND_BYTES for step in steps):
+            raise ValueError(f"cloud command exceeds the {MAX_COMMAND_BYTES}-byte resource ceiling")
         with self.store.lock():
             state = self.store.initialize()
             state.git_base_revision = None
@@ -133,28 +159,43 @@ class CloudDriver:
                 depth_error_factory=RuntimeError,
                 post_build=_force_noninteractive_git,
             )
-            completed = subprocess.run(
-                ["/bin/sh", "-c", command],
-                cwd=self.store.workspace,
-                env=child_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                completed = subprocess.run(
+                    ["/bin/sh", "-c", command],
+                    cwd=self.store.workspace,
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.step_timeout,
+                )
+                stdout = _bounded_text(completed.stdout)
+                stderr = _bounded_text(completed.stderr)
+                returncode = completed.returncode
+                if stdout != completed.stdout or stderr != completed.stderr:
+                    returncode = _OUTPUT_LIMIT_RETURN_CODE
+                    stderr = _append_failure(
+                        stderr,
+                        f"cloud step output exceeded the {MAX_OUTPUT_BYTES}-byte resource ceiling",
+                    )
+            except subprocess.TimeoutExpired as exc:
+                stdout = _bounded_text(_timeout_output(exc.stdout))
+                stderr = _bounded_text(_timeout_output(exc.stderr))
+                returncode = _TIMEOUT_RETURN_CODE
+                stderr = _append_failure(
+                    stderr,
+                    f"cloud step exceeded the {self.step_timeout:g}-second timeout",
+                )
             state.next_step += 1
             state.checkpoints.append(
                 {
-                    **StepResult(
-                        index, command, completed.returncode, completed.stdout, completed.stderr
-                    ).to_dict(),
+                    **StepResult(index, command, returncode, stdout, stderr).to_dict(),
                     "next_step": state.next_step,
                 }
             )
             state.in_flight = None
             self.store.save(state)
-            return StepResult(
-                index, command, completed.returncode, completed.stdout, completed.stderr
-            )
+            return StepResult(index, command, returncode, stdout, stderr)
 
     def recover(self, *, returncode: int, stdout: str = "", stderr: str = "") -> StepResult:
         """Acknowledge an interrupted step without executing it again.
@@ -191,6 +232,17 @@ class CloudDriver:
             raise ValueError("cloud evidence must be JSON serializable") from exc
         with self.store.lock():
             state = self.store.load()
+            if len(state.evidence) >= MAX_EVIDENCE_RECORDS:
+                raise ValueError(
+                    f"cloud evidence must contain at most {MAX_EVIDENCE_RECORDS} records"
+                )
+            if (
+                len(json.dumps(json_value, ensure_ascii=False).encode("utf-8"))
+                > MAX_EVIDENCE_VALUE_BYTES
+            ):
+                raise ValueError(
+                    f"cloud evidence value exceeds the {MAX_EVIDENCE_VALUE_BYTES}-byte resource ceiling"
+                )
             if step is not None and step >= len(state.plan):
                 raise ValueError("cloud evidence step is outside the planned steps")
             if step is not None and step >= state.next_step:
@@ -270,6 +322,28 @@ def _has_evidence(value: object) -> bool:
     if isinstance(value, str):
         return bool(value.strip())
     return value is not None and value != [] and value != {}
+
+
+def _bounded_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    encoded = value.encode("utf-8")
+    if len(encoded) <= MAX_OUTPUT_BYTES:
+        return value
+    return encoded[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+
+
+def _timeout_output(value: str | bytes | None) -> str:
+    return _bounded_text(value)
+
+
+def _append_failure(stderr: str, message: str) -> str:
+    suffix = f"{message}\n"
+    available = max(0, MAX_OUTPUT_BYTES - len(suffix.encode("utf-8")))
+    prefix = stderr.encode("utf-8")[:available].decode("utf-8", errors="ignore")
+    return prefix + suffix
 
 
 def _checkpoint_errors(state: CloudState) -> list[int]:

@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -16,6 +17,14 @@ from ouroboros.cloud.bundle import _bootstrap_payload, export_bundle, import_bun
 import ouroboros.cloud.driver as driver_module
 from ouroboros.cloud.driver import _MAX_VERIFICATION_RECEIPTS, CloudDriver, CloudRecoveryRequired
 from ouroboros.cloud.environment import detect_environment
+from ouroboros.cloud.limits import (
+    DEFAULT_LOCK_TIMEOUT_SECONDS,
+    MAX_COMMAND_BYTES,
+    MAX_EVIDENCE_RECORDS,
+    MAX_EVIDENCE_VALUE_BYTES,
+    MAX_OUTPUT_BYTES,
+    MAX_PLAN_STEPS,
+)
 from ouroboros.cloud.state import CloudStateStore
 
 
@@ -741,3 +750,83 @@ def test_default_workspace_is_current_directory(tmp_path: Path, monkeypatch) -> 
     monkeypatch.chdir(tmp_path)
     facts = detect_environment(environ={"HOME": str(tmp_path)})
     assert facts.workspace == tmp_path
+
+
+def test_plan_and_evidence_have_explicit_resource_ceilings(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+
+    with pytest.raises(ValueError, match=f"at most {MAX_PLAN_STEPS}"):
+        driver.plan(["true"] * (MAX_PLAN_STEPS + 1))
+    with pytest.raises(ValueError, match=f"{MAX_COMMAND_BYTES}-byte resource ceiling"):
+        driver.plan(["x" * (MAX_COMMAND_BYTES + 1)])
+
+    driver.plan(["true"])
+    with pytest.raises(ValueError, match=f"{MAX_EVIDENCE_VALUE_BYTES}-byte resource ceiling"):
+        driver.record_evidence("large", "x" * MAX_EVIDENCE_VALUE_BYTES)
+    driver.next()
+    for index in range(MAX_EVIDENCE_RECORDS):
+        driver.record_evidence(f"evidence-{index}", "ok", step=0)
+    with pytest.raises(ValueError, match=f"at most {MAX_EVIDENCE_RECORDS}"):
+        driver.record_evidence("overflow", "ok", step=0)
+
+
+def test_step_output_is_bounded_and_verification_fails(tmp_path: Path, monkeypatch) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+
+    class Completed:
+        returncode = 0
+        stdout = "x" * (MAX_OUTPUT_BYTES + 1)
+        stderr = ""
+
+    monkeypatch.setattr(driver_module.subprocess, "run", lambda *_args, **_kwargs: Completed())
+    result = driver.next()
+
+    assert result is not None
+    assert result.returncode == 125
+    assert len(result.stdout.encode()) <= MAX_OUTPUT_BYTES
+    assert "resource ceiling" in result.stderr
+    driver.record_evidence("output", "observed", step=0)
+    assert not driver.verify()
+
+
+def test_step_timeout_is_recorded_as_a_failed_checkpoint(tmp_path: Path, monkeypatch) -> None:
+    driver = CloudDriver(tmp_path, step_timeout=0.01)
+    driver.plan(["sleep 1"])
+
+    def timed_out(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired("/bin/sh", 0.01, output="partial", stderr="waiting")
+
+    monkeypatch.setattr(driver_module.subprocess, "run", timed_out)
+    result = driver.next()
+
+    assert result is not None
+    assert result.returncode == 124
+    assert "0.01-second timeout" in result.stderr
+    driver.record_evidence("timeout", "observed", step=0)
+    assert not driver.verify()
+
+
+def test_lock_backpressure_has_a_bounded_wait(tmp_path: Path) -> None:
+    store = CloudStateStore(tmp_path, lock_timeout=0.01)
+    with store.lock():
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from ouroboros.cloud.state import CloudStateStore\n"
+                    "import sys\n"
+                    "store = CloudStateStore(sys.argv[1], lock_timeout=0.01)\n"
+                    "with store.lock():\n"
+                    "    store.load()\n"
+                ),
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert probe.returncode != 0
+    assert "CloudStateLockTimeout" in probe.stderr
+    assert DEFAULT_LOCK_TIMEOUT_SECONDS > 0

@@ -12,6 +12,7 @@ import typer
 from ouroboros.cloud.bundle import export_bundle, import_bundle
 from ouroboros.cloud.driver import CloudDriver, CloudRecoveryRequired
 from ouroboros.cloud.environment import detect_environment
+from ouroboros.cloud.state import CloudStateLockTimeout
 
 app = typer.Typer(name="cloud", help="Run a workspace-local zero-daemon cloud workflow.")
 record_app = typer.Typer(help="Record portable workflow evidence.")
@@ -52,6 +53,9 @@ def next(workspace: Annotated[Path | None, typer.Option("--workspace")] = None) 
     driver = _driver(workspace)
     try:
         result = driver.next()
+    except CloudStateLockTimeout as exc:
+        typer.echo(json.dumps({"error": "state_lock_timeout", "message": str(exc)}))
+        raise typer.Exit(code=2) from exc
     except CloudRecoveryRequired as exc:
         typer.echo(
             json.dumps(
