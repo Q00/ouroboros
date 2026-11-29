@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -51,6 +52,19 @@ class VMTransportTimeout(VMTransportError):
         self.execution_id = execution_id
 
 
+def _path_text(value: str | os.PathLike[str], label: str) -> str:
+    """Return a path string while converting invalid path input to VMPathError."""
+    try:
+        text = os.fspath(value)
+    except TypeError as exc:
+        raise VMPathError(f"{label} must be a path string") from exc
+    if not isinstance(text, str):
+        raise VMPathError(f"{label} must be a text path")
+    if "\x00" in text:
+        raise VMPathError(f"{label} must not contain NUL bytes")
+    return text
+
+
 @dataclass(frozen=True, slots=True)
 class VMWorkspaceMapper:
     """Map paths between one approved host root and one VM root."""
@@ -59,10 +73,17 @@ class VMWorkspaceMapper:
     vm_root: PurePosixPath
 
     def __init__(self, host_root: str | Path, vm_root: str) -> None:
-        host = Path(host_root).expanduser().resolve()
-        vm = PurePosixPath(vm_root)
+        host_text = _path_text(host_root, "host_root")
+        vm_text = _path_text(vm_root, "vm_root")
+        try:
+            host = Path(host_text).expanduser().resolve()
+            vm = PurePosixPath(vm_text)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VMPathError("workspace paths must be valid paths") from exc
         if not vm.is_absolute():
             raise VMPathError("vm_root must be an absolute POSIX path")
+        if ".." in vm.parts:
+            raise VMPathError("vm_root must not contain parent traversal")
         object.__setattr__(self, "host_root", host)
         object.__setattr__(self, "vm_root", vm)
 
@@ -74,7 +95,11 @@ class VMWorkspaceMapper:
 
     def map_vm_path(self, path: str) -> Path:
         """Map an approved VM path back to a host path, rejecting escapes."""
-        candidate = PurePosixPath(path)
+        text = _path_text(path, "VM path")
+        try:
+            candidate = PurePosixPath(text)
+        except (OSError, ValueError) as exc:
+            raise VMPathError(f"VM path is invalid: {path}") from exc
         try:
             relative = candidate.relative_to(self.vm_root)
         except ValueError as exc:
@@ -88,28 +113,46 @@ class VMWorkspaceMapper:
 
     def resolve_dispatch_workspace(self, path: str | Path) -> Path:
         """Resolve a dispatch cwd supplied in host or VM path notation."""
-        candidate = Path(path).expanduser()
+        text = _path_text(path, "dispatch workspace")
+        vm_candidate = PurePosixPath(text)
+        if vm_candidate.is_relative_to(self.vm_root):
+            return self.map_vm_path(text)
+        try:
+            candidate = Path(text).expanduser()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
         if not candidate.is_absolute():
             return self._resolve_host_path(candidate)
 
-        resolved_host = candidate.resolve(strict=False)
+        try:
+            resolved_host = candidate.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
         if resolved_host.is_relative_to(self.host_root):
             return resolved_host
-
-        vm_candidate = PurePosixPath(str(path))
-        if vm_candidate.is_relative_to(self.vm_root):
-            return self.map_vm_path(str(path))
         raise VMPathError(f"dispatch workspace escapes approved workspace: {path!s}")
 
     def host_relative(self, path: str | Path) -> str:
         """Return a stable workspace-relative path for an artifact receipt."""
         return self._resolve_host_path(path).relative_to(self.host_root).as_posix()
 
+    def resolve_artifact_path(self, path: str | Path) -> Path:
+        """Resolve a host or VM artifact path using one containment rule."""
+        text = _path_text(path, "artifact path")
+        vm_candidate = PurePosixPath(text)
+        if vm_candidate.is_absolute() and vm_candidate.is_relative_to(self.vm_root):
+            return self.map_vm_path(text)
+        return self._resolve_host_path(text)
+
     def _resolve_host_path(self, path: str | Path) -> Path:
-        candidate = Path(path).expanduser()
-        if not candidate.is_absolute():
-            candidate = self.host_root / candidate
-        resolved = candidate.resolve(strict=False)
+        text = _path_text(path, "host path")
+        try:
+            candidate = Path(text).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.host_root / candidate
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VMPathError(f"host path is invalid: {path!s}") from exc
         try:
             resolved.relative_to(self.host_root)
         except ValueError as exc:
@@ -131,10 +174,21 @@ class VMExecutionRequest:
     artifact_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not self.dispatch_id.strip() or not self.session_id.strip():
-            raise VMRuntimeError("dispatch_id and session_id are required")
-        if not self.command.strip():
-            raise VMRuntimeError("command or personal-agent turn must not be empty")
+        for name, value in (
+            ("dispatch_id", self.dispatch_id),
+            ("session_id", self.session_id),
+            ("command", self.command),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise VMRuntimeError(f"{name} must be non-empty text")
+            if "\x00" in value:
+                raise VMRuntimeError(f"{name} must not contain NUL bytes")
+        if self.idempotency_key is not None and not isinstance(self.idempotency_key, str):
+            raise VMRuntimeError("idempotency_key must be text")
+        if not isinstance(self.timeout_seconds, (int, float)) or not math.isfinite(
+            self.timeout_seconds
+        ):
+            raise VMRuntimeError("timeout_seconds must be finite")
         if self.timeout_seconds <= 0:
             raise VMRuntimeError("timeout_seconds must be positive")
 
@@ -188,7 +242,9 @@ class VMExecutionReceipt:
     stdout: str = ""
     stdout_truncated: bool = False
     stderr: str = ""
+    stderr_truncated: bool = False
     artifacts: tuple[VMArtifact, ...] = ()
+    artifact_paths: tuple[str, ...] = ()
     error: str | None = None
     recovery_required: bool = False
     started_at: str = ""
@@ -214,7 +270,9 @@ class VMExecutionReceipt:
             "stdout": self.stdout,
             "stdout_truncated": self.stdout_truncated,
             "stderr": self.stderr,
+            "stderr_truncated": self.stderr_truncated,
             "artifacts": [artifact.to_dict() for artifact in self.artifacts],
+            "artifact_paths": list(self.artifact_paths),
             "error": self.error,
             "recovery_required": self.recovery_required,
             "started_at": self.started_at,
@@ -240,6 +298,13 @@ class VMExecutionReceipt:
                             ),
                         )
                     )
+        raw_artifact_paths = value.get("artifact_paths", ())
+        artifact_paths = (
+            tuple(item for item in raw_artifact_paths if isinstance(item, str))
+            if isinstance(raw_artifact_paths, Iterable)
+            and not isinstance(raw_artifact_paths, (str, bytes))
+            else ()
+        )
         return cls(
             dispatch_id=str(value["dispatch_id"]),
             session_id=str(value["session_id"]),
@@ -254,7 +319,9 @@ class VMExecutionReceipt:
             stdout=str(value.get("stdout", "")),
             stdout_truncated=bool(value.get("stdout_truncated", False)),
             stderr=str(value.get("stderr", "")),
+            stderr_truncated=bool(value.get("stderr_truncated", False)),
             artifacts=tuple(artifacts),
+            artifact_paths=artifact_paths,
             error=(str(value["error"]) if value.get("error") is not None else None),
             recovery_required=bool(value.get("recovery_required", False)),
             started_at=str(value.get("started_at", "")),
@@ -272,6 +339,9 @@ class VMReceiptStore(Protocol):
     def put(self, receipt: VMExecutionReceipt) -> None:
         """Atomically persist one receipt."""
 
+    def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
+        """Claim a new receipt, returning the existing receipt when raced."""
+
     def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
         """Find a receipt after a process restart."""
 
@@ -288,13 +358,23 @@ class MemoryVMReceiptStore:
     def put(self, receipt: VMExecutionReceipt) -> None:
         self._receipts[receipt.idempotency_key] = receipt
 
-    def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
-        for receipt in self._receipts.values():
-            if receipt.dispatch_id == dispatch_id and (
-                session_id is None or receipt.session_id == session_id
-            ):
-                return receipt
+    def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
+        existing = self._receipts.get(receipt.idempotency_key)
+        if existing is not None:
+            return existing
+        self._receipts[receipt.idempotency_key] = receipt
         return None
+
+    def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
+        matches = [
+            receipt
+            for receipt in self._receipts.values()
+            if receipt.dispatch_id == dispatch_id
+            and (session_id is None or receipt.session_id == session_id)
+        ]
+        if len(matches) > 1:
+            raise VMRuntimeError(f"ambiguous VM receipt for dispatch {dispatch_id!r}")
+        return matches[0] if matches else None
 
 
 class JsonVMReceiptStore:
@@ -330,7 +410,26 @@ class JsonVMReceiptStore:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
+        """Create a receipt without allowing concurrent runtimes to overwrite a claim."""
+        path = self._path(receipt.idempotency_key)
+        fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=self.directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                return self.get(receipt.idempotency_key)
+            return None
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
     def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
+        matches: list[VMExecutionReceipt] = []
         for path in self.directory.glob("*.json"):
             try:
                 receipt = VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -339,8 +438,10 @@ class JsonVMReceiptStore:
             if receipt.dispatch_id == dispatch_id and (
                 session_id is None or receipt.session_id == session_id
             ):
-                return receipt
-        return None
+                matches.append(receipt)
+        if len(matches) > 1:
+            raise VMRuntimeError(f"ambiguous VM receipt for dispatch {dispatch_id!r}")
+        return matches[0] if matches else None
 
 
 class VMTransport(Protocol):
@@ -500,10 +601,18 @@ class VMPersonalAgentRuntime:
         default_timeout_seconds: float = 300.0,
         max_output_chars: int = 64 * 1024,
     ) -> None:
+        if not isinstance(default_timeout_seconds, (int, float)) or not math.isfinite(
+            default_timeout_seconds
+        ):
+            raise VMRuntimeError("default_timeout_seconds must be finite")
         if default_timeout_seconds <= 0:
             raise VMRuntimeError("default_timeout_seconds must be positive")
-        if max_output_chars <= 0:
-            raise VMRuntimeError("max_output_chars must be positive")
+        if (
+            not isinstance(max_output_chars, int)
+            or isinstance(max_output_chars, bool)
+            or max_output_chars <= 0
+        ):
+            raise VMRuntimeError("max_output_chars must be a positive integer")
         self.transport = transport
         self.workspace = workspace
         self.receipt_store = receipt_store or MemoryVMReceiptStore()
@@ -581,15 +690,17 @@ class VMPersonalAgentRuntime:
         receipt = self.receipt_store.find(dispatch_id, session_id)
         if receipt is None:
             raise VMRuntimeError(f"no persisted VM receipt for dispatch {dispatch_id}")
-        request = VMExecutionRequest(
+        approved_host_workspace = self.workspace.map_vm_path(receipt.vm_workspace)
+        persisted_request = VMExecutionRequest(
             dispatch_id=receipt.dispatch_id,
             session_id=receipt.session_id,
             command=receipt.command,
-            host_workspace=receipt.host_workspace,
-            vm_workspace=receipt.vm_workspace,
+            host_workspace=str(approved_host_workspace),
             timeout_seconds=receipt.timeout_seconds,
             idempotency_key=receipt.idempotency_key,
+            artifact_paths=receipt.artifact_paths,
         )
+        request = self._prepare_request(persisted_request)
         lock = self._locks.setdefault(request.correlation_key, asyncio.Lock())
         async with lock:
             current = self.receipt_store.get(request.correlation_key) or receipt
@@ -604,15 +715,7 @@ class VMPersonalAgentRuntime:
         for path in paths:
             if not isinstance(path, str) or not path.strip():
                 raise VMPathError("artifact paths must be non-empty strings")
-            if PurePosixPath(path).is_absolute() and not path.startswith(
-                str(self.workspace.vm_root)
-            ):
-                raise VMPathError(f"artifact path escapes VM workspace: {path}")
-            host_path = (
-                self.workspace.map_vm_path(path)
-                if PurePosixPath(path).is_absolute()
-                else self.workspace.host_root / path
-            )
+            host_path = self.workspace.resolve_artifact_path(path)
             relative = self.workspace.host_relative(host_path)
             vm_path = self.workspace.map_host_path(host_path)
             if not host_path.exists():
@@ -620,22 +723,25 @@ class VMPersonalAgentRuntime:
                 continue
             if not host_path.is_file():
                 raise VMPathError(f"artifact path is not a regular file: {path}")
-            digest = hashlib.sha256(host_path.read_bytes()).hexdigest()
-            artifacts.append(VMArtifact(relative, vm_path, True, host_path.stat().st_size, digest))
+            try:
+                size, digest = _hash_file(host_path)
+            except OSError as exc:
+                raise VMPathError(f"artifact path cannot be read: {path}") from exc
+            artifacts.append(VMArtifact(relative, vm_path, True, size, digest))
         return tuple(artifacts)
 
     async def _execute_request(self, request: VMExecutionRequest) -> VMExecutionReceipt:
         key = request.correlation_key
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
+            transport_request = self._prepare_request(request)
             existing = self.receipt_store.get(key)
             if existing is not None:
-                self._validate_receipt_match(existing, request)
+                self._validate_receipt_match(existing, transport_request)
                 if existing.is_terminal:
                     return existing
-                return await self._resume_or_recover(existing, request)
+                return await self._resume_or_recover(existing, transport_request)
 
-            transport_request = self._prepare_request(request)
             started = _now()
             running = VMExecutionReceipt(
                 dispatch_id=request.dispatch_id,
@@ -643,13 +749,27 @@ class VMPersonalAgentRuntime:
                 idempotency_key=key,
                 status="running",
                 command=request.command,
-                host_workspace=str(self.workspace.host_root),
+                host_workspace=transport_request.host_workspace or str(self.workspace.host_root),
                 vm_workspace=transport_request.vm_workspace or str(self.workspace.vm_root),
                 timeout_seconds=request.timeout_seconds,
+                artifact_paths=request.artifact_paths,
                 started_at=started,
             )
-            self.receipt_store.put(running)
+            claim = getattr(self.receipt_store, "put_if_absent", None)
+            existing_after_claim = (
+                claim(running) if callable(claim) else self._put_without_claim(running)
+            )
+            if existing_after_claim is not None:
+                self._validate_receipt_match(existing_after_claim, transport_request)
+                if existing_after_claim.is_terminal:
+                    return existing_after_claim
+                return await self._resume_or_recover(existing_after_claim, transport_request)
             return await self._call_and_store(running, transport_request, resume=False)
+
+    def _put_without_claim(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
+        """Keep compatibility with third-party stores predating atomic claims."""
+        self.receipt_store.put(receipt)
+        return None
 
     @staticmethod
     def _validate_receipt_match(receipt: VMExecutionReceipt, request: VMExecutionRequest) -> None:
@@ -658,6 +778,8 @@ class VMPersonalAgentRuntime:
             receipt.dispatch_id != request.dispatch_id
             or receipt.session_id != request.session_id
             or receipt.command != request.command
+            or receipt.vm_workspace != request.vm_workspace
+            or receipt.artifact_paths != request.artifact_paths
         ):
             raise VMRuntimeError(
                 "idempotency key already belongs to a different VM request; refusing replay"
@@ -768,16 +890,15 @@ class VMPersonalAgentRuntime:
 
     def _prepare_request(self, request: VMExecutionRequest) -> VMExecutionRequest:
         host_workspace = request.host_workspace or str(self.workspace.host_root)
-        vm_workspace = self.workspace.map_host_path(host_workspace)
+        resolved_workspace = self.workspace._resolve_host_path(host_workspace)
+        vm_workspace = self.workspace.map_host_path(resolved_workspace)
         for artifact in request.artifact_paths:
-            candidate = PurePosixPath(artifact)
-            if candidate.is_absolute() and (
-                candidate == self.workspace.vm_root or self.workspace.vm_root in candidate.parents
-            ):
-                self.workspace.map_vm_path(artifact)
-            else:
-                self.workspace.map_host_path(artifact)
-        return request.with_vm_workspace(vm_workspace)
+            self.workspace.resolve_artifact_path(artifact)
+        return replace(
+            request,
+            host_workspace=str(resolved_workspace),
+            vm_workspace=vm_workspace,
+        )
 
     def _receipt_from_response(
         self,
@@ -788,12 +909,20 @@ class VMPersonalAgentRuntime:
         payload = _payload(raw)
         execution_id = _optional_text(payload, "execution_id") or receipt.execution_id
         status = _optional_text(payload, "status")
+        response_error = _optional_text(payload, "error")
         if status is None:
-            status = "completed" if _optional_int(payload, "exit_code", 0) == 0 else "failed"
+            status = (
+                "failed"
+                if response_error is not None or _optional_int(payload, "exit_code", 0) != 0
+                else "completed"
+            )
+        elif status == "error" or status == "completed" and response_error is not None:
+            status = "failed"
         if status in {"queued", "running", "accepted"}:
             status = "running"
         exit_code = _optional_int(payload, "exit_code", None)
-        artifacts = self.collect_artifacts(_artifact_paths(payload, request.artifact_paths))
+        artifact_paths = _artifact_paths(payload, request.artifact_paths)
+        artifacts = self.collect_artifacts(artifact_paths)
         stdout, stdout_truncated = _truncate_text(
             _optional_text(payload, "stdout") or _optional_text(payload, "output") or "",
             self.max_output_chars,
@@ -803,6 +932,11 @@ class VMPersonalAgentRuntime:
             raw_payload["stdout"] = stdout
         if "output" in raw_payload:
             raw_payload["output"] = stdout
+        stderr, stderr_truncated = _truncate_text(
+            _optional_text(payload, "stderr") or "", self.max_output_chars, label="stderr"
+        )
+        if "stderr" in raw_payload:
+            raw_payload["stderr"] = stderr
         return replace(
             receipt,
             status=status,
@@ -810,9 +944,11 @@ class VMPersonalAgentRuntime:
             exit_code=exit_code,
             stdout=stdout,
             stdout_truncated=stdout_truncated,
-            stderr=_optional_text(payload, "stderr") or "",
+            stderr=stderr,
+            stderr_truncated=stderr_truncated,
             artifacts=artifacts,
-            error=_optional_text(payload, "error"),
+            artifact_paths=artifact_paths,
+            error=response_error,
             recovery_required=status in {"running", "disconnected", "accepted", "queued"},
             finished_at=None if status == "running" else _now(),
             raw=raw_payload,
@@ -950,10 +1086,21 @@ def _artifact_paths(payload: Mapping[str, Any], requested: Iterable[str]) -> tup
     return tuple(dict.fromkeys(paths))
 
 
-def _truncate_text(value: str, limit: int) -> tuple[str, bool]:
+def _hash_file(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _truncate_text(value: str, limit: int, *, label: str = "stdout") -> tuple[str, bool]:
     if len(value) <= limit:
         return value, False
-    marker = "\n...[stdout truncated]"
+    marker = f"\n...[{label} truncated]"
     if limit <= len(marker):
         return marker[:limit], True
     return value[: limit - len(marker)] + marker, True

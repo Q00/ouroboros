@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import json
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from ouroboros.integrations import (
     GrokBotHostAdapter,
     JsonVMReceiptStore,
     MCPVMTransport,
+    MemoryVMReceiptStore,
     VMExecutionRequest,
     VMPathError,
     VMPersonalAgentRuntime,
@@ -67,6 +69,9 @@ def test_workspace_mapping_rejects_host_and_vm_path_escapes(tmp_path: Path) -> N
     with pytest.raises(VMPathError, match="escapes"):
         mapper.map_vm_path("/cloud/workspace/../secret.txt")
 
+    with pytest.raises(VMPathError, match="parent traversal"):
+        VMWorkspaceMapper(tmp_path, "/cloud/workspace/../unsafe")
+
 
 def test_workspace_mapping_resolves_symlink_escapes(tmp_path: Path) -> None:
     outside = tmp_path.parent / "outside-vm-workspace.txt"
@@ -107,6 +112,37 @@ def test_artifact_collection_rejects_symlink_escape(tmp_path: Path) -> None:
 
     with pytest.raises(VMPathError, match="escapes"):
         runtime.collect_artifacts(["link.txt"])
+
+
+def test_dispatch_workspace_checks_posix_vm_root_before_windows_host_absolute_check(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import ouroboros.integrations.vm_agent_runtime as runtime_module
+
+    mapper = VMWorkspaceMapper(tmp_path, "/workspace")
+    monkeypatch.setattr(runtime_module, "Path", PureWindowsPath)
+
+    assert mapper.resolve_dispatch_workspace("/workspace/src") == tmp_path / "src"
+
+
+@pytest.mark.parametrize("operation", ["host", "vm", "dispatch", "artifact"])
+def test_nul_bytes_are_rejected_as_vm_path_errors(
+    operation: str,
+    tmp_path: Path,
+) -> None:
+    mapper = VMWorkspaceMapper(tmp_path, "/workspace")
+    runtime = VMPersonalAgentRuntime(RecordingCommand(), workspace=mapper)
+
+    with pytest.raises(VMPathError):
+        if operation == "host":
+            mapper.map_host_path("bad\x00name")
+        elif operation == "vm":
+            mapper.map_vm_path("/workspace/bad\x00name")
+        elif operation == "dispatch":
+            mapper.resolve_dispatch_workspace("/workspace/bad\x00name")
+        else:
+            runtime.collect_artifacts(["bad\x00name"])
 
 
 @pytest.mark.asyncio
@@ -153,6 +189,28 @@ async def test_vm_artifact_paths_are_validated_and_collected(tmp_path: Path) -> 
 
     assert receipt.artifacts[0].relative_path == "result.json"
     assert receipt.artifacts[0].sha256 is not None
+
+
+@pytest.mark.asyncio
+async def test_host_artifact_path_is_normalized_consistently_before_and_after_dispatch(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "result.json"
+    artifact.write_text('{"ok": true}', encoding="utf-8")
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(RecordingCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command(
+        "pytest -q",
+        dispatch_id="host-artifact",
+        session_id="session",
+        artifact_paths=(str(artifact),),
+    )
+
+    assert receipt.artifact_paths == (str(artifact),)
+    assert receipt.artifacts[0].relative_path == "result.json"
 
 
 @pytest.mark.asyncio
@@ -237,6 +295,55 @@ async def test_oversized_stdout_is_truncated_and_receipt_raw_is_bounded(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_oversized_stderr_is_truncated_and_receipt_raw_is_bounded(tmp_path: Path) -> None:
+    class VerboseCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "completed", "exit_code": 0, "stderr": "x" * 100}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(VerboseCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_output_chars=32,
+    )
+
+    receipt = await runtime.execute_command("verbose", dispatch_id="stderr", session_id="s")
+
+    assert len(receipt.stderr) == 32
+    assert receipt.stderr_truncated is True
+    assert receipt.stderr.endswith("stderr truncated]")
+    assert receipt.raw["stderr"] == receipt.stderr
+
+
+@pytest.mark.asyncio
+async def test_command_error_payload_is_failed_instead_of_defaulting_to_success(
+    tmp_path: Path,
+) -> None:
+    class RejectingCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"error": "permission denied"}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(RejectingCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("private command", dispatch_id="error", session_id="s")
+
+    assert receipt.status == "failed"
+    assert receipt.is_terminal is True
+    assert receipt.error == "permission denied"
+
+
+def test_invalid_output_limit_is_rejected_as_runtime_input(tmp_path: Path) -> None:
+    with pytest.raises(VMRuntimeError, match="positive integer"):
+        VMPersonalAgentRuntime(
+            RecordingCommand(),
+            workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+            max_output_chars=True,
+        )
+
+
+@pytest.mark.asyncio
 async def test_completed_dispatch_is_idempotent_and_never_runs_twice(tmp_path: Path) -> None:
     target = RecordingCommand()
     runtime = VMPersonalAgentRuntime(
@@ -270,6 +377,46 @@ async def test_concurrent_same_key_calls_execute_once(tmp_path: Path) -> None:
 
     assert {receipt.status for receipt in receipts} == {"completed"}
     assert len(target.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_separate_runtimes_sharing_json_store_claim_a_dispatch_once(tmp_path: Path) -> None:
+    class BlockingCommand:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls = 0
+
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return {"status": "completed", "exit_code": 0}
+
+    target = BlockingCommand()
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    mapper = VMWorkspaceMapper(tmp_path, "/workspace")
+    first = VMPersonalAgentRuntime(
+        CommandVMTransport(target), workspace=mapper, receipt_store=store
+    )
+    second = VMPersonalAgentRuntime(
+        CommandVMTransport(target), workspace=mapper, receipt_store=store
+    )
+
+    first_task = asyncio.create_task(
+        first.execute_command("echo once", dispatch_id="shared", session_id="s")
+    )
+    await asyncio.wait_for(target.started.wait(), timeout=1)
+    second_task = asyncio.create_task(
+        second.execute_command("echo once", dispatch_id="shared", session_id="s")
+    )
+    second_result = await asyncio.wait_for(second_task, timeout=1)
+    target.release.set()
+    first_result = await asyncio.wait_for(first_task, timeout=1)
+
+    assert target.calls == 1
+    assert first_result.status == "completed"
+    assert second_result.status == "recovery_required"
 
 
 @pytest.mark.asyncio
@@ -325,6 +472,77 @@ async def test_disconnect_then_new_runtime_resumes_without_duplicate_execution(
     assert resumed.stdout == "resumed"
     assert transport.execute_calls == 1
     assert transport.resume_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_dispatch_restores_artifact_paths_from_json_receipt(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "result.json"
+    artifact.write_text('{"ok": true}', encoding="utf-8")
+    transport = DisconnectingTransport()
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    workspace = VMWorkspaceMapper(tmp_path, "/workspace")
+    first_runtime = VMPersonalAgentRuntime(transport, workspace=workspace, receipt_store=store)
+
+    disconnected = await first_runtime.execute_command(
+        "make verify",
+        dispatch_id="artifact-resume",
+        session_id="s",
+        artifact_paths=("result.json",),
+    )
+    assert disconnected.artifact_paths == ("result.json",)
+
+    restarted = VMPersonalAgentRuntime(transport, workspace=workspace, receipt_store=store)
+    resumed = await restarted.resume_dispatch("artifact-resume", session_id="s")
+
+    assert resumed.artifact_paths == ("result.json",)
+    assert resumed.artifacts[0].relative_path == "result.json"
+
+
+@pytest.mark.asyncio
+async def test_resume_dispatch_rejects_a_receipt_with_an_unapproved_vm_workspace(
+    tmp_path: Path,
+) -> None:
+    transport = DisconnectingTransport()
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    workspace = VMWorkspaceMapper(tmp_path, "/workspace")
+    runtime = VMPersonalAgentRuntime(transport, workspace=workspace, receipt_store=store)
+
+    await runtime.execute_command("make verify", dispatch_id="tampered", session_id="s")
+    receipt_path = store._path("s:tampered")
+    payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+    payload["vm_workspace"] = "/outside-tenant"
+    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(VMPathError, match="escapes"):
+        await runtime.resume_dispatch("tampered", session_id="s")
+    assert transport.resume_calls == 0
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "json"])
+def test_find_fails_closed_for_ambiguous_dispatch_id(
+    store_kind: str,
+    tmp_path: Path,
+) -> None:
+    store = (
+        MemoryVMReceiptStore()
+        if store_kind == "memory"
+        else JsonVMReceiptStore(tmp_path / "receipts")
+    )
+    target = RecordingCommand()
+
+    async def populate() -> None:
+        runtime = VMPersonalAgentRuntime(
+            target, workspace=VMWorkspaceMapper(tmp_path, "/workspace"), receipt_store=store
+        )
+        await runtime.execute_command("echo one", dispatch_id="shared", session_id="one")
+        await runtime.execute_command("echo two", dispatch_id="shared", session_id="two")
+
+    asyncio.run(populate())
+
+    with pytest.raises(VMRuntimeError, match="ambiguous VM receipt"):
+        store.find("shared")
 
 
 def test_corrupt_json_receipt_fails_closed(tmp_path: Path) -> None:

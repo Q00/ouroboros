@@ -55,3 +55,83 @@ only Codex MCP Apps and the in-app browser. No connector was mutated, no
 message was sent, and no credential or external process was started. The
 official public-surface evidence and the precise unverified conditions are in
 [`grok-bot-public-surface.md`](grok-bot-public-surface.md).
+
+## Adversarial runtime audit
+
+Date: 2026-11-30 (Asia/Seoul)
+
+This round inspected the complete `origin/main...HEAD` diff and exercised the
+focused integration tests, path mapping, receipt persistence, disconnect
+recovery, malformed transport responses, output bounds, and module-size gate.
+The open Draft PR checks were also inspected. At the start of the round, the
+repository checks were green for Ruff, MyPy, Bridge TypeScript, module size,
+boundary, envelope, and Claude SDK, while the Python 3.12 and Windows sandbox
+jobs were still pending.
+
+The audit found and fixed these concrete contract risks.
+
+- `resolve_dispatch_workspace()` evaluated the host `Path` before checking the
+  POSIX VM root. On a Windows host, `PureWindowsPath("/workspace").is_absolute()`
+  is false, so a VM cwd could be interpreted as a host-relative path. The
+  mapper now checks POSIX VM containment first, with a simulated Windows-host
+  regression test.
+- Requested artifact paths were validated once as host paths and later treated
+  as VM paths during collection. An approved absolute host artifact could pass
+  request preparation and fail during receipt creation. Both stages now use
+  `resolve_artifact_path()` and the regression suite covers absolute host and
+  VM paths.
+- NUL bytes reached `Path.resolve()` and leaked a raw `ValueError`. All host,
+  VM, dispatch, and artifact path entry points now raise `VMPathError`.
+- `VMExecutionReceipt` did not persist `artifact_paths`, so a restarted
+  runtime could resume the command without recollecting the requested files.
+  The field is now serialized and restored, and the JSON restart test verifies
+  artifact collection after resume.
+- Receipt lookup returned the first matching dispatch when multiple sessions
+  shared a dispatch ID. Memory and JSON stores now fail closed with
+  `VMRuntimeError` for ambiguous matches.
+- A persisted receipt's VM cwd was trusted during resume. Resume now maps the
+  stored VM cwd back through the approved workspace before invoking a
+  transport, and a tampered receipt regression test proves that an outside VM
+  path is rejected before transport calls.
+- `stderr` was unbounded even though `stdout` was capped, and artifact hashing
+  loaded each complete file into memory. stderr is now capped in both the
+  receipt and raw payload, while hashing streams 1 MiB chunks.
+- Separate runtime instances sharing one JSON receipt directory could both
+  observe a missing receipt and start the same VM command. The JSON store now
+  claims a new receipt with an atomic hard-link operation; a second runtime
+  sees the running receipt and enters recovery without replaying the command.
+- A command transport response containing only `error` was previously inferred
+  as a successful zero-exit response. Error-bearing and explicit `error`
+  statuses now produce terminal failed receipts, and the regression test
+  proves the error is retained.
+- A VM root containing `..` could serialize an escaping VM cwd even though
+  host-side mapping later rejected some paths. VM-root configuration now fails
+  closed at construction, and output-limit type validation rejects malformed
+  runtime configuration before execution.
+
+The initial focused run passed 56 tests. The new unit coverage passes 38 tests,
+and the full focused command passes 70 tests after the fixes. The direct
+initial reproductions were a raw `ValueError` for `map_host_path("bad\\x00name")`
+and 100 stored stderr characters with `max_output_chars=16`. After the fixes,
+the same probes return `VMPathError` and 16 stored stderr characters.
+
+Commands run for this round:
+
+```text
+uv run pytest tests/unit/integrations/ tests/integration/host/ -q
+uv run ruff format --check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+uv run ruff check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+uv run mypy src/ouroboros
+python3 scripts/check-module-size.py --baseline-ref origin/main
+```
+
+The live paid Grok Bot account and provider-side VM remain unverified. The
+runtime evidence in this entry uses deterministic fake command and MCP
+transports.
+
+The repository-wide `uv run pytest` attempt under local Python 3.14 reached
+9,739 passed, 119 skipped, and 1 xfailed before it was stopped after three
+unrelated failures: two existing cleanup tests in
+`tests/unit/boundary/test_base_regression.py` and one output-contract test in
+`tests/unit/cli/test_run_successors.py`. The touched integration/runtime
+tests and all required repository gates passed independently.
