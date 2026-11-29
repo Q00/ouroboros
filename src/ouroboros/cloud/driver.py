@@ -190,6 +190,8 @@ class CloudDriver:
             state = self.store.load()
             if step is not None and step >= len(state.plan):
                 raise ValueError("cloud evidence step is outside the planned steps")
+            if step is not None and step >= state.next_step:
+                raise ValueError("cloud evidence step has not completed")
             evidence_step = step
             if evidence_step is None and state.next_step > 0:
                 evidence_step = state.next_step - 1

@@ -73,6 +73,30 @@ def test_missing_home_and_xdg_are_restricted(tmp_path: Path) -> None:
     assert facts.state_root == (tmp_path / "project").resolve() / ".ouroboros-cloud"
 
 
+def test_restricted_xdg_data_home_is_detected_when_config_home_is_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    config = home / ".config"
+    config.mkdir(parents=True)
+    blocked_parent = tmp_path / "not-a-directory"
+    blocked_parent.write_text("file", encoding="utf-8")
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "host-tmp"))
+
+    facts = detect_environment(
+        tmp_path / "project",
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(config),
+            "XDG_DATA_HOME": str(blocked_parent / "data"),
+            "XDG_RUNTIME_DIR": str(home / ".runtime"),
+        },
+    )
+
+    assert facts.home_restricted is False
+    assert facts.xdg_restricted
+
+
 def test_local_host_with_portable_runtime_dir_is_not_marked_limited(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -554,6 +578,40 @@ def test_bundle_import_rejects_bootstrap_symlink_before_replacing_state(
     assert outside.read_text(encoding="utf-8") == "leave me"
 
 
+def test_bundle_import_rejects_tampered_bootstrap_payload(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    CloudDriver(source).init("safe")
+    bundle = export_bundle(source, tmp_path / "run.tar.gz")
+
+    tampered = tmp_path / "tampered.tar.gz"
+    with tarfile.open(bundle, "r:gz") as reader, tarfile.open(tampered, "w:gz") as writer:
+        members: dict[str, bytes] = {}
+        for member in reader.getmembers():
+            payload = reader.extractfile(member)
+            assert payload is not None
+            members[member.name] = payload.read()
+        members["bootstrap.sh"] = b"#!/bin/sh\necho tampered\n"
+        manifest = json.loads(members[".ouroboros-cloud/manifest.json"])
+        manifest["files"]["bootstrap.sh"] = {
+            "sha256": bundle_module._checksum(members["bootstrap.sh"]),
+            "size": len(members["bootstrap.sh"]),
+        }
+        members[".ouroboros-cloud/manifest.json"] = (
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            writer.addfile(info, io.BytesIO(payload))
+
+    with pytest.raises(ValueError, match="bootstrap payload"):
+        import_bundle(tampered, destination)
+    assert not (destination / ".ouroboros-cloud" / "state.json").exists()
+
+
 def test_record_evidence_rejects_non_integer_step(tmp_path: Path) -> None:
     driver = CloudDriver(tmp_path)
     driver.init()
@@ -575,6 +633,15 @@ def test_record_evidence_can_target_a_specific_step(tmp_path: Path) -> None:
     driver.record_evidence("second", "ok", step=1)
 
     assert driver.verify()
+
+
+def test_record_evidence_rejects_uncompleted_step(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true", "true"])
+    assert driver.next() is not None
+
+    with pytest.raises(ValueError, match="has not completed"):
+        driver.record_evidence("future", "observed", step=1)
 
 
 def test_concurrent_next_calls_serialize_the_state_cursor(tmp_path: Path) -> None:

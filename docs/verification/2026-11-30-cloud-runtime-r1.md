@@ -122,3 +122,76 @@ as historical evidence from the prior round. Round 3 did not open a new web
 chat or claim a new live result; all Round 3 crash and recovery evidence is
 local and deterministic. The external task log was outside the assigned
 worktree and was not modified.
+
+## Round 4 — architecture math and reviewer walkthrough
+
+Round 4 audited the `a32a16a405c03a6b7f13d138bf2a950bf1bb29b4` tree before
+changes. The review used the PR boundary in the description: workspace-local
+state, deterministic host turns, fail-closed verification, and portable
+bundle transfer. Three additional concrete gaps were reproduced and fixed:
+
+1. **Evidence could be assigned to a future step.** A caller could record
+   non-empty evidence for step `1` after planning two steps but before running
+   either step. The driver now requires an explicitly targeted step to be less
+   than `next_step`; a regression test proves the future assignment is
+   rejected.
+2. **XDG data detection was incomplete.** When `XDG_CONFIG_HOME` was set,
+   detection ignored `XDG_DATA_HOME`, and when either variable was absent it
+   did not consistently evaluate the HOME-based default. Detection now checks
+   config and data independently and walks a writable HOME ancestor for
+   missing default directories. A restricted-data-home test covers the
+   asymmetric case.
+3. **Manifest integrity did not authenticate bootstrap semantics.** A bundle
+   could replace `bootstrap.sh` and update its manifest checksum, causing
+   import to install arbitrary bootstrap content. Import now accepts only the
+   exact generated bootstrap payload, with a tampered-payload regression test.
+
+### Verification math
+
+For `N` planned steps, verification requires all of the following: `N > 0`,
+`len(checkpoints) = N`, `next_step = N`, no in-flight intent, every checkpoint
+has index `i`, command `plan[i]`, continuation `i + 1`, and return code `0`,
+and the set of completed-step evidence indexes contains every `i` in
+`0..N-1`. Evidence strings are trimmed before checking emptiness. Verification
+also persists a bounded receipt; the last 64 receipts are retained.
+
+### Verified versus unverified matrix
+
+| Area | Evidence | Status and limit |
+| --- | --- | --- |
+| State durability | Atomic state writes, lock serialization, restart and crash tests | Verified locally; filesystem durability depends on the host filesystem. |
+| Verification failure modes | Init-only, empty plan, failed return code, empty/whitespace evidence, forged checkpoints, future evidence | Verified by unit and CLI tests; evidence remains caller-supplied observation. |
+| Bundle integrity | Path/member checks, manifest checksums, bootstrap payload check, patch conflict and injected patch failure tests | Verified locally; bundles are not cryptographically signed. |
+| Cloud detection | `/workspace`, cloud flags, HOME, both XDG locations, runtime/socket limits | Verified with isolated environment fixtures; provider-specific variables remain advisory. |
+| Live ChatGPT Work | Earlier temporary-chat check recorded Linux `6.18.57` and `{"roundtrip":true}` | Historical evidence only; Round 4 did not open a new web chat. |
+| Command execution | Ordered `/bin/sh -c` host turns and `GIT_TERMINAL_PROMPT=0` | Verified; no subprocess timeout is promised or implemented. |
+
+### Reviewer walkthrough
+
+1. Run `cloud init` and `cloud plan`; inspect `.ouroboros-cloud/state.json`.
+2. Run `cloud next` once per planned command. Each turn writes an in-flight
+   intent before execution and a plan-matched checkpoint after execution.
+3. Record evidence with the completed step index. A future index is rejected.
+4. Run `cloud verify`; inspect the JSON receipt and require exit code `0`.
+5. Export and import a bundle. Import checks the state schema, manifest,
+   generated bootstrap, Git base, and patch applicability before publishing
+   the restored state.
+
+### Round 4 empirical evidence
+
+- `TMPDIR=/tmp uv run pytest tests/unit/cloud/test_runtime.py -v` — **45
+  passed**.
+- `TMPDIR=/tmp uv run pytest tests/unit/cloud tests/unit/cli/test_cli_telemetry.py
+  -q` — **54 passed**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK**.
+- `uv run mypy src/ouroboros` — **OK**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main && (uv run
+  pytest tests/ -k 'cloud' -q || /Users/san/.gemini/antigravity/scratch/night-20261130/tmp/ouro-venv/bin/pytest tests/ -k 'cloud' -q)` — **59 passed, 8 skipped**.
+- `uv run pytest -q` — still running during this report update; its final
+  result and any unrelated baseline failures will be recorded after completion.
+
+The separately requested external task log is outside this assigned
+worktree, so it was not modified. The repository report is the authoritative
+in-worktree record for this round.

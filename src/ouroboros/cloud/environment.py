@@ -19,7 +19,9 @@ def _writable(path: Path) -> bool:
     try:
         if path.exists():
             return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
-        return path.parent.is_dir() and _writable(path.parent)
+        if path.parent == path:
+            return False
+        return _writable(path.parent)
     except OSError:
         return False
 
@@ -86,13 +88,21 @@ def detect_environment(
         root = Path.cwd()
     root = root.resolve()
     home_value = env.get("HOME")
-    xdg_value = env.get("XDG_CONFIG_HOME") or env.get("XDG_DATA_HOME")
     home = Path(home_value).expanduser() if home_value else None
-    xdg = Path(xdg_value).expanduser() if xdg_value else (home / ".config" if home else None)
+    xdg_values = (
+        env.get("XDG_CONFIG_HOME"),
+        env.get("XDG_DATA_HOME"),
+    )
+    xdg_paths = tuple(Path(value).expanduser() if value else None for value in xdg_values)
+    xdg_defaults = (home / ".config" if home else None, home / ".local/share" if home else None)
+    xdg_paths = tuple(
+        path if path is not None else default
+        for path, default in zip(xdg_paths, xdg_defaults, strict=True)
+    )
     home_ephemeral = _ephemeral(home)
-    xdg_ephemeral = _ephemeral(xdg)
+    xdg_ephemeral = any(_ephemeral(path) for path in xdg_paths)
     home_restricted = home is None or home_ephemeral or not _writable(home)
-    xdg_restricted = xdg is None or xdg_ephemeral or not _writable(xdg)
+    xdg_restricted = any(path is None or not _writable(path) for path in xdg_paths) or xdg_ephemeral
     cloud = (
         _truthy(env.get("CODEX_CLOUD"))
         or _truthy(env.get("CHATGPT_WORK"))

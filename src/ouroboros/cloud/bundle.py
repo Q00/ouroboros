@@ -68,6 +68,8 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
         manifest = _decode_manifest(files.get(_MANIFEST_NAME))
         _verify_manifest(manifest, files)
         state = _decode_state(files[_STATE_NAME])
+        if files[_BOOTSTRAP_NAME] != _bootstrap_payload():
+            raise ValueError("cloud bundle bootstrap payload is not trusted")
         patch = files.get(_PATCH_NAME)
         if patch:
             _check_patch_base(destination, state)

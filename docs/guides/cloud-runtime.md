@@ -6,9 +6,10 @@ private GitHub credentials, background daemons, or runtime sockets.
 
 Environment detection is available through `ouroboros.cloud.detect_environment`.
 It recognizes `/workspace`, `CODEX_CLOUD`, unavailable HOME/XDG directories,
-`GIT_TERMINAL_PROMPT=0`, and explicit daemon/socket restrictions. These facts
-are diagnostic inputs; the portable driver always remains usable when they are
-restricted.
+`GIT_TERMINAL_PROMPT=0`, and explicit daemon/socket restrictions. It evaluates
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` independently, including their HOME-based
+defaults. These facts are diagnostic inputs; the portable driver always remains
+usable when they are restricted.
 
 The host-shell driver is deterministic: planned commands run in list order,
 once each, from the workspace with `GIT_TERMINAL_PROMPT=0`. Typical use is:
@@ -28,24 +29,27 @@ ooo cloud bundle-import portable.tar.gz --workspace ./restored
 
 Verification is fail-closed. A valid run has at least one planned step, one
 persisted checkpoint, successful return codes, and non-whitespace evidence
-covering every planned step. The most recent 64 verification receipts are
-retained so repeated host-turn checks cannot grow the state file without
-bound. Cloud state mutations and bundle transfers use a workspace-local file
-lock, so concurrent host turns consume each planned step exactly once and an
-export observes one consistent state-and-patch snapshot.
+covering every planned step. Explicit evidence may target only a completed
+step, so a future step cannot be marked observed before its host turn runs.
+The most recent 64 verification receipts are retained so repeated host-turn
+checks cannot grow the state file without bound. Cloud state mutations and
+bundle transfers use a workspace-local file lock, so concurrent host turns
+consume each planned step exactly once and an export observes one consistent
+state-and-patch snapshot.
 Before executing a command, the driver persists an `in_flight` intent. A
 disconnect after the command's side effect therefore blocks automatic replay;
 the next host turn must inspect the effect and use `cloud recover` to record the
 observed result. This gives host turns an explicit at-most-once restart boundary
 without pretending that a killed process can know whether its child finished.
 
-Bundles contain the JSON state, a bootstrap marker, and (when the workspace is
-a Git checkout) a binary-safe `execution.patch` relative to the revision
-recorded when the run was initialized. The patch includes safe, non-ignored
-regular files created during the cloud run. A sorted SHA-256 manifest covers
-every payload, and tar/gzip metadata is normalized so repeated exports are
-byte-for-byte identical. Import validates every member and checksum before
-writing; a corrupted checkpoint therefore cannot replace a good one.
+Bundles contain the JSON state, the generated bootstrap script, and (when the
+workspace is a Git checkout) a binary-safe `execution.patch` relative to the
+revision recorded when the run was initialized. The patch includes safe,
+non-ignored regular files created during the cloud run. A sorted SHA-256
+manifest covers every payload, and tar/gzip metadata is normalized so repeated
+exports are byte-for-byte identical. Import validates every member, checksum,
+and the exact generated bootstrap payload before writing; a corrupted or
+tampered checkpoint cannot replace a good one.
 
 When a patch is present, import first checks that local `HEAD` still equals the
 cloud base revision and runs `git apply --check`. If local `main` advanced or
