@@ -23,6 +23,8 @@ from pathlib import Path, PurePosixPath
 import tempfile
 from typing import Any, Protocol
 
+from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
+
 
 class VMRuntimeError(RuntimeError):
     """Base error for the VM runtime bridge."""
@@ -223,6 +225,7 @@ class VMArtifact:
 
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed"})
+_REMOTE_RUNNING_STATUSES = frozenset({"accepted", "queued", "running"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -618,7 +621,7 @@ class VMPersonalAgentRuntime:
         self.receipt_store = receipt_store or MemoryVMReceiptStore()
         self.default_timeout_seconds = default_timeout_seconds
         self.max_output_chars = max_output_chars
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks = KeyedAsyncLockPool()
 
     async def execute_command(
         self,
@@ -701,8 +704,7 @@ class VMPersonalAgentRuntime:
             artifact_paths=receipt.artifact_paths,
         )
         request = self._prepare_request(persisted_request)
-        lock = self._locks.setdefault(request.correlation_key, asyncio.Lock())
-        async with lock:
+        async with self._locks.hold(request.correlation_key):
             current = self.receipt_store.get(request.correlation_key) or receipt
             self._validate_receipt_match(current, request)
             if current.is_terminal:
@@ -732,8 +734,7 @@ class VMPersonalAgentRuntime:
 
     async def _execute_request(self, request: VMExecutionRequest) -> VMExecutionReceipt:
         key = request.correlation_key
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        async with self._locks.hold(key):
             transport_request = self._prepare_request(request)
             existing = self.receipt_store.get(key)
             if existing is not None:
@@ -852,7 +853,16 @@ class VMPersonalAgentRuntime:
             self.receipt_store.put(updated)
             return updated
 
-        updated = self._receipt_from_response(receipt, request, raw)
+        try:
+            updated = self._receipt_from_response(receipt, request, raw)
+        except Exception as exc:  # malformed response evidence belongs in the receipt
+            updated = replace(
+                receipt,
+                status="failed",
+                error=f"invalid VM response: {exc}",
+                recovery_required=False,
+                finished_at=_now(),
+            )
         self.receipt_store.put(updated)
         return updated
 
@@ -918,7 +928,10 @@ class VMPersonalAgentRuntime:
             )
         elif status == "error" or status == "completed" and response_error is not None:
             status = "failed"
-        if status in {"queued", "running", "accepted"}:
+        elif status not in _REMOTE_RUNNING_STATUSES | _TERMINAL_STATUSES:
+            response_error = response_error or f"unsupported VM execution status: {status!r}"
+            status = "failed"
+        if status in _REMOTE_RUNNING_STATUSES:
             status = "running"
         exit_code = _optional_int(payload, "exit_code", None)
         artifact_paths = _artifact_paths(payload, request.artifact_paths)

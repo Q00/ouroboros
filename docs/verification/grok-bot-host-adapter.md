@@ -129,6 +129,45 @@ The live paid Grok Bot account and provider-side VM remain unverified. The
 runtime evidence in this entry uses deterministic fake command and MCP
 transports.
 
+## Evolution round 2: concurrency and state-lifecycle audit
+
+Date: 2026-11-30 (Asia/Seoul)
+
+The round-2 audit inspected the complete branch diff, ran the focused suite,
+and stress-tested high-cardinality dispatches with an in-memory sink receipt
+store. Three concrete issues were reproduced:
+
+- 5,000 unique successful dispatches left 5,000 per-key `asyncio.Lock`
+  objects in `VMPersonalAgentRuntime` and produced about 7.6 MiB of retained
+  allocation in the pre-fix `tracemalloc` comparison.
+- A remote response containing an artifact path outside the workspace raised
+  `VMPathError` after the `running` receipt had been persisted, leaving the
+  receipt nonterminal and making the failure invisible to durable recovery.
+- An unknown remote status such as `mystery-state` was stored as a nonterminal
+  receipt without an error, so retries could not distinguish an invalid
+  provider response from a resumable execution.
+
+The runtime and host adapter now share an idle-cleaning keyed lock pool. The
+same 5,000-dispatch stress run leaves zero active lock entries after all
+operations complete. Response parsing now converts artifact and payload
+validation failures into terminal failed receipts, and unknown provider
+statuses fail closed with an explicit error. New tests cover the stress path,
+malformed artifact response, unknown status, and host lock cleanup.
+
+Round-2 verification:
+
+```text
+uv run pytest tests/unit/integrations/ tests/integration/host/ -q
+74 passed
+uv run ruff format --check src/ tests/
+uv run ruff check src/ tests/
+uv run mypy src/ouroboros
+python3 scripts/check-module-size.py --baseline-ref origin/main
+```
+
+The focused runtime and host checks pass locally. Live paid Grok Bot account
+and provider-side VM execution remain unverified.
+
 The repository-wide `uv run pytest` attempt under local Python 3.14 reached
 9,739 passed, 119 skipped, and 1 xfailed before it was stopped after three
 unrelated failures: two existing cleanup tests in

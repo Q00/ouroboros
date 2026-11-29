@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from ouroboros.integrations.personal_agent_host import (
@@ -11,6 +13,27 @@ from ouroboros.integrations.personal_agent_host import (
     normalize_tool_response,
     parse_explicit_invocation,
 )
+
+
+@pytest.mark.asyncio
+async def test_start_lock_pool_releases_unique_request_keys() -> None:
+    calls = 0
+
+    async def call_tool(_name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {
+            "meta": {
+                "job_id": f"job-{calls}",
+                "auto_session_id": f"auto-{calls}",
+                "runtime_backend": "host",
+            }
+        }
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    await asyncio.gather(*(adapter.start(f"/ouroboros request-{index}") for index in range(128)))
+
+    assert adapter._start_locks.size == 0
 
 
 def test_ordinary_messages_are_not_claimed() -> None:

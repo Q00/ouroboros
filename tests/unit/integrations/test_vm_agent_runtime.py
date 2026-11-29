@@ -35,6 +35,22 @@ class RecordingCommand:
         return {"status": "completed", "exit_code": 0, "stdout": "ok"}
 
 
+class SinkReceiptStore:
+    """Avoid receipt retention when stressing runtime coordination state."""
+
+    def get(self, _key: str) -> None:
+        return None
+
+    def put(self, _receipt: Any) -> None:
+        return None
+
+    def put_if_absent(self, _receipt: Any) -> None:
+        return None
+
+    def find(self, _dispatch_id: str, _session_id: str | None = None) -> None:
+        return None
+
+
 class RecordingMCP:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -377,6 +393,69 @@ async def test_concurrent_same_key_calls_execute_once(tmp_path: Path) -> None:
 
     assert {receipt.status for receipt in receipts} == {"completed"}
     assert len(target.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_unique_dispatch_stress_releases_idle_lock_entries(tmp_path: Path) -> None:
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(RecordingCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        receipt_store=SinkReceiptStore(),
+    )
+
+    await asyncio.gather(
+        *(
+            runtime.execute_command("echo once", dispatch_id=f"stress-{index}", session_id="s")
+            for index in range(512)
+        )
+    )
+
+    assert runtime._locks.size == 0
+
+
+@pytest.mark.asyncio
+async def test_malformed_remote_artifact_response_is_stored_as_failed_receipt(
+    tmp_path: Path,
+) -> None:
+    class MaliciousArtifactCommand:
+        calls = 0
+
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            return {"status": "completed", "exit_code": 0, "artifacts": ["../escape.txt"]}
+
+    target = MaliciousArtifactCommand()
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(target),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verify", dispatch_id="bad-artifact", session_id="s")
+    retried = await runtime.execute_command("verify", dispatch_id="bad-artifact", session_id="s")
+
+    assert receipt.status == "failed"
+    assert receipt.is_terminal is True
+    assert "invalid VM response" in (receipt.error or "")
+    assert retried == receipt
+    assert target.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_remote_status_fails_closed(tmp_path: Path) -> None:
+    class UnknownStatusCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "mystery-state", "exit_code": 0}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(UnknownStatusCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verify", dispatch_id="bad-status", session_id="s")
+
+    assert receipt.status == "failed"
+    assert receipt.is_terminal is True
+    assert "unsupported VM execution status" in (receipt.error or "")
 
 
 @pytest.mark.asyncio

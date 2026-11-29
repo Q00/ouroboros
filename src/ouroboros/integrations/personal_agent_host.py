@@ -14,7 +14,6 @@ host can reach the public Ouroboros MCP tools and, when the selected runtime is
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import json
@@ -22,6 +21,7 @@ import shlex
 from typing import Any, Protocol
 from uuid import uuid4
 
+from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
 from ouroboros.integrations.vm_agent_profile import (
     GROK_BOT_VM_PROFILE,
     GrokBotVMProfile,
@@ -548,7 +548,7 @@ class PersonalAgentHostAdapter:
         self.host_name = host_name
         self.invocation_prefixes = tuple(invocation_prefixes)
         self.expected_runtime_backend = expected_runtime_backend
-        self._start_locks: dict[tuple[str | None, str, str, str], asyncio.Lock] = {}
+        self._start_locks = KeyedAsyncLockPool()
         self._start_receipts: dict[tuple[str | None, str, str, str], HostExecutionReceipt] = {}
 
     @property
@@ -611,8 +611,7 @@ class PersonalAgentHostAdapter:
             arguments["cwd"] = normalized_cwd
 
         key = _start_key(invocation, normalized_cwd)
-        lock = self._start_locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        async with self._start_locks.hold(key):
             cached = self._start_receipts.get(key)
             if cached is not None:
                 return cached
