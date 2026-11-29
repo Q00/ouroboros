@@ -25,8 +25,9 @@ ooo cloud bundle-import portable.tar.gz --workspace ./restored
 
 Bundles contain the JSON state, a bootstrap marker, and (when the workspace is
 a Git checkout) a binary-safe `execution.patch` relative to the revision
-recorded when the run was initialized. A sorted SHA-256 manifest covers every
-payload, and tar/gzip metadata is normalized so repeated exports are
+recorded when the run was initialized. The patch includes safe, non-ignored
+regular files created during the cloud run. A sorted SHA-256 manifest covers
+every payload, and tar/gzip metadata is normalized so repeated exports are
 byte-for-byte identical. Import validates every member and checksum before
 writing; a corrupted checkpoint therefore cannot replace a good one.
 

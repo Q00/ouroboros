@@ -31,16 +31,39 @@ performed in the assigned worktree on branch
    environment test depended on permission bits rather than effective access.
    The fixture now configures its cloned repository locally, and environment
    detection uses `os.access()` for writable HOME/XDG/runtime paths.
+6. **Checkpoint continuation metadata was not covered by verification.** A
+   checkpoint with the correct index and command but a forged `next_step` value
+   still satisfied the earlier verifier. The verifier now requires each
+   checkpoint to advertise its contiguous position in the plan.
+7. **Imported state accepted malformed execution inputs.** Version strings and
+   whitespace-only plan commands could be loaded from a hand-edited or legacy
+   state file. State decoding now accepts only version 1, string seeds, and
+   non-empty commands, and rejects evidence that targets a nonexistent step.
+8. **Git patch export silently dropped generated files.** `git diff` does not
+   include untracked files, so a cloud-created output disappeared during a
+   bundle roundtrip. Export now encodes safe, non-ignored regular files as
+   binary-safe Git creation patches and rejects unsafe or oversized payloads.
+9. **Patch import published state before applying the patch.** A failed patch
+   subprocess could leave the destination checkpoint claiming a result that
+   was never applied. Import now applies the validated patch before replacing
+   the portable state, with a fault-injection regression test for the failure
+   path.
+10. **Bootstrap CLI override used shell word splitting.** A crafted
+    `OUROBOROS_CLOUD_CLI` value could alter the command and its arguments. The
+    generated helper now expands the override as one quoted executable path.
 
 ## Empirical checks
 
 - `uv run pytest tests/unit/cloud tests/unit/cli/test_cli_telemetry.py -q` —
-  **31 passed**.
-- `uv run pytest tests/ -k 'cloud' -q` — **36 passed, 8 skipped**.
+  **36 passed**.
+- `uv run pytest tests/ -k 'cloud' -q` — **41 passed, 8 skipped**.
 - `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
 - `uv run ruff format --check src/ tests/` — **OK**.
 - `uv run ruff check src/ tests/` — **OK**.
 - `uv run mypy src/ouroboros` — **OK**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` after the
+  round-1 changes — **OK**.
+- The cloud subset after the round-1 changes — **41 passed, 8 skipped**.
 - Existing remote PR run `46303441439` had **38,883 passed, 319 skipped,
   1 xfailed, 2 failed** before this round; both failures were addressed by
   the local Git fixture and effective-access changes. A replacement CI run is
@@ -55,5 +78,4 @@ performed in the assigned worktree on branch
 
 `CloudDriver.next()` intentionally has no subprocess timeout, so a host-turn
 command can occupy its caller indefinitely. Adding a timeout would change the
-declared execution contract and is left as a separate, explicitly owned
-follow-up rather than silently widening this PR.
+declared execution contract and remains a separate, explicitly owned follow-up.

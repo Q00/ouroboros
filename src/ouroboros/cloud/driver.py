@@ -224,6 +224,7 @@ def _checkpoint_errors(state: CloudState) -> list[int]:
             or index < 0
             or index >= len(state.plan)
             or command != state.plan[index]
+            or checkpoint.get("next_step") != position + 1
         ):
             errors.append(position)
     return sorted(set(errors))

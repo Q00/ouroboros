@@ -37,6 +37,8 @@ def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
     if patch_payload:
         files[_PATCH_NAME] = patch_payload
     files[_BOOTSTRAP_NAME] = _bootstrap_payload()
+    if any(len(payload) > _MAX_MEMBER_SIZE for payload in files.values()):
+        raise ValueError(f"cloud bundle member exceeds {_MAX_MEMBER_SIZE} bytes")
     files[_MANIFEST_NAME] = _json_bytes(_manifest(files, state))
 
     destination_path = Path(destination).expanduser().resolve()
@@ -70,10 +72,12 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
         _check_patch(destination, patch)
 
     _validate_import_targets(destination)
+    if patch:
+        # Keep the existing portable checkpoint until the patch has applied.
+        # A host or injected subprocess failure must not publish half an import.
+        _apply_patch(destination, patch)
     target.mkdir(parents=True, exist_ok=True)
     _write_regular_file(target / "state.json", files[_STATE_NAME])
-    if patch:
-        _apply_patch(destination, patch)
     _write_regular_file(destination / "bootstrap.sh", files[_BOOTSTRAP_NAME])
     # Re-read after the atomic state replacement as a final schema check.
     CloudStateStore(destination).load()
@@ -95,7 +99,8 @@ if [ ! -f "$state" ]; then
   exit 1
 fi
 echo "Ouroboros cloud state: $state"
-exec ${OUROBOROS_CLOUD_CLI:-ouroboros} cloud verify --workspace "$workspace"
+cli=${OUROBOROS_CLOUD_CLI:-ouroboros}
+exec "$cli" cloud verify --workspace "$workspace"
 """
 
 
@@ -129,7 +134,85 @@ def _git_patch(workspace: Path, state: CloudState) -> bytes:
         raise ValueError(f"cannot capture cloud execution patch: {exc}") from exc
     if result.returncode != 0:
         raise ValueError("cannot capture cloud execution patch")
-    return result.stdout
+    untracked = _untracked_patch(workspace)
+    return result.stdout + untracked
+
+
+def _untracked_patch(workspace: Path) -> bytes:
+    """Encode safe, non-ignored files created by the cloud run as Git patches."""
+    try:
+        listed = subprocess.run(
+            [
+                "git",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+                ":(exclude).ouroboros-cloud",
+                ":(exclude).ouroboros-cloud/**",
+            ],
+            cwd=workspace,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot enumerate cloud execution files: {exc}") from exc
+    if listed.returncode != 0:
+        raise ValueError("cannot enumerate cloud execution files")
+
+    patches: list[bytes] = []
+    paths = sorted(
+        (os.fsdecode(raw) for raw in listed.stdout.split(b"\0") if raw),
+        key=lambda path: os.fsencode(path),
+    )
+    for relative in paths:
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise ValueError("cannot capture an unsafe untracked cloud path")
+        if relative_path.parts[:1] == (".ouroboros-cloud",):
+            continue
+        candidate = workspace / relative_path
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                raise ValueError("cannot capture an untracked symlink or non-file")
+            if not candidate.resolve().is_relative_to(workspace):
+                raise ValueError("cannot capture an untracked path outside the workspace")
+            result = subprocess.run(
+                [
+                    "git",
+                    "diff",
+                    "--no-index",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--",
+                    "/dev/null",
+                    relative,
+                ],
+                cwd=workspace,
+                capture_output=True,
+                env=build_child_env(
+                    base_env=os.environ,
+                    max_depth=1_000_000,
+                    depth_error_factory=RuntimeError,
+                    post_build=_force_noninteractive_git,
+                ),
+                check=False,
+            )
+        except OSError as exc:
+            raise ValueError(f"cannot capture cloud execution file: {relative}") from exc
+        if result.returncode not in {0, 1}:
+            raise ValueError(f"cannot capture cloud execution file: {relative}")
+        if result.stdout:
+            patches.append(result.stdout)
+    return b"".join(patches)
 
 
 def _manifest(files: dict[str, bytes], state: CloudState) -> dict[str, object]:

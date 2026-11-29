@@ -14,6 +14,8 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
+_SUPPORTED_VERSION = 1
+
 
 def _validate_records(value: object, name: str) -> list[dict[str, Any]]:
     if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
@@ -38,10 +40,22 @@ class CloudState:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> CloudState:
+        version = value.get("version", _SUPPORTED_VERSION)
+        if (
+            version != _SUPPORTED_VERSION
+            or isinstance(version, bool)
+            or not isinstance(version, int)
+        ):
+            raise ValueError(f"unsupported cloud state version: {version!r}")
+        seed = value.get("seed", "")
+        if not isinstance(seed, str):
+            raise ValueError("cloud seed must be a string")
         plan = value.get("plan", [])
         evidence = value.get("evidence", [])
-        if not isinstance(plan, list) or not all(isinstance(item, str) for item in plan):
-            raise ValueError("cloud plan must be a list of strings")
+        if not isinstance(plan, list) or not all(
+            isinstance(item, str) and item.strip() for item in plan
+        ):
+            raise ValueError("cloud plan must be a list of non-empty strings")
         if not isinstance(evidence, list) or not all(isinstance(item, dict) for item in evidence):
             raise ValueError("cloud evidence must be a list of objects")
         for item in evidence:
@@ -53,6 +67,8 @@ class CloudState:
                 isinstance(step, bool) or not isinstance(step, int) or step < 0
             ):
                 raise ValueError("cloud evidence steps must be non-negative integers")
+            if step is not None and step >= len(plan):
+                raise ValueError("cloud evidence step is outside the planned steps")
         next_step = value.get("next_step", 0)
         if isinstance(next_step, bool) or not isinstance(next_step, int) or next_step < 0:
             raise ValueError("cloud next_step must be a non-negative integer")
@@ -63,12 +79,26 @@ class CloudState:
             returncode = item.get("returncode")
             if isinstance(returncode, bool) or not isinstance(returncode, int):
                 raise ValueError("cloud checkpoint returncodes must be integers")
+            index = item.get("index")
+            if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                raise ValueError("cloud checkpoint indexes must be non-negative integers")
+            if not isinstance(item.get("command"), str):
+                raise ValueError("cloud checkpoint commands must be strings")
+            checkpoint_step = item.get("next_step")
+            if (
+                isinstance(checkpoint_step, bool)
+                or not isinstance(checkpoint_step, int)
+                or checkpoint_step < 0
+            ):
+                raise ValueError("cloud checkpoint next_step must be a non-negative integer")
+            if not isinstance(item.get("stdout"), str) or not isinstance(item.get("stderr"), str):
+                raise ValueError("cloud checkpoint output must be strings")
         receipts = _validate_records(
             value.get("verification_receipts", []), "verification receipts"
         )
         return cls(
-            version=int(value.get("version", 1)),
-            seed=str(value.get("seed", "")),
+            version=version,
+            seed=seed,
             git_base_revision=_optional_string(value.get("git_base_revision"), "git base revision"),
             git_branch=_optional_string(value.get("git_branch"), "git branch"),
             plan=plan,
