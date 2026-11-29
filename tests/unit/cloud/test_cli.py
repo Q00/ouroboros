@@ -66,6 +66,29 @@ def test_cloud_cli_verify_rejects_uninitialized_workflow(tmp_path: Path) -> None
     assert json.loads(result.stdout)["complete"] is False
 
 
+def test_cloud_cli_replanning_requires_new_evidence(tmp_path: Path) -> None:
+    runner = CliRunner()
+    workspace = str(tmp_path)
+
+    assert runner.invoke(app, ["cloud", "plan", "true", "--workspace", workspace]).exit_code == 0
+    assert runner.invoke(app, ["cloud", "next", "--workspace", workspace]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            ["cloud", "record-evidence", "run", "observed", "--workspace", workspace],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["cloud", "verify", "--workspace", workspace]).exit_code == 0
+
+    assert runner.invoke(app, ["cloud", "plan", "true", "--workspace", workspace]).exit_code == 0
+    assert runner.invoke(app, ["cloud", "next", "--workspace", workspace]).exit_code == 0
+    result = runner.invoke(app, ["cloud", "verify", "--workspace", workspace])
+
+    assert result.exit_code == 1, result.stdout
+    assert json.loads(result.stdout)["missing_evidence_steps"] == [0]
+
+
 def test_cloud_cli_recovers_an_interrupted_step(tmp_path: Path) -> None:
     runner = CliRunner()
     workspace = str(tmp_path)

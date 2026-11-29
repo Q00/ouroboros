@@ -272,6 +272,24 @@ def test_bundle_patch_roundtrip_applies_on_recorded_git_base(tmp_path: Path) -> 
     assert (local / "result.txt").read_text(encoding="utf-8") == "cloud result\n"
 
 
+def test_replanning_refreshes_the_git_patch_base(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _git_repo(workspace)
+    driver = CloudDriver(workspace)
+
+    first = driver.plan(["true"])
+    first_revision = first.git_base_revision
+    (workspace / "result.txt").write_text("committed between plans\n", encoding="utf-8")
+    _git(workspace, "add", "result.txt")
+    _git(workspace, "commit", "--quiet", "-m", "between plans")
+
+    second = driver.plan(["true"])
+
+    assert first_revision is not None
+    assert second.git_base_revision == _git(workspace, "rev-parse", "HEAD")
+    assert second.git_base_revision != first_revision
+
+
 def test_bundle_patch_roundtrip_includes_untracked_files(tmp_path: Path) -> None:
     cloud = tmp_path / "cloud"
     local = tmp_path / "local"
@@ -353,6 +371,19 @@ def test_verify_rejects_init_only_state(tmp_path: Path) -> None:
     driver = CloudDriver(tmp_path)
     driver.init()
 
+    assert not driver.verify()
+
+
+def test_replanning_discards_evidence_from_the_previous_plan(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    assert driver.next() is not None
+    driver.record_evidence("old-plan", "observed")
+    assert driver.verify()
+
+    driver.plan(["true"])
+    assert driver.state.evidence == []
+    assert driver.next() is not None
     assert not driver.verify()
 
 
@@ -578,6 +609,22 @@ def test_bundle_import_rejects_bootstrap_symlink_before_replacing_state(
     assert outside.read_text(encoding="utf-8") == "leave me"
 
 
+def test_bundle_import_rejects_dangling_state_directory_symlink(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    CloudDriver(source).init("safe")
+    bundle = export_bundle(source, tmp_path / "run.tar.gz")
+
+    (destination / ".ouroboros-cloud").symlink_to(tmp_path / "missing-state")
+
+    with pytest.raises(ValueError, match="symlink"):
+        import_bundle(bundle, destination)
+
+
 def test_bundle_import_rejects_tampered_bootstrap_payload(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "destination"
@@ -622,6 +669,14 @@ def test_record_evidence_rejects_non_integer_step(tmp_path: Path) -> None:
         assert "non-negative integer" in str(exc)
     else:
         raise AssertionError("non-integer evidence step was accepted")
+
+
+def test_record_evidence_rejects_non_string_name(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+
+    with pytest.raises(ValueError, match="name must not be empty"):
+        driver.record_evidence(None, "observed")  # type: ignore[arg-type]
 
 
 def test_record_evidence_can_target_a_specific_step(tmp_path: Path) -> None:

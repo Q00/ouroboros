@@ -189,9 +189,81 @@ also persists a bounded receipt; the last 64 receipts are retained.
 - `uv run mypy src/ouroboros` — **OK**.
 - `python3 scripts/check-module-size.py --baseline-ref origin/main && (uv run
   pytest tests/ -k 'cloud' -q || /Users/san/.gemini/antigravity/scratch/night-20261130/tmp/ouro-venv/bin/pytest tests/ -k 'cloud' -q)` — **59 passed, 8 skipped**.
-- `uv run pytest -q` — still running during this report update; its final
-  result and any unrelated baseline failures will be recorded after completion.
+- `uv run pytest -q` was not completed in Round 4, so no full-suite result is
+  claimed for that round.
 
 The separately requested external task log is outside this assigned
 worktree, so it was not modified. The repository report is the authoritative
 in-worktree record for this round.
+
+## Round 5 — CI audit, cross-module regression, and clean-diff review
+
+Round 5 audited the `0b03a6231e54378d2f6dc7c407d384b5b17433c1` tree and its
+complete `origin/main...HEAD` diff. The existing PR #3129 remained open and
+Draft throughout the audit. Four concrete weaknesses were reproduced or
+identified at the runtime and CLI boundary:
+
+1. **Replanning reused stale evidence.** After a completed plan was replaced
+   with a new plan, the previous evidence records remained attached. A second
+   plan could therefore inherit observations from the first plan. Replanning
+   now clears evidence, and both driver-level and CLI-level tests prove that a
+   fresh plan cannot verify until new step evidence is recorded.
+2. **Replanning reused an obsolete Git patch base.** The first plan's
+   `git_base_revision` survived later plans, so a bundle exported after a
+   commit between plans could include unrelated earlier changes. A new plan
+   now records the current HEAD and branch as its patch base. A Git-backed
+   regression test proves the revision changes with the plan.
+3. **The direct evidence API had an unstable type boundary.** A non-string
+   evidence name raised `AttributeError` from `.strip()` instead of the
+   documented validation failure. The driver now rejects non-string names with
+   `ValueError`, covered by a unit test.
+4. **Dangling state-directory symlinks lacked an explicit import regression.**
+   The existing early symlink guard already rejected them, but the absence of
+   a test left that protection vulnerable to future refactoring. A regression
+   test now exercises the dangling-target case before any bundle state can be
+   written.
+
+### Round 5 empirical evidence
+
+- `TMPDIR=/tmp uv run pytest tests/unit/cloud/test_runtime.py -q` — **49
+  passed** after the Round 5 fixes.
+- `uv run pytest tests/unit/cloud/test_cli.py
+  tests/unit/cli/test_cli_telemetry.py -q` — **10 passed** after the Round 5
+  fixes.
+- `TMPDIR=/tmp uv run pytest tests/unit/cloud/test_runtime.py
+  tests/unit/cloud/test_cli.py tests/unit/cli/test_cli_telemetry.py -q` — **59
+  passed** after the Round 5 fixes.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK**.
+- `uv run mypy src/ouroboros` — **OK**.
+- The deterministic acceptance command was rerun after the Round 5 fixes and
+  recorded **64 passed, 8 skipped** for the cloud selection. Its complete
+  command was `python3 scripts/check-module-size.py --baseline-ref origin/main
+  && (uv run pytest tests/ -k 'cloud' -q ||
+  /Users/san/.gemini/antigravity/scratch/night-20261130/tmp/ouro-venv/bin/pytest
+  tests/ -k 'cloud' -q)`.
+- Negative verification remains explicit. `init`-only, empty plan, failed
+  return code, missing evidence, empty evidence, whitespace-only evidence,
+  malformed checkpoints, and interrupted execution all return `False`. The
+  CLI failure cases return exit code `1`. The replan CLI regression also
+  returns exit code `1` until fresh evidence is recorded.
+- The full GitHub Actions workflow was audited from `.github/workflows/lint.yml`,
+  `.github/workflows/test.yml`, and `.github/workflows/module-size.yml`. The
+  required local gates cover the same Ruff, MyPy, Python 3.12, and module-size
+  paths. The remote checks shown before this round were green for the prior
+  PR head. A fresh remote result is required after the Round 5 push.
+
+### Round 5 live-environment characterization
+
+No new ChatGPT Web or Aside session was opened during Round 5. The earlier
+temporary-chat observation remains historical evidence only and records Linux
+`6.18.57` plus `{"roundtrip":true}`. Round 5 claims local deterministic
+verification and CI configuration audit, not a new live browser result.
+
+### Round 5 residual risk
+
+`CloudDriver.next()` still has no subprocess timeout. A host-turn command can
+occupy its caller indefinitely. This remains an explicitly owned follow-up
+because adding cancellation semantics would change the declared execution
+contract.

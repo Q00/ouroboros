@@ -62,10 +62,13 @@ class CloudDriver:
             raise ValueError("cloud plan steps must be non-empty strings")
         with self.store.lock():
             state = self.store.initialize()
+            state.git_base_revision = None
+            state.git_branch = None
             self._record_git_baseline(state)
             state.plan = list(steps)
             state.next_step = 0
             state.checkpoints.clear()
+            state.evidence.clear()
             state.in_flight = None
             state.verification_receipts.clear()
             self.store.save(state)
@@ -178,7 +181,7 @@ class CloudDriver:
             return result
 
     def record_evidence(self, name: str, value: Any, step: int | None = None) -> CloudState:
-        if not name.strip():
+        if not isinstance(name, str) or not name.strip():
             raise ValueError("cloud evidence name must not be empty")
         if step is not None and (isinstance(step, bool) or not isinstance(step, int) or step < 0):
             raise ValueError("cloud evidence step must be a non-negative integer")
