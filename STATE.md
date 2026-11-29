@@ -1,7 +1,7 @@
-# Round 3 runtime verification state
+# Round 4 runtime verification state
 
 ## Goal
-- Prove crash, disconnect, restart, cancellation, and malformed-response behavior for the VM personal-agent runtime.
+- Prove crash, disconnect, restart, cancellation, malformed-response, path, idempotency, and exit-status behavior for the VM personal-agent runtime.
 - Keep Draft PR #3130 open and preserve the explicit live Grokbot unverified boundary.
 
 ## Constraints
@@ -11,18 +11,18 @@
 
 ## Confirmed facts
 - Branch: `feat/personal-agent-vm-runtime-20261130`.
-- Baseline focused suite before Round 3: 74 passed.
-- Round-3 pre-fix probes reproduced three issues: cancellation left `running`, corrupt JSON lookup returned `None`, and content-only MCP returned `VMTransportError`.
-- Round-3 focused runtime tests after fixes: 45 passed.
-- `python3 scripts/check-module-size.py --baseline-ref origin/main` passed before Round 3.
+- Round-4 pre-fix probes reproduced three issues: overlapping host/VM roots doubled an absolute host path, blank idempotency keys were accepted, and `completed` with exit code 7 was recorded as success.
+- Round-4 focused suite after fixes: 83 passed.
+- Full Ruff format, Ruff lint, MyPy, module-size, focused acceptance, and touched-path lint gates passed after Round 4.
+- Draft PR #3130 remains open and must stay unmerged.
 
-## Round-3 changes
-- Persist a recovery receipt when an external task cancellation interrupts a VM call, then re-raise cancellation.
-- Fail closed when `JsonVMReceiptStore.find()` encounters a malformed final receipt file.
-- Parse standard MCP text content as JSON payload or bounded command output.
-- Add regression tests for all three cases and parametrized content variants.
+## Round-4 changes
+- Preserve absolute host paths when host and VM roots overlap, while retaining resolved VM containment checks.
+- Reject blank or NUL-containing explicit idempotency keys before receipt correlation.
+- Convert completed nonzero exit codes into failed terminal receipts with explicit error evidence.
+- Remove the scratch root `STATUS.md` file.
+- Add regression tests for all three audit findings.
 
 ## Next actions
-- Run focused pytest, Ruff format check, Ruff lint, MyPy, and module-size gate.
-- Append final evidence and update PR #3130 body with verified and simulated boundaries.
-- Commit and push the branch, then inspect the refreshed draft checks.
+- Append Round-4 evidence and verified-vs-unverified matrix to the Draft PR body.
+- Commit and push the branch, then inspect the refreshed Draft PR checks.

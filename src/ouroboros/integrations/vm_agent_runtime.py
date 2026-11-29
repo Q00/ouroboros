@@ -116,22 +116,25 @@ class VMWorkspaceMapper:
     def resolve_dispatch_workspace(self, path: str | Path) -> Path:
         """Resolve a dispatch cwd supplied in host or VM path notation."""
         text = _path_text(path, "dispatch workspace")
+        try:
+            candidate = Path(text)
+            expanduser = getattr(candidate, "expanduser", None)
+            if callable(expanduser):
+                candidate = expanduser()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
+        if candidate.is_absolute():
+            try:
+                resolved_host = candidate.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
+            if resolved_host.is_relative_to(self.host_root):
+                return resolved_host
         vm_candidate = PurePosixPath(text)
         if vm_candidate.is_relative_to(self.vm_root):
             return self.map_vm_path(text)
-        try:
-            candidate = Path(text).expanduser()
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
         if not candidate.is_absolute():
             return self._resolve_host_path(candidate)
-
-        try:
-            resolved_host = candidate.resolve(strict=False)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
-        if resolved_host.is_relative_to(self.host_root):
-            return resolved_host
         raise VMPathError(f"dispatch workspace escapes approved workspace: {path!s}")
 
     def host_relative(self, path: str | Path) -> str:
@@ -141,10 +144,24 @@ class VMWorkspaceMapper:
     def resolve_artifact_path(self, path: str | Path) -> Path:
         """Resolve a host or VM artifact path using one containment rule."""
         text = _path_text(path, "artifact path")
+        try:
+            candidate = Path(text)
+            expanduser = getattr(candidate, "expanduser", None)
+            if callable(expanduser):
+                candidate = expanduser()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise VMPathError(f"artifact path is invalid: {path!s}") from exc
+        if candidate.is_absolute():
+            try:
+                resolved_host = candidate.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise VMPathError(f"artifact path is invalid: {path!s}") from exc
+            if resolved_host.is_relative_to(self.host_root):
+                return resolved_host
         vm_candidate = PurePosixPath(text)
         if vm_candidate.is_absolute() and vm_candidate.is_relative_to(self.vm_root):
             return self.map_vm_path(text)
-        return self._resolve_host_path(text)
+        return self._resolve_host_path(candidate)
 
     def _resolve_host_path(self, path: str | Path) -> Path:
         text = _path_text(path, "host path")
@@ -185,8 +202,13 @@ class VMExecutionRequest:
                 raise VMRuntimeError(f"{name} must be non-empty text")
             if "\x00" in value:
                 raise VMRuntimeError(f"{name} must not contain NUL bytes")
-        if self.idempotency_key is not None and not isinstance(self.idempotency_key, str):
-            raise VMRuntimeError("idempotency_key must be text")
+        if self.idempotency_key is not None:
+            if not isinstance(self.idempotency_key, str):
+                raise VMRuntimeError("idempotency_key must be text")
+            if not self.idempotency_key.strip():
+                raise VMRuntimeError("idempotency_key must be non-empty text")
+            if "\x00" in self.idempotency_key:
+                raise VMRuntimeError("idempotency_key must not contain NUL bytes")
         if not isinstance(self.timeout_seconds, (int, float)) or not math.isfinite(
             self.timeout_seconds
         ):
@@ -936,6 +958,14 @@ class VMPersonalAgentRuntime:
                 else "completed"
             )
         elif status == "error" or status == "completed" and response_error is not None:
+            status = "failed"
+        elif status == "completed" and _optional_int(payload, "exit_code", None) not in (
+            None,
+            0,
+        ):
+            response_error = response_error or (
+                f"VM execution exited with code {_optional_int(payload, 'exit_code', None)}"
+            )
             status = "failed"
         elif status not in _REMOTE_RUNNING_STATUSES | _TERMINAL_STATUSES:
             response_error = response_error or f"unsupported VM execution status: {status!r}"

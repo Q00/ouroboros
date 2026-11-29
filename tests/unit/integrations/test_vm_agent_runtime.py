@@ -100,6 +100,18 @@ def test_workspace_mapping_resolves_symlink_escapes(tmp_path: Path) -> None:
         mapper.map_host_path("link")
 
 
+def test_overlapping_host_and_vm_roots_keep_absolute_host_paths_unambiguous(
+    tmp_path: Path,
+) -> None:
+    host_root = tmp_path / "host"
+    host_root.mkdir()
+    mapper = VMWorkspaceMapper(host_root, str(tmp_path))
+    host_child = host_root / "src"
+
+    assert mapper.resolve_dispatch_workspace(host_child) == host_child
+    assert mapper.resolve_artifact_path(host_child) == host_child
+
+
 def test_artifact_collection_is_workspace_scoped(tmp_path: Path) -> None:
     artifact = tmp_path / "result.json"
     artifact.write_text('{"ok": true}', encoding="utf-8")
@@ -159,6 +171,17 @@ def test_nul_bytes_are_rejected_as_vm_path_errors(
             mapper.resolve_dispatch_workspace("/workspace/bad\x00name")
         else:
             runtime.collect_artifacts(["bad\x00name"])
+
+
+@pytest.mark.parametrize("key", ["", "   ", "bad\x00key"])
+def test_invalid_explicit_idempotency_keys_are_rejected(key: str) -> None:
+    with pytest.raises(VMRuntimeError, match="idempotency_key"):
+        VMExecutionRequest(
+            dispatch_id="dispatch",
+            session_id="session",
+            command="echo test",
+            idempotency_key=key,
+        )
 
 
 @pytest.mark.asyncio
@@ -383,6 +406,26 @@ async def test_command_error_payload_is_failed_instead_of_defaulting_to_success(
     assert receipt.status == "failed"
     assert receipt.is_terminal is True
     assert receipt.error == "permission denied"
+
+
+@pytest.mark.asyncio
+async def test_completed_nonzero_exit_code_is_failed_instead_of_success(
+    tmp_path: Path,
+) -> None:
+    class FailedCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "completed", "exit_code": 7}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(FailedCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("false", dispatch_id="exit", session_id="s")
+
+    assert receipt.status == "failed"
+    assert receipt.is_terminal is True
+    assert receipt.error == "VM execution exited with code 7"
 
 
 def test_invalid_output_limit_is_rejected_as_runtime_input(tmp_path: Path) -> None:

@@ -218,3 +218,55 @@ uv run ruff format --check src/ouroboros/integrations tests/unit/integrations te
 The live paid Grok Bot account and provider-side VM execution remain
 unverified. The runtime evidence in this entry uses deterministic fake command
 and MCP transports.
+
+## Evolution round 4: architecture math and reviewer walkthrough audit
+
+Date: 2026-11-30 (Asia/Seoul)
+
+This round reviewed the complete `origin/main...HEAD` diff, inspected the open
+Draft PR #3130 checks, and ran direct probes before changing the runtime. The
+pre-fix probes reproduced three concrete contract gaps.
+
+- With a host root nested under the VM root, an absolute host dispatch path was
+  mapped twice. For example, a host path ending in `host/src` became
+  `host/host/src`, so a valid host cwd could execute in the wrong directory.
+- A caller-supplied blank `idempotency_key` was accepted as the literal
+  correlation key. That key could collapse unrelated requests into one durable
+  receipt and was inconsistent with the required non-empty dispatch fields.
+- A provider response of `status=completed` with `exit_code=7` was recorded as
+  successful completion, losing the command failure in the terminal receipt.
+
+The runtime now gives an absolute path already contained by the approved host
+root host-path precedence before interpreting it as VM notation. Explicit VM
+paths still pass through `map_vm_path()`, including its resolved containment
+check. Explicit idempotency keys must contain non-whitespace text and no NUL
+bytes. A completed response with a nonzero exit code is converted to a failed
+receipt with the exit code preserved in the error evidence.
+
+New automated coverage proves the overlapping-root mapping, invalid-key
+rejection, and nonzero-exit conversion. The existing 512-dispatch lock stress
+test remains green, and the focused suite completed in 2.06 seconds with 83
+tests passing. The repository-wide Ruff, MyPy, module-size, and deterministic
+focused acceptance gates all passed after the changes.
+
+Round-4 verification:
+
+```text
+uv run ruff format --check src/ tests/
+1949 files already formatted
+uv run ruff check src/ tests/
+All checks passed!
+uv run mypy src/ouroboros
+Success: no issues found in 819 source files
+python3 scripts/check-module-size.py --baseline-ref origin/main
+module-size: OK (818 modules, cap 2000, 23 grandfathered)
+uv run pytest tests/unit/integrations/ tests/integration/host/ -q
+83 passed in 2.06s
+uv run ruff check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+All checks passed!
+```
+
+The root scratch `STATUS.md` was removed from the branch as required by the
+independent hygiene review. The live paid Grok Bot account and provider-side VM
+execution remain unverified. The runtime evidence in this entry uses
+deterministic fake command and MCP transports.
