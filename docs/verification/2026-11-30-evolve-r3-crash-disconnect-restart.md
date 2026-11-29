@@ -10,8 +10,8 @@ Worktree: `/Users/san/.gemini/antigravity/scratch/night-20261130/worktrees/ourob
 
 - The local fuzz-lab baseline was commit `1d71e308`, with 44 cloud adversarial and upstream snapshot tests passing before this round.
 - `origin/main` was fetched at `35ce8911`. The fuzz-lab history and `origin/main` have no common merge base, so the full tree comparison was inspected as a tree diff and the local snapshot history remained the implementation baseline.
-- PR #3129 was rechecked as Draft. Its new Python 3.12, Windows sandbox, and Claude SDK jobs were pending at the observation time. The prior Windows failure log from run `46311664418` reports a sandbox probe timeout.
-- PR #3130 was rechecked as Draft with its listed checks passing.
+- PR #3129 was rechecked as Draft with its new Python 3.12, Windows sandbox, and Claude SDK jobs passing. The prior Windows failure log from run `46311664418` reports a sandbox probe timeout.
+- PR #3130 was rechecked as Draft with fresh Python 3.12 and Windows jobs pending while its other listed checks passed.
 
 ## Findings and fixes
 
@@ -53,4 +53,4 @@ The deterministic acceptance command was run after the final report update and e
 
 ## Remaining limits
 
-The fsync regression verifies the durability protocol without simulating a physical power cut. No paid VM/provider execution was available in this worktree. The local fuzz-lab history still cannot safely fast-forward either existing production PR head, so no existing PR branch was force-pushed or merged.
+The fsync regression verifies the durability protocol without simulating a physical power cut. No paid VM/provider execution was available in this worktree. Draft PR #3133 initially failed its issue-link gate because the no-issue exemption label was absent. The label was added and the check rerun. The local fuzz-lab history still cannot safely fast-forward either existing production PR head, so no existing PR branch was force-pushed or merged.

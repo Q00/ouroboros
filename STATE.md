@@ -8,6 +8,7 @@
 - 확인된 사실: import가 destination workspace lock을 validation부터 rollback까지 공유하도록 수정했다. malformed version, blank plan, mismatched active marker는 fail closed한다.
 - 확인된 사실: 384회 verify는 1.736초, receipts 128개, state 34,495 bytes, tracemalloc peak 290,783 bytes였다.
 - 확인된 사실: `CI_AND_FUZZ_REPORT.md`와 dated Round 3 evidence, required live-feedback log가 존재한다. 결정론적 acceptance gate, py_compile, scoped Ruff, duplicate snapshot comparison, diff check가 통과했다.
-- 확인된 사실: PR #3129는 Draft이며 최신 관찰에서 Python 3.12, Windows sandbox, Claude SDK가 pending이다. 이전 Windows failure는 run `46311664418`의 sandbox probe timeout이다. PR #3130은 Draft이며 listed checks가 통과했다.
+- 확인된 사실: PR #3129는 Draft이며 최신 Python 3.12, Windows sandbox, Claude SDK가 통과했다. 이전 Windows failure는 run `46311664418`의 sandbox probe timeout이다. PR #3130은 Draft이며 fresh Python 3.12·Windows가 pending이고 나머지 listed checks는 통과했다.
 - 확인된 사실: fuzz artifacts만 production `main` 위에 올린 `feat/ouroboros-fuzz-lab-r3-20261130`을 commit `9141668d`로 push했고 Draft PR #3133을 만들었다. README와 production source deletion, generated pyc는 publish commit에 없다.
+- 확인된 사실: Draft PR #3133의 첫 Issue link check는 no-issue exemption label 부재로 실패했다. 저장소의 `no-issue` label을 적용해 check 재실행을 시작했다.
 - 다음 행동: local gate와 Draft PR #3133 check 상태를 최종 확인한다.
