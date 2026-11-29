@@ -56,7 +56,9 @@ class CloudDriver:
             return state
 
     def plan(self, steps: list[str]) -> CloudState:
-        if not all(isinstance(step, str) and step.strip() for step in steps):
+        if not isinstance(steps, list) or not all(
+            isinstance(step, str) and step.strip() for step in steps
+        ):
             raise ValueError("cloud plan steps must be non-empty strings")
         with self.store.lock():
             state = self.store.initialize()

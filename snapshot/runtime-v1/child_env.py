@@ -77,10 +77,12 @@ def build_child_env(
     if depth > max_depth:
         raise depth_error_factory(depth, max_depth)
 
-    env[OUROBOROS_DEPTH_ENV_KEY] = str(depth)
-
     if post_build is not None:
         post_build(env)
+
+    # Hooks may add backend-specific variables, but they must not be able to
+    # lower the recursion counter after the guard has accepted this spawn.
+    env[OUROBOROS_DEPTH_ENV_KEY] = str(depth)
 
     return env
 

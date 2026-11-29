@@ -66,7 +66,7 @@ def test_corrupted_state_corpus_fails_closed_without_repair(tmp_path: Path) -> N
         b'{"plan": [], "next_step": true}',
         b'{"plan": ["true"], "next_step": 2}',
         b'{"plan": [], "checkpoints": [null]}',
-        b'{"plan": [], "evidence": [{"name": ""}]}' ,
+        b'{"plan": [], "evidence": [{"name": ""}]}',
     ]
     for payload in corruptions:
         state_path.write_bytes(payload)
@@ -82,7 +82,7 @@ def test_bundle_import_rejects_adversarial_members_before_mutation(tmp_path: Pat
     destination.mkdir()
     CloudDriver(source).init("known-good")
     valid = export_bundle(source, tmp_path / "valid.tar.gz")
-    expected = (destination / ".ouroboros-cloud" / "state.json")
+    expected = destination / ".ouroboros-cloud" / "state.json"
     import_bundle(valid, destination)
     before = expected.read_bytes()
     state_payload, bootstrap_payload = _valid_payloads()
@@ -106,8 +106,13 @@ def test_bundle_import_rejects_adversarial_members_before_mutation(tmp_path: Pat
             if label == "duplicate":
                 _safe_archive(bundle, required + members)
                 with tarfile.open(bundle, "r:gz") as reader:
-                    duplicate = [(member, reader.extractfile(member).read()) for member in reader.getmembers()]
-                _safe_archive(bundle, duplicate + [(tarfile.TarInfo("bootstrap.sh"), bootstrap_payload)])
+                    duplicate = [
+                        (member, reader.extractfile(member).read())
+                        for member in reader.getmembers()
+                    ]
+                _safe_archive(
+                    bundle, duplicate + [(tarfile.TarInfo("bootstrap.sh"), bootstrap_payload)]
+                )
             else:
                 _safe_archive(bundle, required + members)
         with pytest.raises(ValueError):
@@ -170,9 +175,7 @@ def test_evidence_rejects_nonfinite_json_values(tmp_path: Path) -> None:
 
 def test_step_output_is_bounded_without_blocking_large_producer(tmp_path: Path) -> None:
     driver = CloudDriver(tmp_path)
-    command = shlex.join(
-        [sys.executable, "-c", "import sys; sys.stdout.write('x' * 3000000)"]
-    )
+    command = shlex.join([sys.executable, "-c", "import sys; sys.stdout.write('x' * 3000000)"])
     driver.plan([command])
 
     result = driver.next()
@@ -329,8 +332,7 @@ def test_concurrent_next_runs_one_planned_step_once(tmp_path: Path) -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).parents[1] / "snapshot")
     processes = [
-        subprocess.Popen([sys.executable, "-c", code], env=env, cwd=workspace)
-        for _ in range(2)
+        subprocess.Popen([sys.executable, "-c", code], env=env, cwd=workspace) for _ in range(2)
     ]
     assert all(process.wait(timeout=10) == 0 for process in processes)
     assert counter.read_text(encoding="utf-8") == "x"
@@ -344,17 +346,13 @@ def test_concurrent_next_stress_assigns_each_step_once(tmp_path: Path) -> None:
     workspace.mkdir()
     counter = workspace / "counter"
     driver = CloudDriver(workspace)
-    steps = [
-        f"sleep 0.02; printf {index} >> {shlex.quote(str(counter))}"
-        for index in range(8)
-    ]
+    steps = [f"sleep 0.02; printf {index} >> {shlex.quote(str(counter))}" for index in range(8)]
     driver.plan(steps)
     code = f"from ouroboros.cloud.driver import CloudDriver; CloudDriver(r'''{workspace}''').next()"
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).parents[1] / "snapshot")
     processes = [
-        subprocess.Popen([sys.executable, "-c", code], env=env, cwd=workspace)
-        for _ in steps
+        subprocess.Popen([sys.executable, "-c", code], env=env, cwd=workspace) for _ in steps
     ]
 
     assert all(process.wait(timeout=10) == 0 for process in processes)
@@ -415,8 +413,7 @@ def test_process_crash_does_not_replay_an_uncertain_step(tmp_path: Path) -> None
     )
     CloudDriver(workspace).plan([shlex.join([sys.executable, "-c", script])])
     worker_code = (
-        "from ouroboros.cloud.driver import CloudDriver; "
-        f"CloudDriver({str(workspace)!r}).next()"
+        f"from ouroboros.cloud.driver import CloudDriver; CloudDriver({str(workspace)!r}).next()"
     )
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(Path(__file__).parents[1] / "snapshot")

@@ -31,7 +31,9 @@ def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
     writing anything to the destination.
     """
     store = CloudStateStore(workspace)
-    destination_path = Path(destination).expanduser().resolve()
+    # Preserve the final path component so a caller-supplied symlink can be
+    # rejected instead of being resolved and truncated through its target.
+    destination_path = Path(destination).expanduser().absolute()
     with store.lock():
         state = store.initialize()
         state_payload = _json_bytes(state.to_dict())
@@ -185,21 +187,33 @@ def _checksum(payload: bytes) -> str:
 
 
 def _write_deterministic_tar(destination: Path, files: dict[str, bytes]) -> None:
-    with destination.open("wb") as raw:
-        # Fix gzip's timestamp as well as tar's metadata. This makes two
-        # exports of the same workspace byte-for-byte identical.
-        import gzip
+    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+        raise ValueError("cloud bundle destination must be a regular file")
+    fd, temporary = tempfile.mkstemp(
+        prefix=f"{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            # Fix gzip's timestamp as well as tar's metadata. This makes two
+            # exports of the same workspace byte-for-byte identical.
+            import gzip
 
-        with (
-            gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed,
-            tarfile.open(fileobj=compressed, mode="w") as archive,
-        ):
-            for name in sorted(files):
-                info = tarfile.TarInfo(name)
-                info.size = len(files[name])
-                info.mode = 0o755 if name == _BOOTSTRAP_NAME else 0o644
-                info.mtime = 0
-                archive.addfile(info, io.BytesIO(files[name]))
+            with (
+                gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed,
+                tarfile.open(fileobj=compressed, mode="w") as archive,
+            ):
+                for name in sorted(files):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(files[name])
+                    info.mode = 0o755 if name == _BOOTSTRAP_NAME else 0o644
+                    info.mtime = 0
+                    archive.addfile(info, io.BytesIO(files[name]))
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(temporary, destination)
+        _fsync_directory(destination.parent)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:
@@ -214,6 +228,7 @@ def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:
                 or not member.isfile()
                 or member.issym()
                 or member.islnk()
+                or member.size < 0
                 or member.size > _MAX_MEMBER_SIZE
                 for member in members
             ):
@@ -267,6 +282,8 @@ def _verify_manifest(manifest: dict[str, object], files: dict[str, bytes]) -> No
     entries = manifest.get("files")
     if not isinstance(entries, dict):
         raise ValueError("cloud bundle manifest is corrupted")
+    if not all(isinstance(name, str) for name in entries):
+        raise ValueError("cloud bundle manifest is corrupted")
     expected = set(entries)
     actual = set(files) - {_MANIFEST_NAME}
     if expected != actual:
@@ -276,6 +293,14 @@ def _verify_manifest(manifest: dict[str, object], files: dict[str, bytes]) -> No
             raise ValueError("cloud bundle manifest is corrupted")
         checksum = entry.get("sha256")
         size = entry.get("size")
+        if (
+            type(checksum) is not str
+            or len(checksum) != 64
+            or any(character not in "0123456789abcdef" for character in checksum)
+            or type(size) is not int
+            or size < 0
+        ):
+            raise ValueError("cloud bundle manifest is corrupted")
         if checksum != _checksum(files[name]) or size != len(files[name]):
             raise ValueError(f"cloud bundle checksum mismatch: {name}")
 
