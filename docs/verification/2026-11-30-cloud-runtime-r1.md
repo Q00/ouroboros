@@ -187,8 +187,8 @@ also persists a bounded receipt; the last 64 receipts are retained.
 - `uv run ruff format --check src/ tests/` — **OK**.
 - `uv run ruff check src/ tests/` — **OK**.
 - `uv run mypy src/ouroboros` — **OK**.
-- `python3 scripts/check-module-size.py --baseline-ref origin/main && (uv run
-  pytest tests/ -k 'cloud' -q || /Users/san/.gemini/antigravity/scratch/night-20261130/tmp/ouro-venv/bin/pytest tests/ -k 'cloud' -q)` — **59 passed, 8 skipped**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main && uv run
+  pytest tests/ -k 'cloud' -q` — **59 passed, 8 skipped**.
 - `uv run pytest -q` was not completed in Round 4, so no full-suite result is
   claimed for that round.
 
@@ -237,12 +237,8 @@ identified at the runtime and CLI boundary:
 - `uv run ruff format --check src/ tests/` — **OK**.
 - `uv run ruff check src/ tests/` — **OK**.
 - `uv run mypy src/ouroboros` — **OK**.
-- The deterministic acceptance command was rerun after the Round 5 fixes and
-  recorded **64 passed, 8 skipped** for the cloud selection. Its complete
-  command was `python3 scripts/check-module-size.py --baseline-ref origin/main
-  && (uv run pytest tests/ -k 'cloud' -q ||
-  /Users/san/.gemini/antigravity/scratch/night-20261130/tmp/ouro-venv/bin/pytest
-  tests/ -k 'cloud' -q)`.
+- The deterministic cloud acceptance command was rerun after the Round 5
+  fixes and recorded **64 passed, 8 skipped**.
 - Negative verification remains explicit. `init`-only, empty plan, failed
   return code, missing evidence, empty evidence, whitespace-only evidence,
   malformed checkpoints, and interrupted execution all return `False`. The
@@ -267,3 +263,44 @@ verification and CI configuration audit, not a new live browser result.
 occupy its caller indefinitely. This remains an explicitly owned follow-up
 because adding cancellation semantics would change the declared execution
 contract.
+
+## Round 6 — real-process journey and failure recovery simulation
+
+Round 6 audited the complete `origin/main...HEAD` diff and the open Draft PR
+#3129 before making changes. Three concrete verification gaps remained:
+
+1. Existing cloud CLI coverage used `CliRunner` in one Python process, so it
+   did not prove that a fresh console process can resume state across host
+   turns or exercise the actual module entry point.
+2. Existing restricted-host checks were unit-level observations. No end-to-end
+   journey combined missing HOME/XDG directories, cloud detection, forced
+   noninteractive Git, and workspace-local state in separate processes.
+3. An interrupted in-flight step raised an unstructured exception from the
+   CLI, and no console-process regression covered recovery followed by bundle
+   transfer and verification.
+
+The fixes add three subprocess journey tests under
+`tests/unit/cloud/test_process_journey.py`. They run `python -m ouroboros`
+across fresh processes, simulate a disconnect after the durable in-flight
+marker, recover the observed result, verify a completed two-step workflow,
+export and import its bundle, and confirm the imported state in a new process.
+The CLI now emits a JSON `recovery_required` record with exit code `2`, which
+lets a host turn route directly to explicit recovery. Separate process tests
+also prove that a failed step and a replan without new evidence both fail
+closed.
+
+### Round 6 empirical evidence
+
+- `uv run pytest tests/unit/cloud/test_process_journey.py -q` — **3 passed**.
+- `uv run pytest tests/unit/cli/test_cli_telemetry.py -q` — **3 passed**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK** after the process-journey import fix.
+- `uv run mypy src/ouroboros` — **OK**.
+
+The safe live Aside check used a fresh ChatGPT Work chat and did not inspect
+existing conversations or account settings. The managed cloud terminal
+returned Linux `6.18.57` and `{'roundtrip': True}` for the requested smoke
+test. The deterministic cloud gate recorded **67 passed, 8 skipped** after the
+post-change run. The full-suite attempt is reported separately because it
+includes unrelated baseline failures outside the cloud selection.

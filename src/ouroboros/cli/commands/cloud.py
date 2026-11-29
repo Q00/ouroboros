@@ -10,7 +10,7 @@ from typing import Annotated
 import typer
 
 from ouroboros.cloud.bundle import export_bundle, import_bundle
-from ouroboros.cloud.driver import CloudDriver
+from ouroboros.cloud.driver import CloudDriver, CloudRecoveryRequired
 from ouroboros.cloud.environment import detect_environment
 
 app = typer.Typer(name="cloud", help="Run a workspace-local zero-daemon cloud workflow.")
@@ -49,7 +49,21 @@ def seed_plan(
 
 @app.command()
 def next(workspace: Annotated[Path | None, typer.Option("--workspace")] = None) -> None:
-    result = _driver(workspace).next()
+    driver = _driver(workspace)
+    try:
+        result = driver.next()
+    except CloudRecoveryRequired as exc:
+        typer.echo(
+            json.dumps(
+                {
+                    "error": "recovery_required",
+                    "in_flight": driver.state.in_flight,
+                    "message": str(exc),
+                },
+                sort_keys=True,
+            )
+        )
+        raise typer.Exit(code=2) from exc
     typer.echo("no pending step" if result is None else json.dumps(asdict(result), sort_keys=True))
 
 
