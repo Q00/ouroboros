@@ -56,6 +56,8 @@ class CloudState:
         next_step = value.get("next_step", 0)
         if isinstance(next_step, bool) or not isinstance(next_step, int) or next_step < 0:
             raise ValueError("cloud next_step must be a non-negative integer")
+        if next_step > len(plan):
+            raise ValueError("cloud next_step cannot exceed the plan length")
         checkpoints = _validate_records(value.get("checkpoints", []), "checkpoints")
         for item in checkpoints:
             returncode = item.get("returncode")
@@ -106,6 +108,8 @@ class CloudStateStore:
             raise ValueError(f"cloud state path is not a directory: {self.root}")
         if self.path.is_symlink():
             raise ValueError("cloud state file must not be a symlink")
+        if self.path.exists() and not self.path.is_file():
+            raise ValueError("cloud state file must be a regular file")
 
     def initialize(self) -> CloudState:
         self._ensure_root()

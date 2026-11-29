@@ -141,6 +141,8 @@ class CloudDriver:
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud evidence must be JSON serializable") from exc
         state = self.store.load()
+        if step is not None and step >= len(state.plan):
+            raise ValueError("cloud evidence step is outside the planned steps")
         evidence_step = step
         if evidence_step is None and state.next_step > 0:
             evidence_step = state.next_step - 1
@@ -155,6 +157,7 @@ class CloudDriver:
         state = self.store.load()
         checkpoints_complete = len(state.checkpoints) == len(state.plan)
         steps_succeeded = all(checkpoint.get("returncode") == 0 for checkpoint in state.checkpoints)
+        checkpoint_errors = _checkpoint_errors(state)
         required_steps = set(range(len(state.plan)))
         evidence_steps = {
             item.get("step")
@@ -166,6 +169,7 @@ class CloudDriver:
             state.next_step == len(state.plan)
             and checkpoints_complete
             and steps_succeeded
+            and not checkpoint_errors
             and evidence_complete
         )
         receipt = {
@@ -179,6 +183,7 @@ class CloudDriver:
                 for checkpoint in state.checkpoints
                 if checkpoint.get("returncode") != 0
             ],
+            "invalid_checkpoints": checkpoint_errors,
             "missing_evidence_steps": sorted(required_steps - evidence_steps),
         }
         state.verification_receipts.append(receipt)
@@ -202,3 +207,23 @@ def _force_noninteractive_git(child_env: dict[str, str]) -> None:
 def _has_evidence(value: object) -> bool:
     """Return whether a recorded value contains an observable result."""
     return value is not None and value != "" and value != [] and value != {}
+
+
+def _checkpoint_errors(state: CloudState) -> list[int]:
+    """Reject forged, duplicated, skipped, or plan-mismatched checkpoints."""
+    errors: list[int] = []
+    if state.next_step != len(state.checkpoints):
+        errors.extend(range(len(state.checkpoints)))
+    for position, checkpoint in enumerate(state.checkpoints):
+        index = checkpoint.get("index")
+        command = checkpoint.get("command")
+        if (
+            index != position
+            or isinstance(index, bool)
+            or not isinstance(index, int)
+            or index < 0
+            or index >= len(state.plan)
+            or command != state.plan[index]
+        ):
+            errors.append(position)
+    return sorted(set(errors))

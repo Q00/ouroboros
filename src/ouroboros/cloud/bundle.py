@@ -69,6 +69,7 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
         _check_patch_base(destination, state)
         _check_patch(destination, patch)
 
+    _validate_import_targets(destination)
     target.mkdir(parents=True, exist_ok=True)
     _write_regular_file(target / "state.json", files[_STATE_NAME])
     if patch:
@@ -328,6 +329,16 @@ def _write_regular_file(path: Path, payload: bytes) -> None:
         Path(temporary).replace(path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _validate_import_targets(destination: Path) -> None:
+    """Reject unsafe targets before any state or patch mutation occurs."""
+    target = destination / ".ouroboros-cloud"
+    if target.exists() and (target.is_symlink() or not target.is_dir()):
+        raise ValueError("bundle cloud state directory must be a regular directory")
+    for path in (target / "state.json", destination / "bootstrap.sh"):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("bundle target must be a regular file")
 
 
 def _force_noninteractive_git(child_env: dict[str, str]) -> None:

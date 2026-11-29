@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
-import stat
 import tempfile
 
 
@@ -19,8 +18,7 @@ def _writable(path: Path) -> bool:
     # advisory; portable state is created separately under the workspace.
     try:
         if path.exists():
-            mode = path.stat().st_mode
-            return path.is_dir() and bool(mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
         return path.parent.is_dir() and _writable(path.parent)
     except OSError:
         return False

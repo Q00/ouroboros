@@ -38,11 +38,16 @@ execution patch always requires the manifest.
 
 ## Live ChatGPT Work check (2026-11-30)
 
-Aside used the configured account and profile, but the browser opened at
-`https://chatgpt.com/auth/login?next=%2F`. Because the fresh-chat login was
-unavailable, no ChatGPT Work cloud computer was reached and no `uname -a` or
-cloud-runtime result was observed. No existing/private chat, account settings,
-billing, or other service was opened or changed.
+Aside used the configured account and profile and opened a brand-new temporary
+ChatGPT Work chat. The cloud host returned:
+
+```text
+Linux 3a7e687d67fe 6.18.57 #1 SMP Tue Oct 20 21:56:04 UTC 2026 x86_64 GNU/Linux
+{"roundtrip":true}
+```
+
+No existing/private chat, account settings, billing, or other service was
+opened or changed.
 
 The local restricted-host simulation did complete the equivalent CLI roundtrip
 with `env -i`, isolated HOME/XDG directories, `CODEX_CLOUD=1`, and

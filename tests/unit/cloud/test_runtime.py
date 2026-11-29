@@ -229,6 +229,8 @@ def test_bundle_patch_roundtrip_applies_on_recorded_git_base(tmp_path: Path) -> 
     local = tmp_path / "local"
     _git_repo(cloud)
     _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
     CloudDriver(cloud).init("patch")
     (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
     bundle = export_bundle(cloud, tmp_path / "patch.tar.gz")
@@ -243,6 +245,8 @@ def test_bundle_patch_rejects_local_branch_that_moved(tmp_path: Path) -> None:
     local = tmp_path / "local"
     _git_repo(cloud)
     _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
     CloudDriver(cloud).init("patch")
     (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
     bundle = export_bundle(cloud, tmp_path / "patch.tar.gz")
@@ -308,6 +312,58 @@ def test_verify_rejects_empty_step_evidence(tmp_path: Path) -> None:
 
     assert not driver.verify()
     assert driver.state.verification_receipts[-1]["missing_evidence_steps"] == [0]
+
+
+def test_verify_rejects_forged_checkpoint_index(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    assert driver.next() is not None
+    state = driver.state
+    state.checkpoints[0]["index"] = 99
+    driver.store.save(state)
+    driver.record_evidence("command", "observed", step=0)
+
+    assert not driver.verify()
+    assert driver.state.verification_receipts[-1]["invalid_checkpoints"] == [0]
+
+
+def test_record_evidence_rejects_step_outside_plan(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+
+    with pytest.raises(ValueError, match="outside the planned steps"):
+        driver.record_evidence("command", "observed", step=1)
+
+
+def test_state_directory_checkpoint_must_be_a_regular_file(tmp_path: Path) -> None:
+    root = tmp_path / ".ouroboros-cloud"
+    root.mkdir()
+    (root / "state.json").mkdir()
+
+    with pytest.raises(ValueError, match="regular file"):
+        CloudStateStore(tmp_path).load()
+
+
+def test_bundle_import_rejects_bootstrap_symlink_before_replacing_state(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    CloudDriver(source).init("new")
+    bundle = export_bundle(source, tmp_path / "run.tar.gz")
+
+    old_state = CloudDriver(destination).init("old")
+    expected = old_state.to_dict()
+    outside = tmp_path / "outside.sh"
+    outside.write_text("leave me", encoding="utf-8")
+    (destination / "bootstrap.sh").symlink_to(outside)
+
+    with pytest.raises(ValueError, match="regular file"):
+        import_bundle(bundle, destination)
+    assert CloudStateStore(destination).load().to_dict() == expected
+    assert outside.read_text(encoding="utf-8") == "leave me"
 
 
 def test_record_evidence_rejects_non_integer_step(tmp_path: Path) -> None:
