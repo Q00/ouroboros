@@ -51,6 +51,10 @@ class RuntimeControls:
     session_wall_clock_seconds: int = DEFAULT_SESSION_WALL_CLOCK_SECONDS
 
     def __post_init__(self) -> None:
+        if isinstance(self.session_wall_clock_seconds, bool) or not isinstance(
+            self.session_wall_clock_seconds, int
+        ):
+            raise ValueError("RuntimeControls.session_wall_clock_seconds must be an integer")
         if self.session_wall_clock_seconds < 0:
             msg = (
                 "RuntimeControls.session_wall_clock_seconds must be >= 0; "
@@ -133,7 +137,7 @@ def load_runtime_controls(path: Path | str | None = None) -> RuntimeControls:
         )
         raise ValueError(msg)
     budget = block.get("session_wall_clock_seconds", DEFAULT_SESSION_WALL_CLOCK_SECONDS)
-    if not isinstance(budget, int):
+    if isinstance(budget, bool) or not isinstance(budget, int):
         msg = (
             "runtime_controls.session_wall_clock_seconds must be an integer; "
             f"got {type(budget).__name__}"

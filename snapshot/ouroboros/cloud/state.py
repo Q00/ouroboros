@@ -50,6 +50,9 @@ class CloudState:
             raise ValueError("unsupported cloud state version")
         plan = value.get("plan", [])
         evidence = value.get("evidence", [])
+        seed = value.get("seed", "")
+        if not isinstance(seed, str):
+            raise ValueError("cloud seed must be a string")
         if not isinstance(plan, list) or not all(
             isinstance(item, str) and item.strip() for item in plan
         ):
@@ -95,7 +98,7 @@ class CloudState:
         )
         return cls(
             version=version,
-            seed=str(value.get("seed", "")),
+            seed=seed,
             git_base_revision=_optional_string(value.get("git_base_revision"), "git base revision"),
             git_branch=_optional_string(value.get("git_branch"), "git branch"),
             plan=plan,

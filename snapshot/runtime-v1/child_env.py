@@ -69,9 +69,10 @@ def build_child_env(
         env.pop(key, None)
 
     try:
-        depth = int(env.get(OUROBOROS_DEPTH_ENV_KEY, "0")) + 1
+        inherited_depth = int(env.get(OUROBOROS_DEPTH_ENV_KEY, "0"))
     except (ValueError, TypeError):
-        depth = 1
+        inherited_depth = 0
+    depth = inherited_depth + 1 if inherited_depth >= 0 else 1
 
     if depth > max_depth:
         raise depth_error_factory(depth, max_depth)

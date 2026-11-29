@@ -190,9 +190,10 @@ def _write_deterministic_tar(destination: Path, files: dict[str, bytes]) -> None
         # exports of the same workspace byte-for-byte identical.
         import gzip
 
-        with gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed, tarfile.open(
-            fileobj=compressed, mode="w"
-        ) as archive:
+        with (
+            gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed,
+            tarfile.open(fileobj=compressed, mode="w") as archive,
+        ):
             for name in sorted(files):
                 info = tarfile.TarInfo(name)
                 info.size = len(files[name])
@@ -361,9 +362,25 @@ def _write_regular_file(path: Path, payload: bytes, *, mode: int) -> None:
             os.chmod(temporary, mode)
             stream.write(payload)
             stream.flush()
+            os.fsync(stream.fileno())
         Path(temporary).replace(path)
+        _fsync_directory(path.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _fsync_directory(path: Path) -> None:
+    """Persist an imported file replacement and its directory entry."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _snapshot_file(path: Path) -> tuple[bytes, int] | None:

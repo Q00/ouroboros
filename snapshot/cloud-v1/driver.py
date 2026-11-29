@@ -146,9 +146,7 @@ class CloudDriver:
             state.active_step = None
             state.checkpoints.append(
                 {
-                    **StepResult(
-                        index, command, returncode, stdout, stderr
-                    ).to_dict(),
+                    **StepResult(index, command, returncode, stdout, stderr).to_dict(),
                     "next_step": state.next_step,
                 }
             )
@@ -156,7 +154,7 @@ class CloudDriver:
             return StepResult(index, command, returncode, stdout, stderr)
 
     def record_evidence(self, name: str, value: Any, step: int | None = None) -> CloudState:
-        if not name.strip():
+        if not isinstance(name, str) or not name.strip():
             raise ValueError("cloud evidence name must not be empty")
         if step is not None and (isinstance(step, bool) or not isinstance(step, int) or step < 0):
             raise ValueError("cloud evidence step must be a non-negative integer")
