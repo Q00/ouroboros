@@ -268,6 +268,41 @@ async def test_mcp_transport_uses_a_generic_public_command_surface(tmp_path: Pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("content_text", "expected_stdout"),
+    [
+        ('{"status":"completed","exit_code":0,"stdout":"json-output"}', "json-output"),
+        ("plain-output", "plain-output"),
+    ],
+)
+async def test_mcp_transport_accepts_standard_content_text_payloads(
+    content_text: str,
+    expected_stdout: str,
+    tmp_path: Path,
+) -> None:
+    class ContentOnlyResult:
+        def __init__(self, text: str) -> None:
+            self.content = ({"type": "text", "text": text},)
+            self.structured_content = None
+            self.meta: dict[str, Any] = {}
+            self.is_error = False
+
+    class ContentOnlyMCP:
+        async def call_tool(self, _name: str, _arguments: dict[str, Any]) -> object:
+            return ContentOnlyResult(content_text)
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(ContentOnlyMCP()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("echo test", dispatch_id="content", session_id="s")
+
+    assert receipt.status == "completed"
+    assert receipt.stdout == expected_stdout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "payload",
     ["{malformed", "[]", {"structuredContent": ["not an object"]}, {"unknown": True}],
 )
@@ -633,6 +668,14 @@ def test_corrupt_json_receipt_fails_closed(tmp_path: Path) -> None:
         store.get("session:dispatch")
 
 
+def test_find_fails_closed_when_any_json_receipt_is_corrupt(tmp_path: Path) -> None:
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    (store.directory / "corrupt.json").write_text("not json", encoding="utf-8")
+
+    with pytest.raises(VMRuntimeError, match="corrupt VM receipt file"):
+        store.find("missing")
+
+
 class RunningTransport:
     def __init__(self) -> None:
         self.execute_calls = 0
@@ -695,6 +738,49 @@ async def test_timeout_without_execution_id_is_recovery_required_and_not_replaye
     assert timed_out.status == "timed_out"
     assert recovered.status == "recovery_required"
     assert "refusing to replay" in (recovered.error or "")
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_persists_recovery_and_never_replays(
+    tmp_path: Path,
+) -> None:
+    class BlockingCommand:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls = 0
+
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return {"status": "completed", "exit_code": 0}
+
+    target = BlockingCommand()
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(target),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        receipt_store=store,
+    )
+    task = asyncio.create_task(
+        runtime.execute_command("long task", dispatch_id="cancelled", session_id="s")
+    )
+    await target.started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    receipt = store.get("s:cancelled")
+    assert receipt is not None
+    assert receipt.status == "disconnected"
+    assert receipt.recovery_required is True
+    assert "refusing replay" in (receipt.error or "")
+
+    recovered = await runtime.execute_command("long task", dispatch_id="cancelled", session_id="s")
+    assert recovered.status == "recovery_required"
+    assert target.calls == 1
 
 
 @pytest.mark.asyncio

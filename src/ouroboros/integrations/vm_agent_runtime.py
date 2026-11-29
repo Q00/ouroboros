@@ -436,8 +436,8 @@ class JsonVMReceiptStore:
         for path in self.directory.glob("*.json"):
             try:
                 receipt = VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-                continue
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise VMRuntimeError(f"corrupt VM receipt file {path.name!r}") from exc
             if receipt.dispatch_id == dispatch_id and (
                 session_id is None or receipt.session_id == session_id
             ):
@@ -842,6 +842,15 @@ class VMPersonalAgentRuntime:
             )
             self.receipt_store.put(updated)
             return updated
+        except asyncio.CancelledError:
+            updated = replace(
+                receipt,
+                status="disconnected",
+                error="VM execution task was cancelled before completion; refusing replay.",
+                recovery_required=True,
+            )
+            self.receipt_store.put(updated)
+            raise
         except (ConnectionError, BrokenPipeError, EOFError) as exc:
             updated = replace(
                 receipt, status="disconnected", error=str(exc), recovery_required=True
@@ -1009,6 +1018,7 @@ def _payload(value: Any) -> dict[str, Any]:
         if structured is None:
             structured = getattr(value, "structuredContent", None)
         mapping = {
+            "content": getattr(value, "content", None),
             "structured_content": structured,
             "meta": getattr(value, "meta", None),
             "is_error": getattr(value, "is_error", getattr(value, "isError", False)),
@@ -1030,6 +1040,17 @@ def _payload(value: Any) -> dict[str, Any]:
     if isinstance(structured, Mapping):
         payload.update(structured)
     if not payload:
+        content_texts = _text_content_items(mapping.get("content"))
+        for text in content_texts:
+            try:
+                decoded = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(decoded, Mapping):
+                payload.update(decoded)
+        if not payload and content_texts:
+            payload["output"] = "\n".join(content_texts)
+    if not payload:
         raise VMTransportError("VM transport returned an empty or malformed payload")
     if not any(
         key in payload
@@ -1046,6 +1067,22 @@ def _payload(value: Any) -> dict[str, Any]:
     ):
         raise VMTransportError("VM transport returned an unrecognized payload")
     return payload
+
+
+def _text_content_items(content: Any) -> tuple[str, ...]:
+    if not isinstance(content, Iterable) or isinstance(content, (str, bytes, Mapping)):
+        return ()
+    texts: list[str] = []
+    for item in content:
+        if isinstance(item, Mapping):
+            item_type = item.get("type")
+            item_text = item.get("text")
+        else:
+            item_type = getattr(item, "type", None)
+            item_text = getattr(item, "text", None)
+        if getattr(item_type, "value", item_type) == "text" and isinstance(item_text, str):
+            texts.append(item_text)
+    return tuple(texts)
 
 
 def _is_error(raw: Any, payload: Mapping[str, Any]) -> bool:

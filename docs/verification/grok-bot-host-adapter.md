@@ -174,3 +174,47 @@ unrelated failures: two existing cleanup tests in
 `tests/unit/boundary/test_base_regression.py` and one output-contract test in
 `tests/unit/cli/test_run_successors.py`. The touched integration/runtime
 tests and all required repository gates passed independently.
+
+## Evolution round 3: cancellation, corrupt receipt, and MCP response audit
+
+Date: 2026-11-30 (Asia/Seoul)
+
+This round inspected the complete `origin/main...HEAD` diff, checked Draft PR
+#3130, reviewed the runtime receipt transitions, and ran direct failure probes.
+The local `co status` snapshot showed 7.3 GiB available memory, 23 GiB free
+swap, and 11% `/tmp` tmpfs use before the additional test work.
+
+The audit found three concrete failure modes.
+
+- Cancelling a host task while the VM transport was in flight left the durable
+  receipt in `running` with no recovery marker. A later retry could not tell
+  whether the host task had been interrupted or was still active.
+- `JsonVMReceiptStore.find()` skipped malformed final JSON files and returned
+  `None` or another matching receipt. This hid durable-state corruption during
+  restart lookup.
+- A standard MCP result containing only text content was rejected when it had
+  no `structuredContent`. Public MCP tools may return JSON or plain command
+  output in text content.
+
+The direct pre-fix probes reproduced `running / False / None` for cancellation,
+`None` for lookup through a corrupt JSON file, and `VMTransportError` for the
+content-only MCP result.
+
+The runtime now persists a `disconnected` recovery receipt before re-raising an
+external cancellation, fails closed on malformed JSON during lookup, and
+accepts MCP text content as either a JSON response object or command output.
+The test suite covers cancellation followed by a no-replay retry, corrupt-store
+lookup, JSON text content, and plain text content.
+
+Round-3 verification so far:
+
+```text
+uv run pytest tests/unit/integrations/test_vm_agent_runtime.py -q
+45 passed
+uv run ruff format --check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+10 files already formatted
+```
+
+The live paid Grok Bot account and provider-side VM execution remain
+unverified. The runtime evidence in this entry uses deterministic fake command
+and MCP transports.
