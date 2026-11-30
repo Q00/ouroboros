@@ -305,7 +305,9 @@ class VMExecutionRequest:
             self.artifact_paths, Iterable
         ):
             raise VMRuntimeError("artifact_paths must be an iterable of text paths")
-        for path in self.artifact_paths:
+        materialized_paths = tuple(self.artifact_paths)
+        object.__setattr__(self, "artifact_paths", materialized_paths)
+        for path in materialized_paths:
             if not isinstance(path, str) or not path.strip():
                 raise VMRuntimeError("artifact_paths must contain non-empty text paths")
             if "\x00" in path:
@@ -443,9 +445,7 @@ class VMExecutionReceipt:
             vm_workspace=_receipt_text(
                 value.get("vm_workspace", ""), "vm_workspace", allow_empty=True
             ),
-            timeout_seconds=_receipt_float(
-                value.get("timeout_seconds", 300.0), "timeout_seconds"
-            ),
+            timeout_seconds=_receipt_float(value.get("timeout_seconds", 300.0), "timeout_seconds"),
             execution_id=_receipt_optional_text(value.get("execution_id"), "execution_id"),
             exit_code=_receipt_optional_int(value.get("exit_code"), "exit_code"),
             stdout=_receipt_text(value.get("stdout", ""), "stdout", allow_empty=True),
@@ -521,6 +521,10 @@ class JsonVMReceiptStore:
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory).expanduser().resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
+        self._find_index_by_dispatch: dict[str, set[str]] | None = None
+        self._find_index_by_pair: dict[tuple[str, str], set[str]] | None = None
+        self._find_index_paths: dict[str, tuple[str, str]] | None = None
+        self._find_index_mtime_ns: int | None = None
 
     def _path(self, key: str) -> Path:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -544,6 +548,7 @@ class JsonVMReceiptStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
+            self._index_put(receipt, path.name)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
@@ -561,14 +566,24 @@ class JsonVMReceiptStore:
                 os.link(temporary, path)
             except FileExistsError:
                 return self.get(receipt.idempotency_key)
+            self._index_put(receipt, path.name)
             return None
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
     def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
+        self._ensure_find_index()
+        assert self._find_index_by_dispatch is not None
+        assert self._find_index_by_pair is not None
+        path_names = (
+            self._find_index_by_pair.get((dispatch_id, session_id), set())
+            if session_id is not None
+            else self._find_index_by_dispatch.get(dispatch_id, set())
+        )
         matches: list[VMExecutionReceipt] = []
-        for path in self.directory.glob("*.json"):
+        for path_name in path_names:
+            path = self.directory / path_name
             try:
                 receipt = VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -580,6 +595,53 @@ class JsonVMReceiptStore:
         if len(matches) > 1:
             raise VMRuntimeError(f"ambiguous VM receipt for dispatch {dispatch_id!r}")
         return matches[0] if matches else None
+
+    def _ensure_find_index(self) -> None:
+        current_mtime_ns = self._directory_mtime_ns()
+        if self._find_index_by_dispatch is None or self._find_index_mtime_ns != current_mtime_ns:
+            self._build_find_index(current_mtime_ns)
+
+    def _build_find_index(self, directory_mtime_ns: int) -> None:
+        by_dispatch: dict[str, set[str]] = {}
+        by_pair: dict[tuple[str, str], set[str]] = {}
+        paths: dict[str, tuple[str, str]] = {}
+        for path in self.directory.glob("*.json"):
+            try:
+                receipt = VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise VMRuntimeError(f"corrupt VM receipt file {path.name!r}") from exc
+            identity = (receipt.dispatch_id, receipt.session_id)
+            by_dispatch.setdefault(receipt.dispatch_id, set()).add(path.name)
+            by_pair.setdefault(identity, set()).add(path.name)
+            paths[path.name] = identity
+        self._find_index_by_dispatch = by_dispatch
+        self._find_index_by_pair = by_pair
+        self._find_index_paths = paths
+        self._find_index_mtime_ns = directory_mtime_ns
+
+    def _index_put(self, receipt: VMExecutionReceipt, path_name: str) -> None:
+        """Update a warm lookup index without rescanning unrelated receipts."""
+        if (
+            self._find_index_by_dispatch is None
+            or self._find_index_by_pair is None
+            or self._find_index_paths is None
+        ):
+            return
+        old_identity = self._find_index_paths.pop(path_name, None)
+        if old_identity is not None:
+            self._find_index_by_dispatch[old_identity[0]].discard(path_name)
+            self._find_index_by_pair[old_identity].discard(path_name)
+        identity = (receipt.dispatch_id, receipt.session_id)
+        self._find_index_paths[path_name] = identity
+        self._find_index_by_dispatch.setdefault(receipt.dispatch_id, set()).add(path_name)
+        self._find_index_by_pair.setdefault(identity, set()).add(path_name)
+        self._find_index_mtime_ns = self._directory_mtime_ns()
+
+    def _directory_mtime_ns(self) -> int:
+        try:
+            return self.directory.stat().st_mtime_ns
+        except OSError as exc:
+            raise VMRuntimeError("VM receipt directory cannot be inspected") from exc
 
 
 class VMTransport(Protocol):
@@ -1391,8 +1453,12 @@ def _bounded_paths(paths: Iterable[str], limit: int) -> tuple[str, ...]:
 def _artifact_paths(
     payload: Mapping[str, Any], requested: Iterable[str], *, max_paths: int
 ) -> tuple[str, ...]:
-    paths = list(_bounded_paths(requested, max_paths))
+    paths: list[str] = []
     seen = set(paths)
+    for path in _bounded_paths(requested, max_paths):
+        if path not in seen:
+            paths.append(path)
+            seen.add(path)
     if "artifacts" not in payload or payload["artifacts"] is None:
         return tuple(paths)
     remote = payload["artifacts"]
