@@ -152,12 +152,42 @@ def _path_text(value: str | os.PathLike[str], label: str) -> str:
     return text
 
 
+def _filesystem_is_case_insensitive(path: Path) -> bool:
+    """Detect case folding without creating a probe entry on the host filesystem."""
+    for component in (path, *path.parents):
+        variant_name = component.name.swapcase()
+        if not component.name or variant_name == component.name:
+            continue
+        try:
+            if os.path.samefile(component, component.with_name(variant_name)):
+                return True
+        except OSError:
+            pass
+
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                variant_name = entry.name.swapcase()
+                if variant_name == entry.name:
+                    continue
+                variant = os.path.join(path, variant_name)
+                try:
+                    if os.path.samefile(entry.path, variant):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class VMWorkspaceMapper:
     """Map paths between one approved host root and one VM root."""
 
     host_root: Path
     vm_root: PurePosixPath
+    _case_insensitive: bool = field(init=False, repr=False, compare=False)
 
     def __init__(self, host_root: str | Path, vm_root: str) -> None:
         host_text = _path_text(host_root, "host_root")
@@ -173,11 +203,12 @@ class VMWorkspaceMapper:
             raise VMPathError("vm_root must not contain parent traversal")
         object.__setattr__(self, "host_root", host)
         object.__setattr__(self, "vm_root", vm)
+        object.__setattr__(self, "_case_insensitive", _filesystem_is_case_insensitive(host))
 
     def map_host_path(self, path: str | Path) -> str:
         """Map an approved host path to its VM path, rejecting escapes."""
         resolved = self._resolve_host_path(path)
-        relative = resolved.relative_to(self.host_root)
+        relative = self._relative_host_path(resolved)
         return str(self.vm_root / PurePosixPath(relative.as_posix()))
 
     def map_vm_path(self, path: str) -> Path:
@@ -193,7 +224,7 @@ class VMWorkspaceMapper:
             raise VMPathError(f"VM path escapes approved workspace: {path}") from exc
         resolved = (self.host_root / Path(*relative.parts)).resolve(strict=False)
         try:
-            resolved.relative_to(self.host_root)
+            self._relative_host_path(resolved)
         except ValueError as exc:
             raise VMPathError(f"VM path escapes approved workspace: {path}") from exc
         return resolved
@@ -213,7 +244,11 @@ class VMWorkspaceMapper:
                 resolved_host = candidate.resolve(strict=False)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise VMPathError(f"dispatch workspace is invalid: {path!s}") from exc
-            if resolved_host.is_relative_to(self.host_root):
+            try:
+                self._relative_host_path(resolved_host)
+            except ValueError:
+                pass
+            else:
                 return resolved_host
         vm_candidate = PurePosixPath(text)
         if vm_candidate.is_relative_to(self.vm_root):
@@ -224,7 +259,7 @@ class VMWorkspaceMapper:
 
     def host_relative(self, path: str | Path) -> str:
         """Return a stable workspace-relative path for an artifact receipt."""
-        return self._resolve_host_path(path).relative_to(self.host_root).as_posix()
+        return self._relative_host_path(self._resolve_host_path(path)).as_posix()
 
     def resolve_artifact_path(self, path: str | Path) -> Path:
         """Resolve a host or VM artifact path using one containment rule."""
@@ -241,7 +276,11 @@ class VMWorkspaceMapper:
                 resolved_host = candidate.resolve(strict=False)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise VMPathError(f"artifact path is invalid: {path!s}") from exc
-            if resolved_host.is_relative_to(self.host_root):
+            try:
+                self._relative_host_path(resolved_host)
+            except ValueError:
+                pass
+            else:
                 return resolved_host
         vm_candidate = PurePosixPath(text)
         if vm_candidate.is_absolute() and vm_candidate.is_relative_to(self.vm_root):
@@ -258,10 +297,31 @@ class VMWorkspaceMapper:
         except (OSError, RuntimeError, ValueError) as exc:
             raise VMPathError(f"host path is invalid: {path!s}") from exc
         try:
-            resolved.relative_to(self.host_root)
+            self._relative_host_path(resolved)
         except ValueError as exc:
             raise VMPathError(f"host path escapes approved workspace: {path!s}") from exc
         return resolved
+
+    def _relative_host_path(self, path: Path) -> Path:
+        """Return a relative path while honoring verified filesystem case folding."""
+        try:
+            return path.relative_to(self.host_root)
+        except ValueError:
+            if not self._case_insensitive:
+                raise
+        root_parts = self.host_root.parts
+        path_parts = path.parts
+        if len(path_parts) < len(root_parts) or tuple(
+            part.casefold() for part in path_parts[: len(root_parts)]
+        ) != tuple(part.casefold() for part in root_parts):
+            raise ValueError
+        root_spelling = type(self.host_root)(*path_parts[: len(root_parts)])
+        try:
+            if not os.path.samefile(root_spelling, self.host_root):
+                raise ValueError
+        except OSError as exc:
+            raise ValueError from exc
+        return type(self.host_root)(*path_parts[len(root_parts) :])
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +409,9 @@ _REMOTE_RUNNING_STATUSES = frozenset({"accepted", "queued", "running"})
 _RECEIPT_STATUSES = _TERMINAL_STATUSES | frozenset(
     {"running", "disconnected", "recovery_required", "timed_out"}
 )
+_MAX_RAW_RECEIPT_CHARS = 256 * 1024
+_MAX_BOUNDED_JSON_NODES = 4096
+_RAW_PAYLOAD_TRUNCATION_MARKER = "...[raw payload truncated]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,7 +607,7 @@ class JsonVMReceiptStore:
     def get(self, key: str) -> VMExecutionReceipt | None:
         path = self._path(key)
         try:
-            return VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            return VMExecutionReceipt.from_dict(self._read_json(path))
         except FileNotFoundError:
             return None
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -576,7 +639,12 @@ class JsonVMReceiptStore:
             try:
                 os.link(temporary, path)
             except FileExistsError:
-                return self.get(receipt.idempotency_key)
+                existing = self.get(receipt.idempotency_key)
+                if existing is None:
+                    raise VMRuntimeError(
+                        "VM receipt claim disappeared; refusing to replay the command"
+                    )
+                return existing
             self._index_put(receipt, path.name)
             return None
         finally:
@@ -596,7 +664,7 @@ class JsonVMReceiptStore:
         for path_name in path_names:
             path = self.directory / path_name
             try:
-                receipt = VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
+                receipt = VMExecutionReceipt.from_dict(self._read_json(path))
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise VMRuntimeError(f"corrupt VM receipt file {path.name!r}") from exc
             if receipt.dispatch_id == dispatch_id and (
@@ -618,7 +686,7 @@ class JsonVMReceiptStore:
         paths: dict[str, tuple[str, str]] = {}
         for path in self.directory.glob("*.json"):
             try:
-                receipt = VMExecutionReceipt.from_dict(json.loads(path.read_text(encoding="utf-8")))
+                receipt = VMExecutionReceipt.from_dict(self._read_json(path))
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise VMRuntimeError(f"corrupt VM receipt file {path.name!r}") from exc
             identity = (receipt.dispatch_id, receipt.session_id)
@@ -653,6 +721,19 @@ class JsonVMReceiptStore:
             return self.directory.stat().st_mtime_ns
         except OSError as exc:
             raise VMRuntimeError("VM receipt directory cannot be inspected") from exc
+
+    @staticmethod
+    def _read_json(path: Path) -> Any:
+        """Read a receipt without following a replacement symlink."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        try:
+            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                descriptor = -1
+                return json.load(handle)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
 
 
 class VMTransport(Protocol):
@@ -1225,6 +1306,9 @@ class VMPersonalAgentRuntime:
         )
         if "stderr" in raw_payload:
             raw_payload["stderr"] = stderr
+        bounded_raw = _bounded_json_value(raw_payload, _MAX_RAW_RECEIPT_CHARS)
+        if not isinstance(bounded_raw, Mapping):
+            bounded_raw = {"value": _RAW_PAYLOAD_TRUNCATION_MARKER}
         return replace(
             receipt,
             status=status,
@@ -1239,7 +1323,7 @@ class VMPersonalAgentRuntime:
             error=response_error,
             recovery_required=status in {"running", "disconnected", "accepted", "queued"},
             finished_at=None if status == "running" else _now(),
-            raw=raw_payload,
+            raw=bounded_raw,
         )
 
     def _store_recovery(self, receipt: VMExecutionReceipt, error: str) -> VMExecutionReceipt:
@@ -1591,13 +1675,57 @@ def _truncate_text(value: str, limit: int, *, label: str = "stdout") -> tuple[st
 
 
 def _json_value(value: Any) -> Any:
+    return _bounded_json_value(value, _MAX_RAW_RECEIPT_CHARS)
+
+
+def _bounded_json_value(
+    value: Any,
+    budget: int,
+    depth: int = 0,
+    _remaining_nodes: list[int] | None = None,
+) -> Any:
+    """Copy provider evidence while keeping durable receipt growth bounded."""
+    if _remaining_nodes is None:
+        _remaining_nodes = [_MAX_BOUNDED_JSON_NODES]
+    if budget <= 0 or depth >= 8 or _remaining_nodes[0] <= 0:
+        return _RAW_PAYLOAD_TRUNCATION_MARKER
+    _remaining_nodes[0] -= 1
     if isinstance(value, Mapping):
-        return {str(key): _json_value(item) for key, item in value.items()}
+        result: dict[str, Any] = {}
+        item_budget = max(1, budget // 64)
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 64:
+                result["_truncated_items"] = _RAW_PAYLOAD_TRUNCATION_MARKER
+                break
+            key_text = str(key)
+            if len(key_text) > 256:
+                key_text = key_text[:232] + _RAW_PAYLOAD_TRUNCATION_MARKER
+            result[key_text] = _bounded_json_value(item, item_budget, depth + 1, _remaining_nodes)
+        if _json_size(result) > budget:
+            return _RAW_PAYLOAD_TRUNCATION_MARKER
+        return result
     if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
+        result = [
+            _bounded_json_value(item, max(1, budget // 64), depth + 1, _remaining_nodes)
+            for item in value[:64]
+        ]
+        if len(value) > 64:
+            result.append(_RAW_PAYLOAD_TRUNCATION_MARKER)
+        if _json_size(result) > budget:
+            return _RAW_PAYLOAD_TRUNCATION_MARKER
+        return result
+    if isinstance(value, str):
+        if len(value) <= budget:
+            return value
+        marker_length = len(_RAW_PAYLOAD_TRUNCATION_MARKER)
+        return value[: max(0, budget - marker_length)] + _RAW_PAYLOAD_TRUNCATION_MARKER
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
 
 
 __all__ = [

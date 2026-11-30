@@ -107,6 +107,52 @@ def test_workspace_mapping_resolves_symlink_escapes(tmp_path: Path) -> None:
         mapper.map_host_path("link")
 
 
+def test_workspace_mapping_accepts_case_variant_existing_path_on_casefolding_fs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ouroboros.integrations.vm_agent_runtime as runtime_module
+
+    workspace = tmp_path / "CaseRoot"
+    payload = workspace / "Payload"
+    payload.mkdir(parents=True)
+    monkeypatch.setattr(
+        runtime_module.os.path,
+        "samefile",
+        lambda left, right: Path(left).as_posix().casefold() == Path(right).as_posix().casefold(),
+    )
+    mapper = VMWorkspaceMapper(workspace, "/workspace")
+
+    assert mapper.map_host_path(str(workspace).lower() + "/payload") == "/workspace/payload"
+    assert (
+        mapper.resolve_dispatch_workspace(str(workspace).lower()).as_posix().casefold()
+        == str(workspace).casefold()
+    )
+    assert (
+        mapper.resolve_artifact_path(str(workspace).lower() + "/payload").as_posix().casefold()
+        == str(payload).casefold()
+    )
+
+
+def test_workspace_mapping_detects_casefolding_from_parent_for_empty_numeric_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ouroboros.integrations.vm_agent_runtime as runtime_module
+
+    workspace = tmp_path / "123"
+    workspace.mkdir()
+    monkeypatch.setattr(
+        runtime_module.os.path,
+        "samefile",
+        lambda left, right: Path(left).as_posix().casefold() == Path(right).as_posix().casefold(),
+    )
+    mapper = VMWorkspaceMapper(workspace, "/workspace")
+
+    variant = str(workspace).upper() + "/missing"
+    assert mapper.map_host_path(variant) == "/workspace/missing"
+
+
 def test_overlapping_host_and_vm_roots_keep_absolute_host_paths_unambiguous(
     tmp_path: Path,
 ) -> None:
@@ -439,6 +485,53 @@ async def test_oversized_stderr_is_truncated_and_receipt_raw_is_bounded(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_nested_provider_metadata_is_bounded_before_receipt_persistence(
+    tmp_path: Path,
+) -> None:
+    class VerboseCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": "completed",
+                "exit_code": 0,
+                "metadata": {"debug": "x" * (512 * 1024)},
+            }
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(VerboseCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verbose", dispatch_id="metadata", session_id="s")
+
+    encoded = json.dumps(receipt.to_dict()["raw"])
+    assert len(encoded) <= 256 * 1024
+    assert receipt.raw["metadata"]["debug"].endswith("raw payload truncated]")
+
+
+@pytest.mark.asyncio
+async def test_wide_nested_provider_metadata_is_bounded_by_node_budget(
+    tmp_path: Path,
+) -> None:
+    nested: dict[str, Any] = {"leaf": "value"}
+    for _ in range(8):
+        nested = {str(index): nested for index in range(64)}
+
+    class VerboseCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "completed", "exit_code": 0, "metadata": nested}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(VerboseCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("wide", dispatch_id="wide", session_id="s")
+
+    encoded = json.dumps(receipt.to_dict()["raw"])
+    assert len(encoded) <= 256 * 1024
+
+
+@pytest.mark.asyncio
 async def test_command_error_payload_is_failed_instead_of_defaulting_to_success(
     tmp_path: Path,
 ) -> None:
@@ -685,6 +778,36 @@ async def test_idempotency_key_cannot_be_reused_for_a_different_command(tmp_path
     assert len(target.calls) == 1
 
 
+def test_json_receipt_claim_disappearance_fails_closed(tmp_path: Path) -> None:
+    class HidingReceiptStore(JsonVMReceiptStore):
+        def __init__(self, directory: Path) -> None:
+            super().__init__(directory)
+            self.hide_receipt = False
+
+        def get(self, key: str) -> VMExecutionReceipt | None:
+            if self.hide_receipt:
+                return None
+            return super().get(key)
+
+    store = HidingReceiptStore(tmp_path / "receipts")
+    receipt = VMExecutionReceipt(
+        dispatch_id="claim",
+        session_id="s",
+        idempotency_key="s:claim",
+        status="running",
+        command="echo claim",
+        host_workspace=str(tmp_path),
+        vm_workspace="/workspace",
+        timeout_seconds=30.0,
+        started_at="now",
+    )
+    store.put(receipt)
+    store.hide_receipt = True
+
+    with pytest.raises(VMRuntimeError, match="claim disappeared"):
+        store.put_if_absent(receipt)
+
+
 class DisconnectingTransport:
     def __init__(self) -> None:
         self.execute_calls = 0
@@ -799,6 +922,16 @@ def test_corrupt_json_receipt_fails_closed(tmp_path: Path) -> None:
     store = JsonVMReceiptStore(tmp_path / "receipts")
     receipt_path = store._path("session:dispatch")
     receipt_path.write_text("not json", encoding="utf-8")
+
+    with pytest.raises(VMRuntimeError, match="corrupt VM receipt"):
+        store.get("session:dispatch")
+
+
+def test_json_receipt_store_rejects_symlinked_receipts(tmp_path: Path) -> None:
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    store._path("session:dispatch").symlink_to(outside)
 
     with pytest.raises(VMRuntimeError, match="corrupt VM receipt"):
         store.get("session:dispatch")
