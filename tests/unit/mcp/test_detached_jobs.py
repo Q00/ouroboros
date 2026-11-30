@@ -62,7 +62,11 @@ def test_spawn_worker_preserves_launch_contract_with_platform_isolation(
     assert kwargs["stderr"] == subprocess.DEVNULL
     assert kwargs["cwd"] == cwd
     assert kwargs["close_fds"] is True
-    assert kwargs["env"] == {**parent_env, "OUROBOROS_DETACHED_JOB_WORKER": "1"}
+    assert kwargs["env"] == {
+        "PATH": "inherited-search-path",
+        "_OUROBOROS_DEPTH": "1",
+        "OUROBOROS_DETACHED_JOB_WORKER": "1",
+    }
     assert kwargs["env"] is not parent_env
     assert parent_env["OUROBOROS_DETACHED_JOB_WORKER"] == "0"
 

@@ -31,6 +31,7 @@ from typing import Any
 from ouroboros.mcp.errors import MCPToolError
 from ouroboros.mcp.job_manager import JobManager, JobSnapshot
 from ouroboros.persistence.event_store import EventStore
+from ouroboros.runtime.child_env import build_child_env
 
 _STARTUP_TIMEOUT_SECONDS = 20.0
 _POLL_INTERVAL_SECONDS = 0.05
@@ -331,14 +332,13 @@ def _preacceptance_rejection(
 
 
 def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
-    env = os.environ.copy()
+    env = build_child_env(base_env=os.environ, depth_error_factory=RuntimeError)
     env["OUROBOROS_DETACHED_JOB_WORKER"] = "1"
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "cwd": cwd,
-        "env": env,
         "close_fds": True,
     }
     if os.name == "posix":
@@ -351,6 +351,7 @@ def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
         )
     process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
         [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+        env=env,
         **kwargs,
     )
     # Reap the child if this MCP process remains alive.  If the MCP process
