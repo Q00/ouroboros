@@ -10,6 +10,6 @@
 - 블로커: 없음
 
 ## 🤖 AI 실행 맥락
-- 마지막 커밋: baaee31 (fix/verification-evaluation-hardening-20261130)
+- 마지막 커밋: fix/verification-evaluation-hardening-20261130
 - 지금 손댄 파일: src/ouroboros/evaluation/mechanical.py, tests/unit/evaluation/test_mechanical.py, tests/unit/security/test_trust_boundary_invariants.py
 - 다음 할 일: Maintainer review of Draft PR 3137.
