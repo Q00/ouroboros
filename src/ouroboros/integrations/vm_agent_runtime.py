@@ -172,8 +172,13 @@ def _filesystem_is_case_insensitive(path: Path) -> bool:
                     continue
                 variant = os.path.join(path, variant_name)
                 try:
-                    if os.path.samefile(entry.path, variant):
-                        return True
+                    entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                try:
+                    return os.path.samefile(entry.path, variant)
+                except FileNotFoundError:
+                    return False
                 except OSError:
                     continue
     except OSError:
@@ -1064,6 +1069,7 @@ class VMPersonalAgentRuntime:
                     host_path,
                     self.max_artifact_bytes - total_bytes,
                     workspace_root=self.workspace.host_root,
+                    relative_path=Path(relative),
                 )
             except OSError as exc:
                 raise VMPathError(f"artifact path cannot be read: {path}") from exc
@@ -1589,10 +1595,16 @@ def _hash_file(
     max_bytes: int,
     *,
     workspace_root: Path | None = None,
+    relative_path: Path | None = None,
 ) -> tuple[int, str]:
     """Hash a file without reopening a parent symlink outside the workspace."""
     if workspace_root is not None and os.open in os.supports_dir_fd:
-        return _hash_file_beneath(path, workspace_root, max_bytes)
+        return _hash_file_beneath(
+            path,
+            workspace_root,
+            max_bytes,
+            relative_path=relative_path,
+        )
     try:
         if path.stat().st_size > max_bytes:
             raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
@@ -1610,12 +1622,23 @@ def _hash_file(
     return size, digest.hexdigest()
 
 
-def _hash_file_beneath(path: Path, workspace_root: Path, max_bytes: int) -> tuple[int, str]:
+def _hash_file_beneath(
+    path: Path,
+    workspace_root: Path,
+    max_bytes: int,
+    *,
+    relative_path: Path | None = None,
+) -> tuple[int, str]:
     """Open every workspace component with ``O_NOFOLLOW`` where supported."""
-    try:
-        relative = path.relative_to(workspace_root)
-    except ValueError as exc:
-        raise VMPathError(f"artifact path escapes approved workspace: {path}") from exc
+    if relative_path is None:
+        try:
+            relative = path.relative_to(workspace_root)
+        except ValueError as exc:
+            raise VMPathError(f"artifact path escapes approved workspace: {path}") from exc
+    else:
+        relative = relative_path
+    if relative.is_absolute() or ".." in relative.parts:
+        raise VMPathError(f"artifact path escapes approved workspace: {path}")
     if not relative.parts:
         raise VMPathError(f"artifact path is not a regular file: {path}")
 
@@ -1715,17 +1738,32 @@ def _bounded_json_value(
             return _RAW_PAYLOAD_TRUNCATION_MARKER
         return result
     if isinstance(value, str):
-        if len(value) <= budget:
+        if _json_size(value) <= budget:
             return value
-        marker_length = len(_RAW_PAYLOAD_TRUNCATION_MARKER)
-        return value[: max(0, budget - marker_length)] + _RAW_PAYLOAD_TRUNCATION_MARKER
+        return _truncate_json_string(value, budget)
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
 
 
 def _json_size(value: Any) -> int:
-    return len(json.dumps(value, ensure_ascii=False))
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _truncate_json_string(value: str, budget: int) -> str:
+    """Keep a JSON string within a UTF-8 byte budget without splitting code points."""
+    marker = _RAW_PAYLOAD_TRUNCATION_MARKER
+    if _json_size(marker) > budget:
+        return ""
+    low = 0
+    high = len(value)
+    while low < high:
+        midpoint = (low + high + 1) // 2
+        if _json_size(value[:midpoint] + marker) <= budget:
+            low = midpoint
+        else:
+            high = midpoint - 1
+    return value[:low] + marker
 
 
 __all__ = [

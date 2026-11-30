@@ -153,6 +153,30 @@ def test_workspace_mapping_detects_casefolding_from_parent_for_empty_numeric_roo
     assert mapper.map_host_path(variant) == "/workspace/missing"
 
 
+def test_casefold_detector_stops_after_the_first_existing_alpha_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ouroboros.integrations.vm_agent_runtime as runtime_module
+
+    workspace = tmp_path / "123"
+    workspace.mkdir()
+    (workspace / "First").write_text("one", encoding="utf-8")
+    (workspace / "Second").write_text("two", encoding="utf-8")
+    child_checks: list[Path] = []
+
+    def samefile(left: str | Path, right: str | Path) -> bool:
+        if Path(left).parent == workspace:
+            child_checks.append(Path(left))
+        return False
+
+    monkeypatch.setattr(runtime_module.os.path, "samefile", samefile)
+
+    assert runtime_module._filesystem_is_case_insensitive(workspace) is False
+    assert len(child_checks) == 1
+    assert child_checks[0] in {workspace / "First", workspace / "Second"}
+
+
 def test_overlapping_host_and_vm_roots_keep_absolute_host_paths_unambiguous(
     tmp_path: Path,
 ) -> None:
@@ -482,6 +506,30 @@ async def test_oversized_stderr_is_truncated_and_receipt_raw_is_bounded(tmp_path
     assert receipt.stderr_truncated is True
     assert receipt.stderr.endswith("stderr truncated]")
     assert receipt.raw["stderr"] == receipt.stderr
+
+
+@pytest.mark.asyncio
+async def test_unicode_provider_metadata_respects_the_utf8_receipt_ceiling(
+    tmp_path: Path,
+) -> None:
+    class UnicodeCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "status": "completed",
+                "exit_code": 0,
+                "metadata": {"debug": "🚀" * (256 * 1024)},
+            }
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(UnicodeCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("unicode", dispatch_id="unicode", session_id="s")
+
+    assert len(json.dumps(receipt.to_dict()["raw"], ensure_ascii=False).encode("utf-8")) <= (
+        256 * 1024
+    )
 
 
 @pytest.mark.asyncio

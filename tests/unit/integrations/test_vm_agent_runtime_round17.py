@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,26 @@ def test_artifact_hash_rejects_a_parent_symlink_after_path_resolution(
 
     with pytest.raises(OSError):
         _hash_file(resolved_target, 1024, workspace_root=workspace)
+
+
+def test_artifact_hash_uses_the_verified_relative_path_for_case_variant_spelling(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "CaseRoot"
+    target = workspace / "nested" / "result.txt"
+    target.parent.mkdir(parents=True)
+    target.write_text("inside", encoding="utf-8")
+
+    case_variant = Path(str(workspace).lower()) / "nested" / "result.txt"
+    size, digest = _hash_file(
+        case_variant,
+        1024,
+        workspace_root=workspace,
+        relative_path=Path("nested/result.txt"),
+    )
+
+    assert size == len("inside")
+    assert digest == hashlib.sha256(b"inside").hexdigest()
 
 
 @pytest.mark.asyncio
