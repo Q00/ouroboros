@@ -392,6 +392,7 @@ _RECEIPT_STATUSES = _TERMINAL_STATUSES | frozenset(
     {"running", "disconnected", "recovery_required", "timed_out"}
 )
 _MAX_RAW_RECEIPT_CHARS = 256 * 1024
+_MAX_RECEIPT_FILE_BYTES = 2 * 1024 * 1024
 _MAX_BOUNDED_JSON_NODES = 4096
 _RAW_PAYLOAD_TRUNCATION_MARKER = "...[raw payload truncated]"
 
@@ -710,6 +711,9 @@ class JsonVMReceiptStore:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)
         try:
+            file_stat = os.fstat(descriptor)
+            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size > _MAX_RECEIPT_FILE_BYTES:
+                raise OSError("VM receipt file exceeds the resource ceiling")
             with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
                 descriptor = -1
                 return json.load(handle)
@@ -1563,7 +1567,7 @@ def _artifact_paths(
     if not isinstance(remote, Iterable) or isinstance(remote, (str, bytes, Mapping)):
         raise VMTransportError("VM artifacts must be a list of paths or path objects")
     for index, item in enumerate(remote):
-        if index >= max_paths or len(paths) >= max_paths:
+        if index >= max_paths:
             raise VMTransportError(f"VM artifacts cannot contain more than {max_paths} paths")
         if isinstance(item, str) and item.strip():
             path = item
@@ -1573,9 +1577,12 @@ def _artifact_paths(
             path = item["path"]
         else:
             raise VMTransportError("VM artifacts must contain path strings or path objects")
-        if path not in seen:
-            paths.append(path)
-            seen.add(path)
+        if path in seen:
+            continue
+        if len(paths) >= max_paths:
+            raise VMTransportError(f"VM artifacts cannot contain more than {max_paths} paths")
+        paths.append(path)
+        seen.add(path)
     return tuple(paths)
 
 
@@ -1741,9 +1748,14 @@ def _bounded_json_value(
         if _json_size(value) <= budget:
             return value
         return _truncate_json_string(value, budget)
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > budget * 3:
+        return _RAW_PAYLOAD_TRUNCATION_MARKER
     if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    return str(value)
+        return value if _json_size(value) <= budget else _RAW_PAYLOAD_TRUNCATION_MARKER
+    text = str(value)
+    if _json_size(text) <= budget:
+        return text
+    return _truncate_json_string(text, budget)
 
 
 def _json_size(value: Any) -> int:

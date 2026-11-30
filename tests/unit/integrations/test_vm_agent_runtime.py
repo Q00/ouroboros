@@ -753,6 +753,66 @@ async def test_malformed_remote_artifact_response_is_stored_as_failed_receipt(
 
 
 @pytest.mark.asyncio
+async def test_duplicate_remote_artifact_does_not_consume_the_path_ceiling(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "result.txt"
+    artifact.write_text("ok", encoding="utf-8")
+
+    class EchoingTransport:
+        async def execute(self, _request: Any) -> dict[str, Any]:
+            return {"status": "completed", "exit_code": 0, "artifacts": ["result.txt"]}
+
+    runtime = VMPersonalAgentRuntime(
+        EchoingTransport(),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_artifact_paths=1,
+    )
+
+    receipt = await runtime.execute_command(
+        "verify",
+        dispatch_id="duplicate-artifact",
+        session_id="s",
+        artifact_paths=("result.txt",),
+    )
+
+    assert receipt.status == "completed"
+    assert receipt.artifact_paths == ("result.txt",)
+
+
+@pytest.mark.asyncio
+async def test_raw_receipt_budget_bounds_large_scalar_and_binary_values(tmp_path: Path) -> None:
+    class OversizedMetadataTransport:
+        async def execute(self, _request: Any) -> dict[str, Any]:
+            return {
+                "status": "completed",
+                "exit_code": 0,
+                "metadata": {"large_integer": 10**5000, "large_bytes": b"x" * 5000},
+            }
+
+    runtime = VMPersonalAgentRuntime(
+        OversizedMetadataTransport(),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verify", dispatch_id="raw-budget", session_id="s")
+
+    metadata = receipt.raw["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["large_integer"] == "...[raw payload truncated]"
+    assert metadata["large_bytes"].endswith("...[raw payload truncated]")
+    assert len(json.dumps(receipt.raw, ensure_ascii=False).encode("utf-8")) <= 256 * 1024
+
+
+def test_json_receipt_store_rejects_an_oversized_receipt_file(tmp_path: Path) -> None:
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    store._path("oversized").write_bytes(b"{" + b"x" * (2 * 1024 * 1024) + b"}")
+
+    with pytest.raises(VMRuntimeError, match="corrupt VM receipt"):
+        store.get("oversized")
+
+
+@pytest.mark.asyncio
 async def test_unknown_remote_status_fails_closed(tmp_path: Path) -> None:
     class UnknownStatusCommand:
         async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
