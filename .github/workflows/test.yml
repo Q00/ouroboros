@@ -361,7 +361,7 @@ jobs:
               passed = len(cases) - failed - skipped
               lines += [f"Observed: {passed} passed, {failed} failed/error, {skipped} skipped.", "",
                         "| Observation | Result | Detail |", "|---|---|---|"]
-              invalid = not cases or passed == 0 or failed > 0
+              invalid = not cases or passed == 0 or failed > 0 or skipped > 0
               checks = (
                   ("Console association", "test_venv_worker_completes_without_allocating_a_console_window"),
                   ("Visible window", "test_venv_worker_completes_without_a_visible_console_window"),

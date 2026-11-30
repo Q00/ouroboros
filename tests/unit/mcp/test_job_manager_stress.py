@@ -200,3 +200,6 @@ def test_windows_worker_evidence_runs_after_previous_check_failure() -> None:
     step = step.split("      - name: Report detached worker verification scope", 1)[0]
     assert "if: always()" in step
     assert "--junitxml $junit" in step
+    report = workflow.split("      - name: Report detached worker verification scope", 1)[1]
+    report = report.split("      - name: Upload detached worker regression evidence", 1)[0]
+    assert "failed > 0 or skipped > 0" in report

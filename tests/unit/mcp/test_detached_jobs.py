@@ -80,6 +80,77 @@ def test_spawn_worker_preserves_launch_contract_with_platform_isolation(
         assert "creationflags" not in kwargs
 
 
+def test_private_json_handles_short_writes_and_rejects_nonfinite_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "status.json"
+    original_write = detached_jobs.os.write
+
+    def short_write(fd: int, data: memoryview) -> int:
+        return original_write(fd, data[: max(1, len(data) // 3)])
+
+    monkeypatch.setattr(detached_jobs.os, "write", short_write)
+    detached_jobs.write_private_json(path, {"message": "x" * 100}, exclusive=False)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"message": "x" * 100}
+    with pytest.raises(ValueError, match="Out of range float values"):
+        detached_jobs.write_private_json(
+            tmp_path / "nonfinite.json", {"value": float("nan")}, exclusive=True
+        )
+
+    def no_progress(_fd: int, _data: memoryview) -> int:
+        return 0
+
+    partial_path = tmp_path / "partial.json"
+    monkeypatch.setattr(detached_jobs.os, "write", no_progress)
+    with pytest.raises(OSError, match="made no progress"):
+        detached_jobs.write_private_json(partial_path, {"state": "pending"}, exclusive=True)
+    assert not partial_path.exists()
+
+
+def test_private_json_removes_temp_file_when_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "status.json"
+
+    def fail_replace(_source: Path, _target: Path) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(detached_jobs.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        detached_jobs.write_private_json(path, {"state": "accepted"}, exclusive=False)
+
+    assert not list(tmp_path.glob(f".{path.name}.*.tmp"))
+
+
+@pytest.mark.asyncio
+async def test_duplicate_launch_does_not_delete_existing_request_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_path = tmp_path / "requests" / "job_duplicate.json"
+    request_path.parent.mkdir()
+    request_path.write_text('{"owner": "existing"}', encoding="utf-8")
+    monkeypatch.setattr(detached_jobs, "request_path_for", lambda _job_id: request_path)
+    manager = SimpleNamespace(abandon_reserved_job_id=MagicMock())
+    request = detached_jobs.DetachedJobRequest(
+        job_id="job_duplicate",
+        tool_name="ouroboros_start_evolve_step",
+        arguments={},
+        database_url="sqlite+aiosqlite:///events.db",
+        cwd=str(tmp_path),
+    )
+
+    with pytest.raises(FileExistsError):
+        await detached_jobs.launch_detached_job(
+            job_manager=manager,
+            event_store=SimpleNamespace(database_url=request.database_url),
+            request=request,
+        )
+
+    assert request_path.read_text(encoding="utf-8") == '{"owner": "existing"}'
+    manager.abandon_reserved_job_id.assert_called_once_with("job_duplicate")
+
+
 def _rejection(*, pid: object = 4242, token: object = "a" * 64) -> dict:
     return {
         "state": "rejected",

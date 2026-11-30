@@ -172,25 +172,55 @@ def status_path_for(request_path: Path) -> Path:
     return request_path.with_suffix(".status.json")
 
 
+def _write_all(fd: int, encoded: bytes) -> None:
+    """Write every encoded byte even when the OS accepts only a short write."""
+    remaining = memoryview(encoded)
+    while remaining:
+        try:
+            written = os.write(fd, remaining)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError("private JSON write made no progress")
+        remaining = remaining[written:]
+
+
 def write_private_json(path: Path, payload: dict[str, Any], *, exclusive: bool) -> None:
-    """Write JSON with owner-only permissions and atomic replacement."""
+    """Write standard JSON with owner-only permissions and atomic replacement."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
     if exclusive:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, encoded)
+            _write_all(fd, encoded)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                path.unlink()
+            raise
         finally:
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
         return
 
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
     try:
-        os.write(fd, encoded)
-    finally:
-        os.close(fd)
-    os.replace(temp, path)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            _write_all(fd, encoded)
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
 
 
 def read_status(path: Path) -> dict[str, Any] | None:
@@ -386,6 +416,7 @@ async def launch_detached_job(
     """Spawn a durable owner and wait for its persisted acceptance receipt."""
     request_path: Path | None = None
     status_path: Path | None = None
+    request_created = False
     try:
         if request.database_url != event_store.database_url:
             raise ValueError(
@@ -395,22 +426,13 @@ async def launch_detached_job(
         request = replace(request, launch_token=secrets.token_hex(32))
         request_path = request_path_for(request.job_id)
         status_path = status_path_for(request_path)
-        for stale in (request_path, status_path):
-            try:
-                stale.unlink()
-            except FileNotFoundError:
-                pass
         write_private_json(request_path, asdict(request), exclusive=True)
+        request_created = True
         process = _spawn_worker(request_path, cwd=request.cwd)
     except BaseException:
         job_manager.abandon_reserved_job_id(request.job_id)
-        for artifact in (request_path, status_path):
-            if artifact is None:
-                continue
-            try:
-                artifact.unlink()
-            except OSError:
-                pass
+        if request_created and request_path is not None:
+            cleanup_worker_artifacts(request_path)
         raise
 
     # From successful Popen onward, the worker may accept independently. No

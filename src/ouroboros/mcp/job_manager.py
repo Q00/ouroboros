@@ -471,7 +471,6 @@ class JobManager:
                 links=links,
             )
             return
-
         links = existing.links
         if links_data:
             links = JobLinks(
@@ -610,7 +609,6 @@ class JobManager:
         intended_terminal: tuple[str, dict[str, Any]] | None = None
         try:
             await self.update_status(job_id, JobStatus.RUNNING, f"Running {job_type}")
-
             try:
                 result = await runner
             except asyncio.CancelledError:
@@ -1932,6 +1930,8 @@ class JobManager:
         links: JobLinks | None = None,
     ) -> None:
         """Persist a non-terminal status update."""
+        if status is JobStatus.RUNNING and await terminal_retry_blocked(self.get_snapshot, job_id):
+            return
         await self._append_event(
             "mcp.job.updated",
             job_id,
