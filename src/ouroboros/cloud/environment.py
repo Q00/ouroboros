@@ -74,16 +74,15 @@ def detect_environment(
 ) -> CloudEnvironment:
     """Detect cloud and restricted-host facts without starting a daemon.
 
-    ``workspace`` is preferred, then ``OUROBOROS_WORKSPACE``, ``/workspace``
-    when present, and finally the current directory.  All writes are limited
-    to the eventual workspace state directory.
+    ``workspace`` is preferred, then ``OUROBOROS_WORKSPACE``, and finally the
+    current directory.  A cloud mount is detected from that selected path,
+    while each project keeps its state in its own workspace directory.  All
+    writes are limited to the eventual workspace state directory.
     """
     env = os.environ if environ is None else environ
     requested = workspace or env.get("OUROBOROS_WORKSPACE")
     if requested:
         root = Path(requested).expanduser()
-    elif Path("/workspace").is_dir():
-        root = Path("/workspace")
     else:
         root = Path.cwd()
     root = root.resolve()

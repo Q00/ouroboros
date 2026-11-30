@@ -383,3 +383,57 @@ archive creation fails.
   virtual-environment status `1`; installation and final verification were not
   run because `ensurepip` was unavailable and the image requested
   `python3.13-venv`. No live roundtrip pass is claimed.
+
+## Round 9 — security, tenant isolation, and fault-injection audit
+
+The adversarial review of `origin/main...HEAD` reproduced four weaknesses
+inside the declared cloud-runtime boundary:
+
+1. **Replanning could erase an unresolved host command.** A state with an
+   `in_flight` command could be replaced by a new plan, losing the explicit
+   recovery marker and allowing an external side effect to become
+   unacknowledged. Replanning now raises `CloudRecoveryRequired` until the
+   interrupted step is recovered, and the state-preservation regression proves
+   the old plan and intent remain intact.
+2. **Default cloud detection could merge project tenants.** When `/workspace`
+   existed, an invocation from `/workspace/scratch/<project>` selected the
+   mount root and therefore shared `.ouroboros-cloud` state across projects.
+   Detection now uses the current directory unless a workspace or environment
+   override is explicit, while still recognizing paths below `/workspace` as
+   cloud mounts.
+3. **State input accepted unbounded and non-standard values.** Direct state
+   loads had no bounded read and evidence accepted IEEE NaN values that are not
+   standard JSON. State reads and writes now enforce a 2 MiB limit, and JSON
+   serialization rejects non-finite numbers.
+4. **Import rollback stopped before late target failures.** If `git apply`
+   succeeded and a later state or bootstrap write failed, the repository could
+   retain the patch while the checkpoint remained old. Import now restores the
+   patch and both target files on post-apply failure. A fault-injection test
+   verifies the repository, checkpoint, and bootstrap path return to their
+   prior state.
+
+### Round 9 empirical evidence
+
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
+- The deterministic acceptance command — **78 passed, 8 skipped**.
+- `uv run pytest tests/unit/cloud tests/unit/cli/test_cli_telemetry.py -q` —
+  **73 passed**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK**.
+- `uv run mypy src/ouroboros` — **OK**.
+- A restricted local process journey with isolated HOME/XDG paths,
+  `CODEX_CLOUD=1`, `CHATGPT_WORK=1`, `OUROBOROS_NO_SOCKETS=1`, and
+  `GIT_TERMINAL_PROMPT=0` returned `ISOLATED_CLOUD_ROUNDTRIP_OK` with a true
+  verification receipt.
+- A fresh ChatGPT Work chat completed the managed-cloud smoke test. The exact
+  observed kernel output was `Linux ef5dd49b77b0 6.18.57 #1 SMP Tue Oct 20
+  21:56:04 UTC 2026 x86_64 GNU/Linux`, and the temporary state-file roundtrip
+  succeeded with `state_exists: True`.
+- `uv run pytest tests/ -q -x` reached **267 passed, 18 skipped** before the
+  first unrelated failure in
+  `tests/integration/mcp/test_detached_job_worker.py::test_detached_job_survives_accepting_process_exit[None-normal]`,
+  where the probe process exceeded its 15-second startup/exit wait. The
+  cloud-selected acceptance suite remained green.
+
+The working tree was checked for the scratch-root `STATUS.md`,
+machine-specific absolute paths, and stale running-state wording. None remain.

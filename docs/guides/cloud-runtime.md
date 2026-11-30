@@ -5,7 +5,7 @@ The portable runtime keeps its durable workflow state in
 private GitHub credentials, background daemons, or runtime sockets.
 
 Environment detection is available through `ouroboros.cloud.detect_environment`.
-It recognizes `/workspace`, `CODEX_CLOUD`, unavailable HOME/XDG directories,
+It recognizes workspaces mounted below `/workspace`, `CODEX_CLOUD`, unavailable HOME/XDG directories,
 `GIT_TERMINAL_PROMPT=0`, and explicit daemon/socket restrictions. It evaluates
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` independently, including their HOME-based
 defaults. These facts are diagnostic inputs; the portable driver always remains
@@ -41,6 +41,8 @@ disconnect after the command's side effect therefore blocks automatic replay;
 the next host turn must inspect the effect and use `cloud recover` to record the
 observed result. This gives host turns an explicit at-most-once restart boundary
 without pretending that a killed process can know whether its child finished.
+Replanning is rejected while that intent exists, so a new plan cannot erase an
+unacknowledged side effect.
 
 Bundles contain the JSON state, the generated bootstrap script, and (when the
 workspace is a Git checkout) a binary-safe `execution.patch` relative to the
@@ -56,6 +58,9 @@ cloud base revision and runs `git apply --check`. If local `main` advanced or
 the patch no longer applies, import fails with a conflict and does not apply
 the patch. The state-only legacy bundle form remains readable, but an
 execution patch always requires the manifest.
+Import also restores the prior patch, checkpoint, and bootstrap targets if a
+later target write fails after patch application. State files are capped at
+2 MiB and reject non-standard JSON numbers before persistence.
 
 ## Live ChatGPT Work check (2026-11-30)
 

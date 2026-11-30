@@ -25,6 +25,7 @@ from ouroboros.cloud.limits import (
     MAX_EVIDENCE_VALUE_BYTES,
     MAX_OUTPUT_BYTES,
     MAX_PLAN_STEPS,
+    MAX_STATE_BYTES,
 )
 from ouroboros.cloud.state import CloudStateStore
 
@@ -358,6 +359,35 @@ def test_bundle_import_keeps_checkpoint_when_patch_application_fails(
     assert CloudStateStore(local).load().to_dict() == old_state
 
 
+def test_bundle_import_rolls_back_patch_when_target_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    _git_repo(cloud)
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
+    CloudDriver(cloud).init("new")
+    (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "failure-after-patch.tar.gz")
+    old_state = CloudDriver(local).init("old").to_dict()
+    original_write = bundle_module._write_regular_file
+
+    def fail_bootstrap(path: Path, payload: bytes) -> None:
+        if path.name == "bootstrap.sh":
+            raise ValueError("injected target write failure")
+        original_write(path, payload)
+
+    monkeypatch.setattr(bundle_module, "_write_regular_file", fail_bootstrap)
+    with pytest.raises(ValueError, match="injected target write failure"):
+        import_bundle(bundle, local)
+
+    assert (local / "result.txt").read_text(encoding="utf-8") == "base\n"
+    assert CloudStateStore(local).load().to_dict() == old_state
+    assert not (local / "bootstrap.sh").exists()
+
+
 def test_imported_bootstrap_quotes_cli_override() -> None:
     payload = _bootstrap_payload().decode("utf-8")
 
@@ -413,6 +443,20 @@ def test_replanning_discards_evidence_from_the_previous_plan(tmp_path: Path) -> 
     assert driver.state.evidence == []
     assert driver.next() is not None
     assert not driver.verify()
+
+
+def test_replanning_requires_recovery_before_discarding_in_flight_step(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    state = driver.state
+    state.in_flight = {"index": 0, "command": "true"}
+    driver.store.save(state)
+
+    with pytest.raises(CloudRecoveryRequired, match="before replanning"):
+        driver.plan(["false"])
+
+    assert driver.state.in_flight == {"index": 0, "command": "true"}
+    assert driver.state.plan == ["true"]
 
 
 def test_verify_rejects_empty_plan(tmp_path: Path) -> None:
@@ -721,6 +765,23 @@ def test_record_evidence_rejects_non_string_name(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="name must not be empty"):
         driver.record_evidence(None, "observed")  # type: ignore[arg-type]
+
+
+def test_record_evidence_rejects_non_standard_json_numbers(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+
+    with pytest.raises(ValueError, match="JSON serializable"):
+        driver.record_evidence("nan", float("nan"))
+
+
+def test_state_file_has_a_bounded_read_size(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+    driver.store.path.write_bytes(b"{" + b"x" * MAX_STATE_BYTES + b"}")
+
+    with pytest.raises(ValueError, match=f"{MAX_STATE_BYTES}-byte resource ceiling"):
+        driver.store.load()
 
 
 def test_record_evidence_can_target_a_specific_step(tmp_path: Path) -> None:

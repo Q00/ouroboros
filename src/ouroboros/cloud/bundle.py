@@ -76,20 +76,38 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
             _check_patch(destination, patch)
 
         _validate_import_targets(destination)
-        if patch:
-            # Keep the existing portable checkpoint until the patch has applied.
-            # A host or injected subprocess failure must not publish half an import.
-            _apply_patch(destination, patch)
-        target.mkdir(parents=True, exist_ok=True)
-        _write_regular_file(target / "state.json", files[_STATE_NAME])
-        _write_regular_file(destination / "bootstrap.sh", files[_BOOTSTRAP_NAME])
+        targets = {
+            target / "state.json": files[_STATE_NAME],
+            destination / "bootstrap.sh": files[_BOOTSTRAP_NAME],
+        }
+        previous = {path: _existing_file(path) for path in targets}
+        patch_applied = False
+        try:
+            if patch:
+                _apply_patch(destination, patch)
+                patch_applied = True
+            target.mkdir(parents=True, exist_ok=True)
+            for path, payload in targets.items():
+                _write_regular_file(path, payload)
+        except BaseException as exc:
+            if patch_applied:
+                try:
+                    _reverse_patch(destination, patch)
+                except BaseException as rollback_error:
+                    exc.add_note(f"cloud patch rollback failed: {rollback_error}")
+            try:
+                for path, payload in previous.items():
+                    _restore_file(path, payload)
+            except BaseException as restore_error:
+                exc.add_note(f"cloud import target rollback failed: {restore_error}")
+            raise
         # Re-read after the atomic state replacement as a final schema check.
         store.load()
         return target / "state.json"
 
 
 def _json_bytes(value: object) -> bytes:
-    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return (json.dumps(value, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def _bootstrap_payload() -> bytes:
@@ -412,6 +430,28 @@ def _apply_patch(workspace: Path, patch: bytes) -> None:
         raise ValueError(f"cloud patch conflict: {detail or 'git apply failed'}")
 
 
+def _reverse_patch(workspace: Path, patch: bytes) -> None:
+    try:
+        result = subprocess.run(
+            ["git", "apply", "--reverse", "--whitespace=nowarn", "-"],
+            cwd=workspace,
+            input=patch,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot roll back cloud execution patch: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"cannot roll back cloud execution patch: {detail or 'git apply failed'}")
+
+
 def _write_regular_file(path: Path, payload: bytes) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("bundle target must be a regular file")
@@ -423,6 +463,19 @@ def _write_regular_file(path: Path, payload: bytes) -> None:
         Path(temporary).replace(path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _existing_file(path: Path) -> bytes | None:
+    if not path.exists():
+        return None
+    return path.read_bytes()
+
+
+def _restore_file(path: Path, payload: bytes | None) -> None:
+    if payload is None:
+        path.unlink(missing_ok=True)
+    else:
+        _write_regular_file(path, payload)
 
 
 def _validate_import_targets(destination: Path) -> None:

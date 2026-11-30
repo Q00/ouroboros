@@ -31,6 +31,7 @@ from ouroboros.cloud.limits import (
     MAX_PLAN_STEPS,
     MAX_RECEIPTS,
     MAX_SEED_BYTES,
+    MAX_STATE_BYTES,
 )
 from ouroboros.core.file_lock import file_lock
 
@@ -250,9 +251,18 @@ class CloudStateStore:
     def load(self) -> CloudState:
         self._ensure_root()
         try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
+            with self.path.open("rb") as stream:
+                payload = stream.read(MAX_STATE_BYTES + 1)
         except FileNotFoundError:
             return self.initialize()
+        if len(payload) > MAX_STATE_BYTES:
+            raise ValueError(
+                f"cloud state file exceeds the {MAX_STATE_BYTES}-byte resource ceiling"
+            )
+        try:
+            value = json.loads(payload.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ValueError("cloud state must be UTF-8 JSON") from exc
         if not isinstance(value, dict):
             raise ValueError("cloud state must be a JSON object")
         return CloudState.from_dict(value)
@@ -261,14 +271,18 @@ class CloudStateStore:
         self._ensure_root()
         payload = state.to_dict()
         try:
-            json.dumps(payload)
+            encoded = (
+                json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud state contains values that are not JSON serializable") from exc
+        if len(encoded) > MAX_STATE_BYTES:
+            raise ValueError(f"cloud state exceeds the {MAX_STATE_BYTES}-byte resource ceiling")
         _validate_resource_limits(state)
         fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.root)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, indent=2, sort_keys=True)
+                json.dump(payload, stream, allow_nan=False, indent=2, sort_keys=True)
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -287,7 +301,9 @@ def _check_text_size(value: str, limit: int, name: str) -> None:
 
 def _check_json_size(value: object, limit: int, name: str) -> None:
     try:
-        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(
+            value, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be JSON serializable") from exc
     if len(encoded) > limit:

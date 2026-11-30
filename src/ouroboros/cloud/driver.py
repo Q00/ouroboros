@@ -89,6 +89,12 @@ class CloudDriver:
             raise ValueError(f"cloud command exceeds the {MAX_COMMAND_BYTES}-byte resource ceiling")
         with self.store.lock():
             state = self.store.initialize()
+            if state.in_flight is not None:
+                index = state.in_flight["index"]
+                raise CloudRecoveryRequired(
+                    f"cloud step {index} has an unresolved execution; "
+                    "inspect its external effects and call cloud recover before replanning"
+                )
             state.git_base_revision = None
             state.git_branch = None
             self._record_git_baseline(state)
@@ -308,7 +314,7 @@ def _json_value(value: Any) -> Any:
     """Return a JSON-safe copy without importing a project serializer."""
     import json
 
-    encoded = json.dumps(value)
+    encoded = json.dumps(value, allow_nan=False)
     return json.loads(encoded)
 
 
