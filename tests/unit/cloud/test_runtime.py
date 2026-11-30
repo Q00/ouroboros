@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
@@ -173,6 +174,18 @@ def test_bundle_roundtrip_is_self_contained(tmp_path: Path) -> None:
     assert not list(destination.glob("**/*.sock"))
     bootstrapped = bootstrap_bundle(bundle, destination / "bootstrapped")
     assert json.loads(bootstrapped.read_text())["plan"] == ["true"]
+
+
+def test_bundle_import_preserves_bootstrap_executable_mode(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    CloudDriver(source).init("safe")
+    bundle = export_bundle(source, tmp_path / "run.tar.gz")
+
+    import_bundle(bundle, destination)
+
+    assert stat.S_IMODE((destination / "bootstrap.sh").stat().st_mode) == 0o755
 
 
 def test_bundle_import_rejects_path_traversal(tmp_path: Path) -> None:
@@ -487,10 +500,10 @@ def test_bundle_import_rolls_back_patch_when_target_write_fails(
     old_state = CloudDriver(local).init("old").to_dict()
     original_write = bundle_module._write_regular_file
 
-    def fail_bootstrap(path: Path, payload: bytes) -> None:
+    def fail_bootstrap(path: Path, payload: bytes, **kwargs: object) -> None:
         if path.name == "bootstrap.sh":
             raise ValueError("injected target write failure")
-        original_write(path, payload)
+        original_write(path, payload, **kwargs)
 
     monkeypatch.setattr(bundle_module, "_write_regular_file", fail_bootstrap)
     with pytest.raises(ValueError, match="injected target write failure"):

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -510,32 +511,36 @@ def _reverse_patch(workspace: Path, patch: bytes) -> None:
         raise ValueError(f"cannot roll back cloud execution patch: {detail or 'git apply failed'}")
 
 
-def _write_regular_file(path: Path, payload: bytes) -> None:
+def _write_regular_file(path: Path, payload: bytes, *, mode: int | None = None) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError("bundle target must be a regular file")
+    if mode is None:
+        mode = 0o755 if path.name == _BOOTSTRAP_NAME else 0o600
     fd, temporary = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with open(fd, "wb", closefd=True) as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        os.chmod(temporary, mode & 0o777)
         Path(temporary).replace(path)
         _fsync_directory(path.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
-def _existing_file(path: Path) -> bytes | None:
+def _existing_file(path: Path) -> tuple[bytes, int] | None:
     if not path.exists():
         return None
-    return path.read_bytes()
+    return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
-def _restore_file(path: Path, payload: bytes | None) -> None:
-    if payload is None:
+def _restore_file(path: Path, snapshot: tuple[bytes, int] | None) -> None:
+    if snapshot is None:
         path.unlink(missing_ok=True)
     else:
-        _write_regular_file(path, payload)
+        payload, mode = snapshot
+        _write_regular_file(path, payload, mode=mode)
 
 
 def _validate_import_targets(destination: Path) -> None:
