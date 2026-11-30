@@ -115,6 +115,7 @@ _SESSION_TERMINAL_EVENT_TYPES = frozenset(
         "orchestrator.session.cancelled",
     }
 )
+_WATCHDOG_CANCEL_EVENT_TYPE = "runtime.watchdog.cancel"
 
 _AC_ACCEPTANCE_FINALIZED_EVENT_TYPE = "execution.ac.acceptance_finalized"
 _ACCEPTANCE_ROOT_INDICES_KEY = "acceptance_root_indices"
@@ -813,7 +814,7 @@ class EventStore:
         if _is_session_start_event(event):
             await self.append_session_start_if_absent(event)
             return None
-        if event.type == "runtime.watchdog.cancel":
+        if event.type == _WATCHDOG_CANCEL_EVENT_TYPE:
             await self.append_watchdog_cancel_if_absent(event)
             return None
         # Terminal session lifecycle is a one-winner transition, not a generic
@@ -865,6 +866,7 @@ class EventStore:
             _is_session_start_event(event)
             or _is_session_terminal_event(event)
             or _is_ac_acceptance_finalized_type(event)
+            or event.type == _WATCHDOG_CANCEL_EVENT_TYPE
             or event.aggregate_type == "workflow_ir"
         ):
             raise PersistenceError(
@@ -1492,6 +1494,13 @@ class EventStore:
                 operation="append_with_rowid",
                 details={"event_type": event.type, "aggregate_id": event.aggregate_id},
             )
+        if event.type == _WATCHDOG_CANCEL_EVENT_TYPE:
+            raise PersistenceError(
+                "Watchdog cancellation events must be persisted via append() "
+                "or append_watchdog_cancel_if_absent() to preserve the one-winner guard.",
+                operation="append_with_rowid",
+                details={"event_type": event.type, "aggregate_id": event.aggregate_id},
+            )
 
         # Guard the workflow IR lifecycle family from direct raw appends:
         # ``WorkflowLifecycleEvent`` enforces the replay-unsafe key blocklist
@@ -1662,6 +1671,15 @@ class EventStore:
                 "inside a terminal session plan.",
                 operation="append_batch",
                 details={"count": len(acceptance_events)},
+            )
+
+        watchdog_events = [event for event in events if event.type == _WATCHDOG_CANCEL_EVENT_TYPE]
+        if watchdog_events:
+            raise PersistenceError(
+                "Watchdog cancellation events cannot be appended in a batch; use append() "
+                "to preserve the one-winner guard.",
+                operation="append_batch",
+                details={"count": len(watchdog_events)},
             )
 
         engine = self._engine

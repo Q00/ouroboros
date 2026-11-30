@@ -58,6 +58,25 @@ async def test_public_watchdog_append_rejects_raw_inputs(event_store: EventStore
 
 
 @pytest.mark.asyncio
+async def test_watchdog_cancel_cannot_bypass_conditional_append_paths(
+    event_store: EventStore,
+) -> None:
+    """Every generic writer preserves the watchdog one-winner boundary."""
+    event = _cancel_event("guarded-session")
+
+    with pytest.raises(PersistenceError, match="ordinary append-only"):
+        await event_store.append_durable(event, timeout=1.0)
+
+    with pytest.raises(PersistenceError, match="append_watchdog_cancel_if_absent"):
+        await event_store.append_with_rowid(event)
+
+    with pytest.raises(PersistenceError, match="cannot be appended in a batch"):
+        await event_store.append_batch([event])
+
+    assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "guarded-session") == []
+
+
+@pytest.mark.asyncio
 async def test_watchdog_cas_returns_the_first_durable_winner(event_store: EventStore) -> None:
     """A replay or concurrent retry returns one row instead of duplicating cancellation."""
     first = _cancel_event("cas-session", marker="first")
