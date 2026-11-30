@@ -284,8 +284,14 @@ class CloudStateStore:
         return CloudState.from_dict(value)
 
     def save(self, state: CloudState) -> None:
-        self._ensure_root()
         payload = state.to_dict()
+        # Validate the complete public state shape before replacing a good
+        # checkpoint.  Resource checks alone are insufficient for callers
+        # that construct or mutate a CloudState directly: without this pass,
+        # an invalid checkpoint would be written and fail only on the next
+        # load.
+        CloudState.from_dict(payload)
+        self._ensure_root()
         try:
             encoded = (
                 json.dumps(payload, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True)

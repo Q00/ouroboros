@@ -458,8 +458,17 @@ def _check_patch_direction(workspace: Path, patch: bytes, *, reverse: bool) -> N
 
 def _validate_patch_payload(patch: bytes) -> None:
     """Reject patch operations that can escape the workspace trust boundary."""
+    path_metadata = (
+        b"diff --git ",
+        b"--- ",
+        b"+++ ",
+        b"rename from ",
+        b"rename to ",
+        b"copy from ",
+        b"copy to ",
+    )
     for line in patch.splitlines():
-        if line.startswith((b"diff --git ", b"--- ", b"+++ ")) and b"/.ouroboros-cloud" in line:
+        if line.startswith(path_metadata) and b".ouroboros-cloud" in line:
             raise ValueError("cloud patch cannot modify its internal state directory")
         if line.startswith(
             (b"old mode ", b"new mode ", b"new file mode ")

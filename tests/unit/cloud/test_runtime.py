@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
+import random
 import stat
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from ouroboros.cloud.limits import (
     MAX_PLAN_STEPS,
     MAX_STATE_BYTES,
 )
-from ouroboros.cloud.state import CloudStateStore
+from ouroboros.cloud.state import CloudState, CloudStateStore
 
 
 def test_detects_cloud_mount_and_restricted_runtime(monkeypatch, tmp_path: Path) -> None:
@@ -461,6 +462,12 @@ def test_bundle_import_rejects_patch_that_would_create_a_symlink(tmp_path: Path)
     assert outside.read_text(encoding="utf-8") == "outside\n"
 
 
+@pytest.mark.parametrize("metadata", [b"rename to ", b"copy to "])
+def test_patch_metadata_cannot_target_cloud_state_directory(metadata: bytes) -> None:
+    with pytest.raises(ValueError, match="internal state directory"):
+        bundle_module._validate_patch_payload(metadata + b".ouroboros-cloud/state.json\n")
+
+
 def test_bundle_import_keeps_checkpoint_when_patch_application_fails(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -879,6 +886,56 @@ def test_state_directory_checkpoint_must_be_a_regular_file(tmp_path: Path) -> No
         CloudStateStore(tmp_path).load()
 
 
+def test_state_store_does_not_persist_an_invalid_mutated_state(tmp_path: Path) -> None:
+    store = CloudStateStore(tmp_path)
+    store.initialize()
+    state = store.load()
+    state.plan = [1]  # type: ignore[list-item]
+
+    with pytest.raises(ValueError, match="cloud plan"):
+        store.save(state)
+    assert store.load().plan == []
+
+
+def test_state_decoder_fuzz_keeps_malformed_inputs_bounded() -> None:
+    """Random field corruption must reject cleanly or round-trip stably."""
+    randomizer = random.Random(3129)
+    baseline = {
+        "version": 1,
+        "seed": "seed",
+        "git_base_revision": None,
+        "git_branch": None,
+        "plan": ["true"],
+        "next_step": 0,
+        "evidence": [],
+        "checkpoints": [],
+        "active_step": None,
+        "verification_receipts": [],
+    }
+    values: tuple[object, ...] = (
+        None,
+        True,
+        False,
+        -1,
+        2**80,
+        "",
+        "mutated",
+        [],
+        ["true"],
+        {},
+        {"nested": [True, None]},
+    )
+
+    for _ in range(256):
+        candidate = dict(baseline)
+        candidate[randomizer.choice(tuple(baseline))] = randomizer.choice(values)
+        try:
+            restored = CloudState.from_dict(candidate)
+        except ValueError:
+            continue
+        assert restored.to_dict() == candidate
+
+
 def test_bundle_import_rejects_bootstrap_symlink_before_replacing_state(
     tmp_path: Path,
 ) -> None:
@@ -1113,6 +1170,14 @@ def test_step_timeout_is_recorded_as_a_failed_checkpoint(tmp_path: Path, monkeyp
     assert "0.01-second timeout" in result.stderr
     driver.record_evidence("timeout", "observed", step=0)
     assert not driver.verify()
+
+
+def test_windows_host_turn_uses_comspec(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(driver_module.os, "name", "nt")
+
+    assert driver_module._host_turn_argv(
+        "echo hello", {"COMSPEC": r"C:\\Windows\\System32\\cmd.exe"}
+    ) == [r"C:\\Windows\\System32\\cmd.exe", "/d", "/s", "/c", "echo hello"]
 
 
 @pytest.mark.skipif(

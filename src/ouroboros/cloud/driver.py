@@ -432,9 +432,10 @@ def _run_host_turn(
     without bound.  A new POSIX session lets a timeout terminate descendants
     before the checkpoint is committed.
     """
+    command_argv = _host_turn_argv(command, env)
     if os.name == "nt":  # pragma: no cover - exercised by the Windows CI job
         process = subprocess.Popen(
-            ["/bin/sh", "-c", command],
+            command_argv,
             cwd=cwd,
             env=build_child_env(
                 base_env=env,
@@ -449,7 +450,7 @@ def _run_host_turn(
         )
     else:
         process = subprocess.Popen(
-            ["/bin/sh", "-c", command],
+            command_argv,
             cwd=cwd,
             env=build_child_env(
                 base_env=env,
@@ -495,6 +496,13 @@ def _run_host_turn(
         for reader in readers:
             reader.join(timeout=0.1)
     return process.returncode, output[0], output[1], timed_out
+
+
+def _host_turn_argv(command: str, env: Mapping[str, str]) -> list[str]:
+    """Select a native shell while keeping command execution deterministic."""
+    if os.name == "nt":
+        return [env.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
+    return ["/bin/sh", "-c", command]
 
 
 def _read_bounded_pipe(stream: Any, output: list[bytes], index: int) -> None:
