@@ -13,6 +13,7 @@ from ouroboros.core.errors import PersistenceError
 from ouroboros.events.base import BaseEvent
 from ouroboros.persistence import watchdog as watchdog_persistence
 from ouroboros.persistence.event_store import EventStore
+from ouroboros.persistence.schema import events_table
 from ouroboros.runtime.controls import RuntimeControls
 from ouroboros.runtime.watchdog import (
     WATCHDOG_AGGREGATE_TYPE,
@@ -101,6 +102,31 @@ async def test_watchdog_cas_rejects_malformed_payload(
         await event_store.append_watchdog_cancel_if_absent(event)
 
     assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "malformed-watchdog") == []
+
+
+@pytest.mark.asyncio
+async def test_watchdog_cas_fails_closed_on_malformed_existing_row(
+    event_store: EventStore,
+) -> None:
+    """A pre-existing corrupt row cannot be accepted as the durable winner."""
+    assert event_store._engine is not None
+    async with event_store._engine.begin() as conn:
+        await conn.execute(
+            events_table.insert().values(
+                id="corrupt-watchdog-row",
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="corrupt-existing",
+                event_type=WATCHDOG_CANCEL_EVENT_TYPE,
+                payload={"reason": "manual"},
+                timestamp=datetime(2026, 5, 22, 10, 1, tzinfo=UTC),
+            )
+        )
+
+    with pytest.raises(PersistenceError, match="canonical cancellation reason"):
+        await event_store.append_watchdog_cancel_if_absent(_cancel_event("corrupt-existing"))
+
+    stored = await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "corrupt-existing")
+    assert [event.id for event in stored] == ["corrupt-watchdog-row"]
 
 
 @pytest.mark.asyncio

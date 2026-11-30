@@ -109,8 +109,13 @@ async def _append_unfenced(store: Any, event: BaseEvent) -> BaseEvent:
                     existing = await conn.execute(query)
                     row = existing.mappings().first()
                     if row is not None:
+                        winner = BaseEvent.from_db_row(dict(row))
+                        _validate_watchdog_event(
+                            winner,
+                            operation="append_watchdog_cancel_if_absent.replay",
+                        )
                         await conn.rollback()
-                        return BaseEvent.from_db_row(dict(row))
+                        return winner
 
                     await _insert_event(conn, event, store._picker_projection_ready)
                     await conn.commit()

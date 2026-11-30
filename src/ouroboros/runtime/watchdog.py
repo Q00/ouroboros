@@ -169,7 +169,8 @@ class Watchdog:
         self._appender = event_appender
         self._now: Callable[[], datetime] = now or (lambda: datetime.now(UTC))
         self._fired_sessions: set[str] = set()
-        self._check_lock = asyncio.Lock()
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_lock_users: dict[str, int] = {}
 
     @property
     def controls(self) -> RuntimeControls:
@@ -196,55 +197,87 @@ class Watchdog:
         """
         _validate_check_inputs(session_id, session_started_at)
         session_started_at = session_started_at.astimezone(UTC)
-        async with self._check_lock:
-            if session_id in self._fired_sessions:
-                return None
-            now = _as_utc_datetime(self._now(), field="now")
-            elapsed_seconds = int((now - session_started_at).total_seconds())
-            budget = self._controls.session_wall_clock_seconds
-            replayed = await self._replay_existing_decision(
+        session_lock = self._lock_for_session(session_id)
+        try:
+            async with session_lock:
+                return await self._check_locked(
+                    session_id=session_id,
+                    session_started_at=session_started_at,
+                )
+        finally:
+            self._release_session_lock(session_id, session_lock)
+
+    async def _check_locked(
+        self,
+        *,
+        session_id: str,
+        session_started_at: datetime,
+    ) -> WatchdogDecision | None:
+        """Check one session while allowing unrelated sessions to proceed."""
+        if session_id in self._fired_sessions:
+            return None
+        now = _as_utc_datetime(self._now(), field="now")
+        elapsed_seconds = int((now - session_started_at).total_seconds())
+        budget = self._controls.session_wall_clock_seconds
+        replayed = await self._replay_existing_decision(
+            session_id=session_id,
+            fired_at_default=now,
+            elapsed_seconds_default=elapsed_seconds,
+            budget_default=budget,
+        )
+        if replayed is not None:
+            return replayed
+        if not self._controls.watchdog_enabled:
+            return None
+        if elapsed_seconds <= budget:
+            return None
+        decision = WatchdogDecision(
+            session_id=session_id,
+            fired_at=now,
+            elapsed_seconds=elapsed_seconds,
+            configured_budget_seconds=budget,
+        )
+        event = BaseEvent(
+            type=WATCHDOG_CANCEL_EVENT_TYPE,
+            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+            aggregate_id=session_id,
+            data={
+                "reason": "wall_clock_exceeded",
+                "session_started_at": session_started_at.isoformat(),
+                "fired_at": now.isoformat(),
+                "elapsed_seconds": elapsed_seconds,
+                "configured_budget_seconds": budget,
+            },
+        )
+        if isinstance(self._appender, _AtomicWatchdogEventAppender):
+            persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
+            decision = self._decision_from_event(
+                persisted_event,
                 session_id=session_id,
                 fired_at_default=now,
                 elapsed_seconds_default=elapsed_seconds,
                 budget_default=budget,
             )
-            if replayed is not None:
-                return replayed
-            if not self._controls.watchdog_enabled:
-                return None
-            if elapsed_seconds <= budget:
-                return None
-            decision = WatchdogDecision(
-                session_id=session_id,
-                fired_at=now,
-                elapsed_seconds=elapsed_seconds,
-                configured_budget_seconds=budget,
-            )
-            event = BaseEvent(
-                type=WATCHDOG_CANCEL_EVENT_TYPE,
-                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
-                aggregate_id=session_id,
-                data={
-                    "reason": "wall_clock_exceeded",
-                    "session_started_at": session_started_at.isoformat(),
-                    "fired_at": now.isoformat(),
-                    "elapsed_seconds": elapsed_seconds,
-                    "configured_budget_seconds": budget,
-                },
-            )
-            if isinstance(self._appender, _AtomicWatchdogEventAppender):
-                persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
-                decision = self._decision_from_event(
-                    persisted_event,
-                    session_id=session_id,
-                    fired_at_default=now,
-                    elapsed_seconds_default=elapsed_seconds,
-                    budget_default=budget,
-                )
-            else:
-                await self._appender.append(event)
-            self._fired_sessions.add(session_id)
-            return decision
+        else:
+            await self._appender.append(event)
+        self._fired_sessions.add(session_id)
+        return decision
+
+    def _lock_for_session(self, session_id: str) -> asyncio.Lock:
+        """Return a lock that serializes only checks for ``session_id``."""
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        self._session_lock_users[session_id] = self._session_lock_users.get(session_id, 0) + 1
+        return lock
+
+    def _release_session_lock(self, session_id: str, lock: asyncio.Lock) -> None:
+        """Drop idle per-session lock state without touching fired decisions."""
+        users = self._session_lock_users.get(session_id, 0) - 1
+        if users > 0:
+            self._session_lock_users[session_id] = users
+            return
+        self._session_lock_users.pop(session_id, None)
+        if self._session_locks.get(session_id) is lock:
+            self._session_locks.pop(session_id, None)
 
     def _decision_from_event(
         self,
@@ -293,6 +326,8 @@ class Watchdog:
                     or event.aggregate_type != WATCHDOG_AGGREGATE_TYPE
                     or event.aggregate_id != session_id
                 ):
+                    continue
+                if not _is_valid_cancel_event_data(event.data):
                     continue
                 self._fired_sessions.add(session_id)
                 return self._decision_from_event(
@@ -348,3 +383,19 @@ def _coerce_int(value: object, *, default: int) -> int:
             return default
         return parsed if parsed >= 0 else default
     return default
+
+
+def _is_valid_cancel_event_data(data: object) -> bool:
+    """Reject malformed replay rows before they become runtime decisions."""
+    if not isinstance(data, dict) or data.get("reason") != "wall_clock_exceeded":
+        return False
+    for key in ("session_started_at", "fired_at"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            return False
+        if _coerce_datetime(data[key]) is None:
+            return False
+    for key in ("elapsed_seconds", "configured_budget_seconds"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return False
+    return True

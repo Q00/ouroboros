@@ -210,6 +210,53 @@ async def test_concurrent_checks_append_only_one_cancel_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_checks_for_different_sessions_do_not_share_a_slow_lock() -> None:
+    """A blocked durable write for one session leaves other sessions responsive."""
+    started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
+
+    class SlowAtomicAppender:
+        def __init__(self) -> None:
+            self.events: list[BaseEvent] = []
+            self.slow_started = asyncio.Event()
+            self.release_slow = asyncio.Event()
+
+        async def append(self, event: BaseEvent) -> None:
+            self.events.append(event)
+
+        async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+            if event.aggregate_id == "slow-session":
+                self.slow_started.set()
+                await self.release_slow.wait()
+            self.events.append(event)
+            return event
+
+    appender = SlowAtomicAppender()
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+    slow = asyncio.create_task(
+        watchdog.check(session_id="slow-session", session_started_at=started)
+    )
+    await appender.slow_started.wait()
+
+    fast = await asyncio.wait_for(
+        watchdog.check(session_id="fast-session", session_started_at=started),
+        timeout=0.2,
+    )
+    assert fast is not None
+
+    appender.release_slow.set()
+    slow_result = await slow
+    assert slow_result is not None
+    assert {event.aggregate_id for event in appender.events} == {
+        "slow-session",
+        "fast-session",
+    }
+
+
+@pytest.mark.asyncio
 async def test_concurrent_watchdogs_append_only_one_cancel_event() -> None:
     """Separate runners cannot race the persisted replay check."""
     started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
@@ -279,6 +326,47 @@ async def test_concurrent_watchdogs_append_only_one_cancel_event() -> None:
     first_result, second_result = await asyncio.gather(first_task, second_task)
 
     assert {first_result is not None, second_result is not None} == {True}
+    assert len(appender.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_replay_row_does_not_claim_watchdog_decision() -> None:
+    """A malformed persisted row is ignored and replaced by a valid decision."""
+    started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
+    now = started + timedelta(seconds=60)
+
+    class MalformedReader(_CapturingAppender):
+        async def query_events(self, **kwargs):  # noqa: ANN003
+            return [
+                BaseEvent(
+                    type=WATCHDOG_CANCEL_EVENT_TYPE,
+                    aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                    aggregate_id="malformed-session",
+                    data={
+                        "reason": "manual",
+                        "session_started_at": "not-a-date",
+                        "fired_at": "not-a-date",
+                        "elapsed_seconds": True,
+                        "configured_budget_seconds": -1,
+                    },
+                )
+            ]
+
+    appender = MalformedReader()
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(now),
+    )
+
+    decision = await watchdog.check(
+        session_id="malformed-session",
+        session_started_at=started,
+    )
+
+    assert decision is not None
+    assert decision.fired_at == now
+    assert decision.elapsed_seconds == 60
     assert len(appender.events) == 1
 
 
