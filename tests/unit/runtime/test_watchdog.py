@@ -185,6 +185,79 @@ async def test_concurrent_checks_append_only_one_cancel_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_concurrent_watchdogs_append_only_one_cancel_event() -> None:
+    """Separate runners cannot race the persisted replay check."""
+    started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
+
+    class BlockingQueryAppender(_CapturingAppender):
+        def __init__(self) -> None:
+            super().__init__()
+            self.append_started = asyncio.Event()
+            self.release_append = asyncio.Event()
+            self.append_lock = asyncio.Lock()
+            self.queries_started = asyncio.Event()
+            self.release_queries = asyncio.Event()
+            self.query_count = 0
+
+        async def query_events(
+            self,
+            aggregate_id: str | None = None,
+            event_type: str | None = None,
+            limit: int = 50,
+            offset: int = 0,
+        ) -> list[BaseEvent]:
+            self.query_count += 1
+            existing = await super().query_events(aggregate_id, event_type, limit, offset)
+            if self.query_count == 2:
+                self.queries_started.set()
+            await self.release_queries.wait()
+            return existing
+
+        async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+            async with self.append_lock:
+                existing = await super().query_events(
+                    aggregate_id=event.aggregate_id,
+                    event_type=event.type,
+                    limit=1,
+                )
+                if existing:
+                    return existing[0]
+                self.events.append(event)
+                self.append_started.set()
+                await self.release_append.wait()
+                return event
+
+    appender = BlockingQueryAppender()
+    first = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+    second = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+
+    first_task = asyncio.create_task(
+        first.check(session_id="auto_cross_instance", session_started_at=started)
+    )
+    second_task = asyncio.create_task(
+        second.check(session_id="auto_cross_instance", session_started_at=started)
+    )
+    await appender.queries_started.wait()
+    appender.release_queries.set()
+    await appender.append_started.wait()
+    await asyncio.sleep(0)
+    assert not second_task.done()
+    appender.release_append.set()
+    first_result, second_result = await asyncio.gather(first_task, second_task)
+
+    assert {first_result is not None, second_result is not None} == {True}
+    assert len(appender.events) == 1
+
+
+@pytest.mark.asyncio
 async def test_idempotent_across_new_instance_when_event_exists() -> None:
     """A restarted watchdog replays cancellation without appending again."""
     started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)

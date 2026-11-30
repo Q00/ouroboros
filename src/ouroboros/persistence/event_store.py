@@ -55,6 +55,9 @@ from ouroboros.persistence.sqlite_memory import (
     validate_external_named_memory_sqlite_url,
     validate_standard_shared_memory_sqlite_url,
 )
+from ouroboros.persistence.watchdog import (
+    append_watchdog_cancel_if_absent,
+)
 from ouroboros.persistence.write_lifecycle import run_with_write_lifecycle
 from ouroboros.persistence.write_settlement import (
     append_with_sqlite_deadline,
@@ -808,6 +811,9 @@ class EventStore:
         if _is_session_start_event(event):
             await self.append_session_start_if_absent(event)
             return None
+        if event.type == "runtime.watchdog.cancel":
+            await self.append_watchdog_cancel_if_absent(event)
+            return None
         # Terminal session lifecycle is a one-winner transition, not a generic
         # append-only observation.  Keep this guard at the public EventStore
         # boundary so event factories and older SessionRepository callers
@@ -823,6 +829,9 @@ class EventStore:
             )
         await self.append_with_rowid(event, _skip_workflow_ir_guard=_skip_workflow_ir_guard)
         return None
+
+    async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+        return await append_watchdog_cancel_if_absent(self, event)
 
     async def append_durable(self, event: BaseEvent, *, timeout: float) -> None:
         """Append one ordinary event within a cancellation-atomic deadline.

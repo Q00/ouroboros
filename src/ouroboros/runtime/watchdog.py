@@ -78,6 +78,13 @@ class _EventAppender(Protocol):
 
 
 @runtime_checkable
+class _AtomicWatchdogEventAppender(Protocol):
+    """Optional durable compare-and-set hook for watchdog cancellation."""
+
+    async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent: ...
+
+
+@runtime_checkable
 class _WatchdogEventReader(Protocol):
     """Optional EventStore replay hook used for restart idempotency."""
 
@@ -223,9 +230,41 @@ class Watchdog:
                     "configured_budget_seconds": budget,
                 },
             )
-            await self._appender.append(event)
+            if isinstance(self._appender, _AtomicWatchdogEventAppender):
+                persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
+                decision = self._decision_from_event(
+                    persisted_event,
+                    fired_at_default=now,
+                    elapsed_seconds_default=elapsed_seconds,
+                    budget_default=budget,
+                )
+            else:
+                await self._appender.append(event)
             self._fired_sessions.add(session_id)
             return decision
+
+    def _decision_from_event(
+        self,
+        event: BaseEvent,
+        *,
+        fired_at_default: datetime,
+        elapsed_seconds_default: int,
+        budget_default: int,
+    ) -> WatchdogDecision:
+        """Build a decision from the durable winner of a cancellation race."""
+        fired_at = _coerce_datetime(event.data.get("fired_at")) or fired_at_default
+        return WatchdogDecision(
+            session_id=event.aggregate_id,
+            fired_at=fired_at,
+            elapsed_seconds=_coerce_int(
+                event.data.get("elapsed_seconds"),
+                default=elapsed_seconds_default,
+            ),
+            configured_budget_seconds=_coerce_int(
+                event.data.get("configured_budget_seconds"),
+                default=budget_default,
+            ),
+        )
 
     async def _replay_existing_decision(
         self,
@@ -244,19 +283,11 @@ class Watchdog:
             )
             if existing:
                 self._fired_sessions.add(session_id)
-                event = existing[0]
-                fired_at = _coerce_datetime(event.data.get("fired_at")) or fired_at_default
-                return WatchdogDecision(
-                    session_id=session_id,
-                    fired_at=fired_at,
-                    elapsed_seconds=_coerce_int(
-                        event.data.get("elapsed_seconds"),
-                        default=elapsed_seconds_default,
-                    ),
-                    configured_budget_seconds=_coerce_int(
-                        event.data.get("configured_budget_seconds"),
-                        default=budget_default,
-                    ),
+                return self._decision_from_event(
+                    existing[0],
+                    fired_at_default=fired_at_default,
+                    elapsed_seconds_default=elapsed_seconds_default,
+                    budget_default=budget_default,
                 )
         return None
 
