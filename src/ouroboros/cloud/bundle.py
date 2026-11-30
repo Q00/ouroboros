@@ -58,19 +58,28 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
     cloud result to a local ``main`` that moved meanwhile.
     """
     destination = Path(workspace).expanduser().resolve()
-    destination.mkdir(parents=True, exist_ok=True)
     target = destination / ".ouroboros-cloud"
     if target.is_symlink():
         raise ValueError("cloud import directory must not be a symlink")
+    # Decode and authenticate the archive before creating the destination's
+    # state directory. An invalid transfer must leave a new workspace absent,
+    # just as it leaves an existing checkpoint untouched.
+    files = _read_and_validate_bundle(Path(bundle).expanduser().resolve())
+    manifest = _decode_manifest(files.get(_MANIFEST_NAME))
+    _verify_manifest(manifest, files)
+    state = _decode_state(files[_STATE_NAME])
+    if files[_BOOTSTRAP_NAME] != _bootstrap_payload():
+        raise ValueError("cloud bundle bootstrap payload is not trusted")
+    patch = files.get(_PATCH_NAME)
+
+    if destination.exists() and not destination.is_dir():
+        raise ValueError("cloud import workspace must be a directory")
     store = CloudStateStore(destination)
     with store.lock():
-        files = _read_and_validate_bundle(Path(bundle).expanduser().resolve())
-        manifest = _decode_manifest(files.get(_MANIFEST_NAME))
-        _verify_manifest(manifest, files)
-        state = _decode_state(files[_STATE_NAME])
-        if files[_BOOTSTRAP_NAME] != _bootstrap_payload():
-            raise ValueError("cloud bundle bootstrap payload is not trusted")
-        patch = files.get(_PATCH_NAME)
+        # Recheck after acquiring the workspace lock in case another process
+        # created or replaced the target between archive validation and lock.
+        if target.is_symlink():
+            raise ValueError("cloud import directory must not be a symlink")
         if patch:
             _check_patch_base(destination, state)
             _check_patch(destination, patch)
@@ -107,7 +116,9 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
 
 
 def _json_bytes(value: object) -> bytes:
-    return (json.dumps(value, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return (
+        json.dumps(value, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
 
 
 def _bootstrap_payload() -> bytes:

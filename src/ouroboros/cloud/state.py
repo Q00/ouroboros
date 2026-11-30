@@ -121,8 +121,10 @@ class CloudState:
             index = item.get("index")
             if isinstance(index, bool) or not isinstance(index, int) or index < 0:
                 raise ValueError("cloud checkpoint indexes must be non-negative integers")
-            if not isinstance(item.get("command"), str):
+            command = item.get("command")
+            if not isinstance(command, str):
                 raise ValueError("cloud checkpoint commands must be strings")
+            _check_text_size(command, MAX_COMMAND_BYTES, "cloud checkpoint command")
             checkpoint_step = item.get("next_step")
             if (
                 isinstance(checkpoint_step, bool)
@@ -272,7 +274,8 @@ class CloudStateStore:
         payload = state.to_dict()
         try:
             encoded = (
-                json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
+                json.dumps(payload, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True)
+                + "\n"
             ).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise ValueError("cloud state contains values that are not JSON serializable") from exc
@@ -282,7 +285,14 @@ class CloudStateStore:
         fd, temporary = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=self.root)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, allow_nan=False, indent=2, sort_keys=True)
+                json.dump(
+                    payload,
+                    stream,
+                    allow_nan=False,
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -334,6 +344,9 @@ def _validate_resource_limits(state: CloudState) -> None:
         raise ValueError(f"cloud checkpoints must contain at most {MAX_CHECKPOINTS} records")
     for item in state.checkpoints:
         if isinstance(item, dict):
+            command = item.get("command")
+            if isinstance(command, str):
+                _check_text_size(command, MAX_COMMAND_BYTES, "cloud checkpoint command")
             for key in ("stdout", "stderr"):
                 value = item.get(key)
                 if isinstance(value, str):
