@@ -15,4 +15,5 @@
 - 확인된 사실: dated Round 8 audit는 `docs/verification/2026-11-30-evolve-r8-maintainer-readiness.md`에 기록했고 aggregate report를 갱신했다.
 - Round 9 findings: replanning could discard an active uncertain step; future-step evidence could later satisfy verification; detached descendants left two capture threads per command; and a partial sandbox probe with empty inside results was accepted. All four now have passing regressions and mirrored fixes.
 - Round 9 verification: fuzz suite 90 passed in 7.74s; performance marker 1 passed; Ruff, MyPy, compileall, parity, diff-check, and deterministic acceptance passed. Broad repository pytest was stopped at 5% after the baseline detached-worker probe timeout and uninitialized EventStore cleanup failures.
-- 다음 행동: inspect final Draft PR checks after pushing the Round 9 commit.
+- 확인된 사실: Round 9 commit `a22b606f` is pushed to Draft PR #3133; the refreshed required checks are pending/queued and the advisory performance job is skipped.
+- 다음 행동: no local work remains; do not merge any PR.

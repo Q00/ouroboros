@@ -147,3 +147,7 @@ The Round 9 audit found and fixed four concrete gaps in the captured snapshots:
 Round 9 added `fuzz_tests/test_round9_security_boundary.py` and mirrored every cloud/runtime change in both snapshot copies. The complete fuzz suite passed **90 tests in 7.74s**; the performance marker passed **1 test in 0.77s**. Scoped Ruff, full source Ruff, MyPy over 814 files, compileall, mirror parity, diff checks, and the deterministic acceptance command all passed. A broad repository pytest attempt was stopped at 5% after the existing MCP detached-worker probe failures reproduced (`probe process did not exit within 15s`, followed by uninitialized EventStore cleanup errors); no changed snapshot test failed.
 
 Detailed evidence: `docs/verification/2026-11-30-evolve-r9-security-and-boundary-audit.md`.
+
+After the Round 9 push, Draft PR #3133 points at `a22b606f` and its fresh
+workflow run is pending/queued across the required checks; the advisory
+performance job is skipped. No PR was merged.
