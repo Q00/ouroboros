@@ -325,7 +325,8 @@ async def test_concurrent_watchdogs_append_only_one_cancel_event() -> None:
     appender.release_append.set()
     first_result, second_result = await asyncio.gather(first_task, second_task)
 
-    assert {first_result is not None, second_result is not None} == {True}
+    assert isinstance(first_result, WatchdogDecision)
+    assert second_result == first_result
     assert len(appender.events) == 1
 
 
@@ -395,6 +396,41 @@ async def test_durable_session_start_cannot_be_overridden_by_caller() -> None:
 
 
 @pytest.mark.asyncio
+async def test_malformed_durable_session_start_fails_closed() -> None:
+    """A corrupt durable start cannot fall back to the row insertion time."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+
+    class MalformedStartAppender(_CapturingAppender):
+        async def replay(
+            self,
+            aggregate_type: str,
+            aggregate_id: str,
+            *,
+            event_types: set[str] | None = None,
+        ) -> list[BaseEvent]:
+            return [
+                BaseEvent(
+                    type="orchestrator.session.started",
+                    aggregate_type=aggregate_type,
+                    aggregate_id=aggregate_id,
+                    data={"start_time": "not-a-timestamp"},
+                )
+            ]
+
+    appender = MalformedStartAppender()
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+
+    with pytest.raises(ValueError, match="no valid start_time"):
+        await watchdog.check(session_id="malformed-start", session_started_at=started)
+
+    assert appender.events == []
+
+
+@pytest.mark.asyncio
 async def test_replay_skips_invalid_row_and_uses_later_valid_winner() -> None:
     """A corrupt newest row cannot hide a valid durable cancellation."""
     started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
@@ -434,6 +470,49 @@ async def test_replay_skips_invalid_row_and_uses_later_valid_winner() -> None:
     assert decision.fired_at == fired_at
     assert decision.elapsed_seconds == 60
     assert len(appender.events) == 2
+
+
+@pytest.mark.asyncio
+async def test_conflicting_valid_replay_winners_fail_closed() -> None:
+    """Two contradictory durable winners must not be selected by row order."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    appender = _CapturingAppender()
+    appender.events.extend(
+        [
+            BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="conflicting-session",
+                data={
+                    "reason": "wall_clock_exceeded",
+                    "session_started_at": started.isoformat(),
+                    "fired_at": (started + timedelta(seconds=60)).isoformat(),
+                    "elapsed_seconds": 60,
+                    "configured_budget_seconds": 10,
+                },
+            ),
+            BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="conflicting-session",
+                data={
+                    "reason": "wall_clock_exceeded",
+                    "session_started_at": started.isoformat(),
+                    "fired_at": (started + timedelta(seconds=90)).isoformat(),
+                    "elapsed_seconds": 90,
+                    "configured_budget_seconds": 10,
+                },
+            ),
+        ]
+    )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=120)),
+    )
+
+    with pytest.raises(ValueError, match="conflicting durable cancellation decisions"):
+        await watchdog.check(session_id="conflicting-session", session_started_at=started)
 
 
 @pytest.mark.asyncio

@@ -175,6 +175,28 @@ async def test_watchdog_cas_rejects_inconsistent_elapsed_metadata(
 
 
 @pytest.mark.asyncio
+async def test_watchdog_cas_rejects_future_dated_cancellation(event_store: EventStore) -> None:
+    """A future cancellation cannot claim the durable winner."""
+    fired_at = datetime.now(UTC) + timedelta(minutes=5)
+    event = _cancel_event("future-persistence").model_copy(
+        update={
+            "data": {
+                "reason": "wall_clock_exceeded",
+                "session_started_at": (fired_at - timedelta(seconds=60)).isoformat(),
+                "fired_at": fired_at.isoformat(),
+                "elapsed_seconds": 60,
+                "configured_budget_seconds": 10,
+            }
+        }
+    )
+
+    with pytest.raises(PersistenceError, match="not to be in the future"):
+        await event_store.append_watchdog_cancel_if_absent(event)
+
+    assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "future-persistence") == []
+
+
+@pytest.mark.asyncio
 async def test_watchdog_cas_fails_closed_on_malformed_existing_row(
     event_store: EventStore,
 ) -> None:

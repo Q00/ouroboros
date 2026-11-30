@@ -321,7 +321,7 @@ class Watchdog:
             raw_started_at = data.get("start_time") if isinstance(data, dict) else None
             durable_started_at = _coerce_datetime(raw_started_at)
             if durable_started_at is None:
-                durable_started_at = _as_utc_datetime(event.timestamp, field="session start")
+                raise ValueError("Watchdog durable session start has no valid start_time timestamp")
             durable_starts.append(durable_started_at)
 
         if not durable_starts:
@@ -389,6 +389,7 @@ class Watchdog:
                 event_type=WATCHDOG_CANCEL_EVENT_TYPE,
                 limit=50,
             )
+            valid_events: list[BaseEvent] = []
             for event in existing:
                 if not _is_valid_cancel_event(
                     event,
@@ -397,9 +398,31 @@ class Watchdog:
                     now=fired_at_default,
                 ):
                     continue
+                valid_events.append(event)
+            if valid_events:
+                first = valid_events[0]
+                first_metadata = (
+                    first.data["session_started_at"],
+                    first.data["fired_at"],
+                    first.data["elapsed_seconds"],
+                    first.data["configured_budget_seconds"],
+                )
+                if any(
+                    (
+                        event.data["session_started_at"],
+                        event.data["fired_at"],
+                        event.data["elapsed_seconds"],
+                        event.data["configured_budget_seconds"],
+                    )
+                    != first_metadata
+                    for event in valid_events[1:]
+                ):
+                    raise ValueError(
+                        "Watchdog replay found conflicting durable cancellation decisions"
+                    )
                 self._fired_sessions.add(session_id)
                 return self._decision_from_event(
-                    event,
+                    first,
                     session_id=session_id,
                     fired_at_default=fired_at_default,
                     elapsed_seconds_default=elapsed_seconds_default,

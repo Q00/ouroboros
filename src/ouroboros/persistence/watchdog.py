@@ -116,6 +116,12 @@ def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
             operation=operation,
             details={"event_id": event.id},
         )
+    if timestamps["fired_at"] > datetime.now(UTC):
+        raise PersistenceError(
+            "Conditional watchdog append requires fired_at not to be in the future.",
+            operation=operation,
+            details={"event_id": event.id},
+        )
     return event
 
 
