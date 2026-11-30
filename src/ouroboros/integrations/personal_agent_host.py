@@ -1064,9 +1064,7 @@ class PersonalAgentHostAdapter:
             # A cancellation request is not proof that the job stopped. Keep
             # actionable work durable until a terminal snapshot confirms it.
             pending = receipt.pending_host_dispatches
-        return self._persist_receipt(
-            _updated_receipt(receipt, payload, response, pending=pending)
-        )
+        return self._persist_receipt(_updated_receipt(receipt, payload, response, pending=pending))
 
     def _persist_receipt(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Persist and refresh the in-process cache after every lifecycle response."""
@@ -1403,9 +1401,7 @@ def _merge_receipts(
     if persisted.last_submission and incoming.last_submission:
         persisted_ids = {item.dispatch_id for item in persisted.pending_host_dispatches}
         pending = tuple(
-            item
-            for item in incoming.pending_host_dispatches
-            if item.dispatch_id in persisted_ids
+            item for item in incoming.pending_host_dispatches if item.dispatch_id in persisted_ids
         )
         return replace(
             incoming,

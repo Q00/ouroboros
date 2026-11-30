@@ -498,9 +498,7 @@ async def test_cancel_keeps_pending_dispatch_until_cancellation_is_terminal() ->
     cancelled = await adapter.cancel(receipt)
 
     assert cancelled.status == "cancellation_requested"
-    assert [item.dispatch_id for item in cancelled.pending_host_dispatches] == [
-        "dispatch-cancel"
-    ]
+    assert [item.dispatch_id for item in cancelled.pending_host_dispatches] == ["dispatch-cancel"]
 
 
 @pytest.mark.asyncio
