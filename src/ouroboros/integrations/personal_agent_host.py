@@ -975,60 +975,73 @@ class PersonalAgentHostAdapter:
         undispatched: bool = False,
     ) -> HostExecutionReceipt:
         """Submit one host worker result through Ouroboros's fail-closed seam."""
-        current = next(
-            (
+        lock_key = (
+            "host-submit",
+            receipt.start_key or receipt.job_id,
+            dispatch.dispatch_id,
+        )
+        async with self._start_locks.hold(lock_key):
+            if receipt.start_key:
+                persisted = self.receipt_store.get(receipt.start_key)
+                if persisted is not None:
+                    receipt = _merge_receipts(persisted, receipt)
+
+            current = next(
+                (
+                    item
+                    for item in receipt.pending_host_dispatches
+                    if item.dispatch_id == dispatch.dispatch_id
+                ),
+                None,
+            )
+            if current is None:
+                raise HostSubmissionError(
+                    f"dispatch {dispatch.dispatch_id} is not pending for job {receipt.job_id}"
+                )
+            if not _same_dispatch_claim(current, dispatch):
+                raise HostSubmissionError(
+                    f"dispatch {dispatch.dispatch_id} has a stale correlation token"
+                )
+            if not dispatch.actionable:
+                raise HostSubmissionError(f"dispatch {dispatch.dispatch_id} is informational only")
+            if not dispatch.session_id:
+                raise HostSubmissionError("host dispatch has no session binding")
+            if dispatch.submit_tool != SUBMIT_FANOUT_TOOL:
+                raise HostSubmissionError(
+                    f"host dispatch advertised an unsupported submission tool "
+                    f"{dispatch.submit_tool!r}"
+                )
+            if undispatched:
+                result_entry: dict[str, Any] = {"key": "result", "undispatched": True}
+            else:
+                _validate_host_content(content)
+                result_entry = {"key": "result", "content": _json_copy(content)}
+            response = await self._call(
+                dispatch.submit_tool or SUBMIT_FANOUT_TOOL,
+                {
+                    "fanout_id": dispatch.fanout_id,
+                    "session_id": dispatch.session_id,
+                    "correlation_key": dispatch.result_correlation_key,
+                    "results": [result_entry],
+                },
+            )
+            payload = response.payload
+            if payload.get("status") != "complete":
+                raise HostSubmissionError(
+                    f"Ouroboros rejected host dispatch {dispatch.dispatch_id}: "
+                    f"{payload.get('status', 'unknown')}",
+                    tool_name=dispatch.submit_tool,
+                    response=response,
+                )
+            remaining = tuple(
                 item
                 for item in receipt.pending_host_dispatches
-                if item.dispatch_id == dispatch.dispatch_id
-            ),
-            None,
-        )
-        if current is None:
-            raise HostSubmissionError(
-                f"dispatch {dispatch.dispatch_id} is not pending for job {receipt.job_id}"
+                if item.dispatch_id != dispatch.dispatch_id
             )
-        if not _same_dispatch_claim(current, dispatch):
-            raise HostSubmissionError(
-                f"dispatch {dispatch.dispatch_id} has a stale correlation token"
+            return self._persist_receipt(
+                replace(receipt, pending_host_dispatches=remaining, last_submission=payload),
+                acknowledged_dispatch_id=dispatch.dispatch_id,
             )
-        if not dispatch.actionable:
-            raise HostSubmissionError(f"dispatch {dispatch.dispatch_id} is informational only")
-        if not dispatch.session_id:
-            raise HostSubmissionError("host dispatch has no session binding")
-        if dispatch.submit_tool != SUBMIT_FANOUT_TOOL:
-            raise HostSubmissionError(
-                f"host dispatch advertised an unsupported submission tool {dispatch.submit_tool!r}"
-            )
-        if undispatched:
-            result_entry: dict[str, Any] = {"key": "result", "undispatched": True}
-        else:
-            _validate_host_content(content)
-            result_entry = {"key": "result", "content": _json_copy(content)}
-        response = await self._call(
-            dispatch.submit_tool or SUBMIT_FANOUT_TOOL,
-            {
-                "fanout_id": dispatch.fanout_id,
-                "session_id": dispatch.session_id,
-                "correlation_key": dispatch.result_correlation_key,
-                "results": [result_entry],
-            },
-        )
-        payload = response.payload
-        if payload.get("status") != "complete":
-            raise HostSubmissionError(
-                f"Ouroboros rejected host dispatch {dispatch.dispatch_id}: "
-                f"{payload.get('status', 'unknown')}",
-                tool_name=dispatch.submit_tool,
-                response=response,
-            )
-        remaining = tuple(
-            item
-            for item in receipt.pending_host_dispatches
-            if item.dispatch_id != dispatch.dispatch_id
-        )
-        return self._persist_receipt(
-            replace(receipt, pending_host_dispatches=remaining, last_submission=payload)
-        )
 
     async def result(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Fetch and preserve terminal Seed/execution/evaluation evidence."""
@@ -1066,12 +1079,29 @@ class PersonalAgentHostAdapter:
             pending = receipt.pending_host_dispatches
         return self._persist_receipt(_updated_receipt(receipt, payload, response, pending=pending))
 
-    def _persist_receipt(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+    def _persist_receipt(
+        self,
+        receipt: HostExecutionReceipt,
+        *,
+        acknowledged_dispatch_id: str | None = None,
+    ) -> HostExecutionReceipt:
         """Persist and refresh the in-process cache after every lifecycle response."""
         if receipt.start_key:
+            incoming = receipt
             persisted = self.receipt_store.get(receipt.start_key)
             if persisted is not None:
                 receipt = _merge_receipts(persisted, receipt)
+            if acknowledged_dispatch_id is not None:
+                receipt = replace(
+                    receipt,
+                    pending_host_dispatches=tuple(
+                        item
+                        for item in receipt.pending_host_dispatches
+                        if item.dispatch_id != acknowledged_dispatch_id
+                    ),
+                    last_submission=incoming.last_submission or receipt.last_submission,
+                    last_response=incoming.last_response or receipt.last_response,
+                )
             self.receipt_store.put(receipt.start_key, receipt)
             self._start_receipts[receipt.start_key] = receipt
         return receipt

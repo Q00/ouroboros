@@ -542,6 +542,68 @@ async def test_json_store_does_not_regress_from_a_stale_cross_adapter_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_submission_ack_removes_dispatch_from_a_newer_cross_adapter_snapshot(
+    tmp_path: Path,
+) -> None:
+    pending = {
+        "dispatch_id": "dispatch-submit-race",
+        "fanout_id": "fanout-submit-race",
+        "session_id": "auto-submit-race",
+        "result_correlation_key": "result",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "actionable": True,
+        "subagents": [{"prompt": "run the worker", "context": {}}],
+    }
+    wait_calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal wait_calls
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-submit-race",
+                    "auto_session_id": "auto-submit-race",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        if name == "ouroboros_job_wait":
+            wait_calls += 1
+            return {
+                "meta": {
+                    "status": "running",
+                    "cursor": wait_calls,
+                    "pending_host_dispatches": [pending],
+                }
+            }
+        assert name == "ouroboros_submit_fanout_results"
+        return {"meta": {"status": "complete"}}
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    first = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    second = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    receipt = await first.start("/ouroboros protect a submitted dispatch", host_session_id="race")
+    assert receipt is not None
+    waiting = await first.wait(receipt)
+    restored = await second.start("/ouroboros protect a submitted dispatch", host_session_id="race")
+    assert restored is not None
+    newer = await second.wait(restored)
+    assert newer.cursor == 2
+
+    submitted = await first.submit_dispatch(
+        waiting,
+        waiting.pending_host_dispatches[0],
+        {"final_message": "done"},
+    )
+
+    assert submitted.pending_host_dispatches == ()
+    persisted = store.get(receipt.start_key)
+    assert persisted is not None
+    assert persisted.pending_host_dispatches == ()
+    assert persisted.last_submission["status"] == "complete"
+
+
+@pytest.mark.asyncio
 async def test_stale_wait_snapshot_cannot_regress_terminal_evidence() -> None:
     calls = 0
 

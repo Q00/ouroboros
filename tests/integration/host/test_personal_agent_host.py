@@ -165,6 +165,21 @@ class DelayedStartHostTransport(FakeHostTransport):
         return await super().call_tool(name, arguments)
 
 
+class DelayedSubmitHostTransport(FakeHostTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.submit_entered = asyncio.Event()
+        self.release_submit = asyncio.Event()
+        self.submit_calls = 0
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "ouroboros_submit_fanout_results":
+            self.submit_calls += 1
+            self.submit_entered.set()
+            await self.release_submit.wait()
+        return await super().call_tool(name, arguments)
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_grok_profile_round_trips_explicit_request_and_verification() -> None:
@@ -209,6 +224,14 @@ async def test_grok_profile_round_trips_explicit_request_and_verification() -> N
     )
     assert submitted.last_submission["status"] == "complete"
 
+    with pytest.raises(HostSubmissionError, match="is not pending"):
+        await adapter.submit_dispatch(
+            waiting,
+            dispatch,
+            {"final_message": "worker finished"},
+        )
+    assert [name for name, _ in fake_host.calls].count("ouroboros_submit_fanout_results") == 1
+
     completed = await adapter.wait(submitted)
     assert completed.is_terminal is True
     assert completed.verification["status"] == "passed"
@@ -223,6 +246,33 @@ async def test_grok_profile_round_trips_explicit_request_and_verification() -> N
         "tool": "ouroboros_start_auto",
         "arguments": {"resume": "auto_session_1"},
     }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_stale_dispatch_submission_calls_submit_once() -> None:
+    fake_host = DelayedSubmitHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+    receipt = await adapter.start("/ouroboros make the change")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    dispatch = waiting.pending_host_dispatches[0]
+
+    first_task = asyncio.create_task(
+        adapter.submit_dispatch(waiting, dispatch, {"final_message": "worker finished"})
+    )
+    await fake_host.submit_entered.wait()
+    second_task = asyncio.create_task(
+        adapter.submit_dispatch(waiting, dispatch, {"final_message": "worker finished"})
+    )
+    fake_host.release_submit.set()
+
+    submitted = await first_task
+    with pytest.raises(HostSubmissionError, match="is not pending"):
+        await second_task
+
+    assert submitted.last_submission["status"] == "complete"
+    assert fake_host.submit_calls == 1
 
 
 @pytest.mark.integration
