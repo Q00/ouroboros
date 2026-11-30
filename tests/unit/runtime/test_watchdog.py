@@ -349,6 +349,52 @@ async def test_atomic_appender_winner_must_match_requested_session() -> None:
 
 
 @pytest.mark.asyncio
+async def test_durable_session_start_cannot_be_overridden_by_caller() -> None:
+    """The watchdog uses the immutable session start as its time authority."""
+    durable_started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    spoofed_started = durable_started - timedelta(hours=1)
+
+    class DurableStartAppender(_CapturingAppender):
+        async def replay(
+            self,
+            aggregate_type: str,
+            aggregate_id: str,
+            *,
+            event_types: set[str] | None = None,
+        ) -> list[BaseEvent]:
+            return [
+                event
+                for event in self.events
+                if event.aggregate_type == aggregate_type
+                and event.aggregate_id == aggregate_id
+                and (event_types is None or event.type in event_types)
+            ]
+
+    appender = DurableStartAppender()
+    appender.events.append(
+        BaseEvent(
+            type="orchestrator.session.started",
+            aggregate_type="session",
+            aggregate_id="durable-start-session",
+            data={"start_time": durable_started.isoformat()},
+        )
+    )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(durable_started + timedelta(seconds=60)),
+    )
+
+    with pytest.raises(ValueError, match="does not match durable session start"):
+        await watchdog.check(
+            session_id="durable-start-session",
+            session_started_at=spoofed_started,
+        )
+
+    assert len(appender.events) == 1
+
+
+@pytest.mark.asyncio
 async def test_replay_skips_invalid_row_and_uses_later_valid_winner() -> None:
     """A corrupt newest row cannot hide a valid durable cancellation."""
     started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
@@ -387,6 +433,40 @@ async def test_replay_skips_invalid_row_and_uses_later_valid_winner() -> None:
     assert decision is not None
     assert decision.fired_at == fired_at
     assert decision.elapsed_seconds == 60
+    assert len(appender.events) == 2
+
+
+@pytest.mark.asyncio
+async def test_future_dated_replay_is_not_a_watchdog_decision() -> None:
+    """A future cancellation cannot terminate a session before its timestamp."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    now = started + timedelta(seconds=60)
+    future_fired_at = now + timedelta(days=1)
+    appender = _CapturingAppender()
+    appender.events.append(
+        BaseEvent(
+            type=WATCHDOG_CANCEL_EVENT_TYPE,
+            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+            aggregate_id="future-session",
+            data={
+                "reason": "wall_clock_exceeded",
+                "session_started_at": started.isoformat(),
+                "fired_at": future_fired_at.isoformat(),
+                "elapsed_seconds": int((future_fired_at - started).total_seconds()),
+                "configured_budget_seconds": 10,
+            },
+        )
+    )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(now),
+    )
+
+    decision = await watchdog.check(session_id="future-session", session_started_at=started)
+
+    assert decision is not None
+    assert decision.fired_at == now
     assert len(appender.events) == 2
 
 

@@ -64,6 +64,8 @@ WATCHDOG_STOP_REASON_CODE: str = "watchdog_wall_clock_exceeded"
 (L2-2 follow-up) sets this on the result envelope when a watchdog
 cancel event is observed."""
 
+_SESSION_STARTED_EVENT_TYPE = "orchestrator.session.started"
+
 
 @runtime_checkable
 class _EventAppender(Protocol):
@@ -94,6 +96,19 @@ class _WatchdogEventReader(Protocol):
         event_type: str | None = None,
         limit: int = 50,
         offset: int = 0,
+    ) -> list[BaseEvent]: ...
+
+
+@runtime_checkable
+class _SessionStartReader(Protocol):
+    """Optional durable session-start replay hook."""
+
+    async def replay(
+        self,
+        aggregate_type: str,
+        aggregate_id: str,
+        *,
+        event_types: set[str] | None = None,
     ) -> list[BaseEvent]: ...
 
 
@@ -217,6 +232,10 @@ class Watchdog:
         if session_id in self._fired_sessions:
             return None
         now = _as_utc_datetime(self._now(), field="now")
+        session_started_at = await self._resolve_durable_session_started_at(
+            session_id=session_id,
+            requested_started_at=session_started_at,
+        )
         elapsed_seconds = int((now - session_started_at).total_seconds())
         budget = self._controls.session_wall_clock_seconds
         replayed = await self._replay_existing_decision(
@@ -256,6 +275,7 @@ class Watchdog:
                 persisted_event,
                 session_id=session_id,
                 session_started_at=session_started_at,
+                now=now,
             ):
                 raise ValueError("Watchdog atomic appender returned an invalid cancellation event")
             decision = self._decision_from_event(
@@ -269,6 +289,49 @@ class Watchdog:
             await self._appender.append(event)
         self._fired_sessions.add(session_id)
         return decision
+
+    async def _resolve_durable_session_started_at(
+        self,
+        *,
+        session_id: str,
+        requested_started_at: datetime,
+    ) -> datetime:
+        """Pin the caller's timestamp to the immutable session-start event."""
+        if not isinstance(self._appender, _SessionStartReader):
+            return requested_started_at
+        starts = await self._appender.replay(
+            "session",
+            session_id,
+            event_types={_SESSION_STARTED_EVENT_TYPE},
+        )
+        if not starts:
+            return requested_started_at
+
+        durable_starts: list[datetime] = []
+        for event in starts:
+            if not isinstance(event, BaseEvent):
+                continue
+            if (
+                event.type != _SESSION_STARTED_EVENT_TYPE
+                or event.aggregate_type != "session"
+                or event.aggregate_id != session_id
+            ):
+                continue
+            data = event.data
+            raw_started_at = data.get("start_time") if isinstance(data, dict) else None
+            durable_started_at = _coerce_datetime(raw_started_at)
+            if durable_started_at is None:
+                durable_started_at = _as_utc_datetime(event.timestamp, field="session start")
+            durable_starts.append(durable_started_at)
+
+        if not durable_starts:
+            return requested_started_at
+        if len(set(durable_starts)) != 1:
+            raise ValueError("Watchdog session-start replay returned conflicting timestamps")
+        durable_started_at = durable_starts[0]
+        if durable_started_at != requested_started_at:
+            raise ValueError("Watchdog session_started_at does not match durable session start")
+        return durable_started_at
 
     def _lock_for_session(self, session_id: str) -> asyncio.Lock:
         """Return a lock that serializes only checks for ``session_id``."""
@@ -331,6 +394,7 @@ class Watchdog:
                     event,
                     session_id=session_id,
                     session_started_at=session_started_at,
+                    now=fired_at_default,
                 ):
                     continue
                 self._fired_sessions.add(session_id)
@@ -410,6 +474,7 @@ def _is_valid_cancel_event(
     *,
     session_id: str,
     session_started_at: datetime,
+    now: datetime | None = None,
 ) -> bool:
     """Accept a replay or CAS winner only when it matches the requested session."""
     if not isinstance(event, BaseEvent):
@@ -430,6 +495,7 @@ def _is_valid_cancel_event(
     configured_budget = event.data["configured_budget_seconds"]
     return (
         fired_at >= persisted_started
+        and (now is None or fired_at <= now)
         and int((fired_at - persisted_started).total_seconds()) == elapsed_seconds
         and elapsed_seconds > configured_budget
     )

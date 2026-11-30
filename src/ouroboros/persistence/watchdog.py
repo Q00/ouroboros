@@ -43,13 +43,19 @@ def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
                 "event_type": event.type,
             },
         )
-    if not event.aggregate_id.strip():
+    if not isinstance(event.aggregate_id, str) or not event.aggregate_id.strip():
         raise PersistenceError(
             "Conditional watchdog append requires a non-empty session ID.",
             operation=operation,
             details={"event_id": event.id},
         )
     data = event.data
+    if not isinstance(data, dict):
+        raise PersistenceError(
+            "Conditional watchdog append requires a mapping payload.",
+            operation=operation,
+            details={"event_id": event.id, "received_data_type": type(data).__name__},
+        )
     if data.get("reason") != "wall_clock_exceeded":
         raise PersistenceError(
             "Conditional watchdog append requires the canonical cancellation reason.",

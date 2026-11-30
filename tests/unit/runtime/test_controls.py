@@ -39,6 +39,12 @@ def test_negative_rejected() -> None:
         RuntimeControls(session_wall_clock_seconds=-1)
 
 
+@pytest.mark.parametrize("budget", [True, 1.5, "600", None])
+def test_non_integer_budget_rejected(budget: object) -> None:
+    with pytest.raises(ValueError, match="must be an integer"):
+        RuntimeControls(session_wall_clock_seconds=budget)  # type: ignore[arg-type]
+
+
 def test_load_returns_defaults_when_path_is_none() -> None:
     assert load_runtime_controls(None) == RuntimeControls()
 

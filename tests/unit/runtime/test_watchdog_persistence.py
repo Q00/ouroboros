@@ -60,6 +60,33 @@ async def test_public_watchdog_append_rejects_raw_inputs(event_store: EventStore
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    [
+        BaseEvent.model_construct(
+            type=WATCHDOG_CANCEL_EVENT_TYPE,
+            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+            aggregate_id=None,
+            data={},
+        ),
+        BaseEvent.model_construct(
+            type=WATCHDOG_CANCEL_EVENT_TYPE,
+            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+            aggregate_id="malformed-payload",
+            data=None,
+        ),
+    ],
+)
+async def test_watchdog_cas_rejects_constructed_malformed_events(
+    event_store: EventStore,
+    event: BaseEvent,
+) -> None:
+    """Malformed model-constructed events fail closed at the persistence boundary."""
+    with pytest.raises(PersistenceError, match="(session ID|mapping payload)"):
+        await event_store.append_watchdog_cancel_if_absent(event)
+
+
+@pytest.mark.asyncio
 async def test_watchdog_cancel_cannot_bypass_conditional_append_paths(
     event_store: EventStore,
 ) -> None:
