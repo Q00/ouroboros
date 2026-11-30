@@ -148,6 +148,7 @@ Round 9 added `fuzz_tests/test_round9_security_boundary.py` and mirrored every c
 
 Detailed evidence: `docs/verification/2026-11-30-evolve-r9-security-and-boundary-audit.md`.
 
-After the Round 9 push, Draft PR #3133 points at `a22b606f` and its fresh
-workflow run is pending/queued across the required checks; the advisory
-performance job is skipped. No PR was merged.
+After the Round 9 implementation push, Draft PR #3133 started a fresh
+workflow run pending/queued across the required checks; the advisory
+performance job is skipped. The follow-up status receipt is also pushed on the
+same branch. No PR was merged.
