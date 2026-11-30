@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import os
+import select
 import signal
 import subprocess
 import threading
@@ -66,11 +67,16 @@ def run_bounded_process(
 
     stdout_result: list[tuple[bytes, bool]] = []
     stderr_result: list[tuple[bytes, bool]] = []
+    stop_capture = threading.Event()
     stdout_thread = threading.Thread(
-        target=_capture, args=(process.stdout, stdout_limit, stdout_result), daemon=True
+        target=_capture,
+        args=(process.stdout, stdout_limit, stdout_result, stop_capture),
+        daemon=True,
     )
     stderr_thread = threading.Thread(
-        target=_capture, args=(process.stderr, stderr_limit, stderr_result), daemon=True
+        target=_capture,
+        args=(process.stderr, stderr_limit, stderr_result, stop_capture),
+        daemon=True,
     )
     stdout_thread.start()
     stderr_thread.start()
@@ -85,8 +91,12 @@ def run_bounded_process(
     # an inherited pipe after the direct child has exited. A bounded command
     # must be able to return while that descendant lives.
     capture_deadline = time.monotonic() + _KILL_GRACE_SECONDS
-    stdout, stdout_truncated = _finish_capture(stdout_thread, stdout_result, capture_deadline)
-    stderr, stderr_truncated = _finish_capture(stderr_thread, stderr_result, capture_deadline)
+    stdout, stdout_truncated = _finish_capture(
+        stdout_thread, stdout_result, capture_deadline, stop_capture
+    )
+    stderr, stderr_truncated = _finish_capture(
+        stderr_thread, stderr_result, capture_deadline, stop_capture
+    )
 
     return BoundedProcessResult(
         returncode=_TIMEOUT_RETURN_CODE if timed_out else returncode,
@@ -103,11 +113,27 @@ def _validate_limit(value: int, name: str) -> None:
         raise ValueError(f"{name} must be a non-negative integer")
 
 
-def _drain(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
+def _drain(stream: BinaryIO, limit: int, stop_capture: threading.Event) -> tuple[bytes, bool]:
     retained = bytearray()
     truncated = False
     try:
-        while chunk := stream.read(_READ_CHUNK_BYTES):
+        if os.name != "nt":
+            descriptor = stream.fileno()
+            os.set_blocking(descriptor, False)
+            while not stop_capture.is_set():
+                readable, _, _ = select.select([descriptor], [], [], 0.05)
+                if not readable:
+                    continue
+                chunk = os.read(descriptor, _READ_CHUNK_BYTES)
+                if not chunk:
+                    return bytes(retained), truncated
+                remaining = limit - len(retained)
+                if remaining > 0:
+                    retained.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    truncated = True
+            return bytes(retained), True
+        while not stop_capture.is_set() and (chunk := stream.read(_READ_CHUNK_BYTES)):
             remaining = limit - len(retained)
             if remaining > 0:
                 retained.extend(chunk[:remaining])
@@ -118,18 +144,28 @@ def _drain(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
     return bytes(retained), truncated
 
 
-def _capture(stream: BinaryIO, limit: int, result: list[tuple[bytes, bool]]) -> None:
-    result.append(_drain(stream, limit))
+def _capture(
+    stream: BinaryIO,
+    limit: int,
+    result: list[tuple[bytes, bool]],
+    stop_capture: threading.Event,
+) -> None:
+    result.append(_drain(stream, limit, stop_capture))
 
 
 def _finish_capture(
     thread: threading.Thread,
     result: list[tuple[bytes, bool]],
     deadline: float,
+    stop_capture: threading.Event,
 ) -> tuple[bytes, bool]:
     thread.join(timeout=max(0.0, deadline - time.monotonic()))
-    # If the thread is still blocked, its missing result is reported as
-    # truncated; the daemon drainer can finish when the descendant exits.
+    # A detached descendant can retain a pipe after the direct child exits.
+    # Stop non-blocking drainers at the shared deadline so each command leaves
+    # no long-lived daemon thread behind.
+    if thread.is_alive():
+        stop_capture.set()
+        thread.join(timeout=0.2)
     return result[0] if result else (b"", True)
 
 

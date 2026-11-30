@@ -735,6 +735,10 @@ def _matrix_confines(baseline: dict[str, Any] | None, confined: dict[str, Any] |
     )
 
 
+_PROBE_OUTCOMES = frozenset({"ok", "denied", "unsupported"})
+_PROBE_INSIDE_KEYS = frozenset({"create", "mkdir", "rename", "unlink"})
+
+
 def _valid_probe_report(report: object) -> bool:
     """Accept only the shape emitted by the standalone probe."""
     if not isinstance(report, dict):
@@ -745,12 +749,14 @@ def _valid_probe_report(report: object) -> bool:
     return (
         isinstance(outside, dict)
         and isinstance(inside, dict)
+        and set(inside) == _PROBE_INSIDE_KEYS
         and isinstance(unchanged, bool)
         and all(
-            isinstance(name, str) and isinstance(outcome, str) for name, outcome in outside.items()
+            isinstance(name, str) and isinstance(outcome, str) and outcome in _PROBE_OUTCOMES
+            for name, outcome in outside.items()
         )
         and all(
-            isinstance(name, str) and isinstance(outcome, str) for name, outcome in inside.items()
+            isinstance(outcome, str) and outcome in _PROBE_OUTCOMES for outcome in inside.values()
         )
     )
 

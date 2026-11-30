@@ -59,6 +59,11 @@ class CloudState:
         if type(version) is not int or version != 1:
             raise ValueError("unsupported cloud state version")
         plan = _validate_plan(value.get("plan", []))
+        next_step = value.get("next_step", 0)
+        if isinstance(next_step, bool) or not isinstance(next_step, int) or next_step < 0:
+            raise ValueError("cloud next_step must be a non-negative integer")
+        if next_step > len(plan):
+            raise ValueError("cloud next_step cannot exceed the plan length")
         evidence = value.get("evidence", [])
         seed = value.get("seed", "")
         if not isinstance(seed, str):
@@ -76,11 +81,8 @@ class CloudState:
                 raise ValueError("cloud evidence steps must be non-negative integers")
             if step is not None and step >= len(plan):
                 raise ValueError("cloud evidence step is outside the planned steps")
-        next_step = value.get("next_step", 0)
-        if isinstance(next_step, bool) or not isinstance(next_step, int) or next_step < 0:
-            raise ValueError("cloud next_step must be a non-negative integer")
-        if next_step > len(plan):
-            raise ValueError("cloud next_step cannot exceed the plan length")
+            if step is not None and step >= next_step:
+                raise ValueError("cloud evidence step has not executed")
         active_step = value.get("active_step")
         if active_step is not None:
             if not isinstance(active_step, dict):

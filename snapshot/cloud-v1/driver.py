@@ -92,6 +92,12 @@ class CloudDriver:
         with self.store.lock(timeout_seconds=self._lock_timeout_seconds):
             state = self.store.initialize()
             self._record_git_baseline(state)
+            if state.active_step is not None:
+                index = state.active_step["index"]
+                raise RuntimeError(
+                    f"cloud step {index} has an uncertain outcome; "
+                    "inspect the workspace before replanning"
+                )
             state.plan = list(steps)
             state.next_step = 0
             state.active_step = None
@@ -200,6 +206,8 @@ class CloudDriver:
             state = self.store.load()
             if step is not None and step >= len(state.plan):
                 raise ValueError("cloud evidence step is outside the planned steps")
+            if step is not None and step >= state.next_step:
+                raise ValueError("cloud evidence step has not executed")
             evidence_step = step
             if evidence_step is None and state.next_step > 0:
                 evidence_step = state.next_step - 1

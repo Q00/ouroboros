@@ -134,3 +134,16 @@ The adversarial pass found and fixed four concrete gaps: the fuzz suite failed c
 The Round 8 fuzz suite passed `82 passed in 6.97s` after the fixes. The focused Round 8 suite passed `8 passed in 1.25s`; the performance marker passed `1 passed, 81 deselected in 5.37s`; scoped Ruff format/check, MyPy (`814 source files`), and compileall passed. A broad `uv run pytest -q` run was stopped at 13% after reproducing baseline MCP detached-worker failures in `tests/integration/mcp/test_detached_job_worker.py` (probe process did not exit within 15 seconds; cleanup also reported an uninitialized EventStore). The changed snapshot paths are covered by the complete passing fuzz suite; this limitation is retained in the verification receipt.
 
 The final pre-push live check found all listed checks passing on Draft PR #3133 and PR #3129. PR #3130 had its non-Windows checks passing while its Windows sandbox and Python 3.12 checks were pending. No PR was merged or modified by this audit.
+
+## Round 9 — security, input-validation, tenant-isolation, and fault-injection audit (2026-11-30)
+
+The Round 9 audit found and fixed four concrete gaps in the captured snapshots:
+
+- `CloudDriver.plan()` could silently discard a persisted `active_step` after a process interruption. Replanning now rejects an uncertain step until the caller handles it explicitly.
+- Evidence could be recorded for a future step and later satisfy `verify()`. The driver and persisted-state parser now require evidence to reference an already executed step.
+- Detached descendants holding inherited pipes left daemon capture threads alive. POSIX capture now uses nonblocking readers with a shared deadline stop event; the regression confirms the timeout stays bounded and no `_capture` thread remains.
+- `_matrix_confines()` accepted an empty inside report because `all(empty)` is true. Probe validation now requires the exact inside mutation schema and finite outcome vocabulary, failing closed on partial input.
+
+Round 9 added `fuzz_tests/test_round9_security_boundary.py` and mirrored every cloud/runtime change in both snapshot copies. The complete fuzz suite passed **90 tests in 7.74s**; the performance marker passed **1 test in 0.77s**. Scoped Ruff, full source Ruff, MyPy over 814 files, compileall, mirror parity, diff checks, and the deterministic acceptance command all passed. A broad repository pytest attempt was stopped at 5% after the existing MCP detached-worker probe failures reproduced (`probe process did not exit within 15s`, followed by uninitialized EventStore cleanup errors); no changed snapshot test failed.
+
+Detailed evidence: `docs/verification/2026-11-30-evolve-r9-security-and-boundary-audit.md`.
