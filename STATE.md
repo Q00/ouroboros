@@ -1,6 +1,6 @@
 # Fuzz lab state
 
-- 목표: Q00/ouroboros PR #3129/#3130의 live CI와 captured cloud/runtime snapshot을 Round 6 real-runtime user journey와 failure recovery까지 독립 검증한다.
+- 목표: Q00/ouroboros PR #3129/#3130의 live CI와 captured cloud/runtime snapshot을 Round 8 maintainer-readiness 기준으로 독립 검증한다.
 - 금지선: 모든 편집·테스트·git 작업은 fuzz-lab worktree에서 수행; PR merge 금지; 비밀값 저장 금지; 기존 PR head force-push 금지.
 - 확인된 사실: `origin/main`은 `35ce8911`이며 이 branch는 fuzz-lab artifact와 검증 코드만 추가한다.
 - 확인된 사실: Round 6 시작 전 fuzz suite는 61 passed, scoped Ruff와 compileall이 통과했다. Draft PR #3133의 당시 listed checks는 통과했다.
@@ -12,5 +12,5 @@
 - 확인된 사실: detached descendants retaining inherited pipes stretched an 80ms timeout to about 3 seconds; streaming tar parsing also lacked an early member-count ceiling.
 - 변경: both cloud snapshot copies now use daemon capture threads with one shared capture deadline and stream tar headers with a four-member cap; fuzz_tests has a snapshot import bootstrap and Round 8 parity/regression tests.
 - 검증: Round 8 focused tests 8 passed; complete fuzz suite 82 passed in 6.97s; performance marker 1 passed; Ruff, MyPy, compileall passed. Broad repository pytest was stopped at 13% after baseline MCP detached-worker failures (probe did not exit within 15s; cleanup saw uninitialized EventStore); no final repository-wide summary exists.
-- 확인된 사실: dated audit는 `docs/verification/2026-11-30-evolve-r6-real-runtime-e2e-simulation.md`에 기록했고 aggregate report를 갱신했다.
-- 다음 행동: 전체 repository verification gate를 실행하고, 결과를 기록한 뒤 commit, push, deterministic acceptance gate, Draft PR check를 다시 검증한다.
+- 확인된 사실: dated Round 8 audit는 `docs/verification/2026-11-30-evolve-r8-maintainer-readiness.md`에 기록했고 aggregate report를 갱신했다.
+- 다음 행동: pushed head, deterministic acceptance, and current Draft PR checks를 최종 확인한다.
