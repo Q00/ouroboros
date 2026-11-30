@@ -462,7 +462,14 @@ def test_bundle_import_rejects_patch_that_would_create_a_symlink(tmp_path: Path)
     assert outside.read_text(encoding="utf-8") == "outside\n"
 
 
-@pytest.mark.parametrize("metadata", [b"rename to ", b"copy to "])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        b"rename to ",
+        b"copy to ",
+        b'diff --git "a/\\056ouroboros-cloud/state.json" "b/\\056ouroboros-cloud/state.json" ',
+    ],
+)
 def test_patch_metadata_cannot_target_cloud_state_directory(metadata: bytes) -> None:
     with pytest.raises(ValueError, match="internal state directory"):
         bundle_module._validate_patch_payload(metadata + b".ouroboros-cloud/state.json\n")

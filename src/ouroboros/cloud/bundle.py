@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from hashlib import sha256
 import io
 import json
@@ -468,12 +469,61 @@ def _validate_patch_payload(patch: bytes) -> None:
         b"copy to ",
     )
     for line in patch.splitlines():
-        if line.startswith(path_metadata) and b".ouroboros-cloud" in line:
-            raise ValueError("cloud patch cannot modify its internal state directory")
+        if line.startswith(path_metadata):
+            metadata = line.split(b" ", 1)[1] if b" " in line else b""
+            for token in _patch_path_tokens(metadata):
+                path = _decode_patch_path(token)
+                if path.startswith(("a/", "b/")):
+                    path = path[2:]
+                if path in {"/dev/null", "nul", "NUL"}:
+                    continue
+                if Path(path).is_absolute() or ".." in Path(path).parts:
+                    raise ValueError("cloud patch contains an unsafe path")
+                if path == ".ouroboros-cloud" or path.startswith(".ouroboros-cloud/"):
+                    raise ValueError("cloud patch cannot modify its internal state directory")
         if line.startswith(
             (b"old mode ", b"new mode ", b"new file mode ")
         ) and line.rstrip().endswith(b"120000"):
             raise ValueError("cloud patch cannot create or modify symbolic links")
+
+
+def _patch_path_tokens(metadata: bytes) -> tuple[bytes, ...]:
+    """Split Git path metadata while retaining quoted path escapes."""
+    tokens: list[bytes] = []
+    index = 0
+    while index < len(metadata):
+        while index < len(metadata) and metadata[index] in b" \t":
+            index += 1
+        if index >= len(metadata):
+            break
+        start = index
+        if metadata[index] == ord('"'):
+            index += 1
+            escaped = False
+            while index < len(metadata):
+                char = metadata[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif char == ord("\\"):
+                    escaped = True
+                elif char == ord('"'):
+                    break
+        else:
+            while index < len(metadata) and metadata[index] not in b" \t":
+                index += 1
+        tokens.append(metadata[start:index])
+    return tuple(tokens)
+
+
+def _decode_patch_path(token: bytes) -> str:
+    if not token.startswith(b'"'):
+        return os.fsdecode(token)
+    try:
+        value = ast.literal_eval(token.decode("ascii"))
+    except (UnicodeDecodeError, SyntaxError, ValueError):
+        return os.fsdecode(token)
+    return value if isinstance(value, str) else os.fsdecode(token)
 
 
 def _apply_patch(workspace: Path, patch: bytes) -> None:
