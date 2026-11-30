@@ -81,9 +81,16 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
         # created or replaced the target between archive validation and lock.
         if target.is_symlink():
             raise ValueError("cloud import directory must not be a symlink")
+        patch_already_applied = False
         if patch:
             _check_patch_base(destination, state)
-            _check_patch(destination, patch)
+            try:
+                _check_patch(destination, patch)
+            except ValueError as forward_error:
+                if _check_patch_applied(destination, patch):
+                    patch_already_applied = True
+                else:
+                    raise forward_error
 
         _validate_import_targets(destination)
         targets = {
@@ -93,7 +100,7 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
         previous = {path: _existing_file(path) for path in targets}
         patch_applied = False
         try:
-            if patch:
+            if patch and not patch_already_applied:
                 _apply_patch(destination, patch)
                 patch_applied = True
             target.mkdir(parents=True, exist_ok=True)
@@ -402,10 +409,27 @@ def _check_patch_base(workspace: Path, state: CloudState) -> None:
 
 
 def _check_patch(workspace: Path, patch: bytes) -> None:
+    _check_patch_direction(workspace, patch, reverse=False)
+
+
+def _check_patch_applied(workspace: Path, patch: bytes) -> bool:
+    """Return whether a previously interrupted import already applied patch."""
+    try:
+        _check_patch_direction(workspace, patch, reverse=True)
+    except ValueError:
+        return False
+    return True
+
+
+def _check_patch_direction(workspace: Path, patch: bytes, *, reverse: bool) -> None:
     _validate_patch_payload(patch)
+    command = ["git", "apply", "--check", "--whitespace=nowarn"]
+    if reverse:
+        command.append("--reverse")
+    command.append("-")
     try:
         result = subprocess.run(
-            ["git", "apply", "--check", "--whitespace=nowarn", "-"],
+            command,
             cwd=workspace,
             input=patch,
             capture_output=True,

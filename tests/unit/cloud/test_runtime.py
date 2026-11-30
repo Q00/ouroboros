@@ -323,6 +323,48 @@ def test_bundle_patch_roundtrip_applies_on_recorded_git_base(tmp_path: Path) -> 
     assert (local / "result.txt").read_text(encoding="utf-8") == "cloud result\n"
 
 
+def test_bundle_patch_import_is_idempotent_after_a_committed_patch(tmp_path: Path) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    _git_repo(cloud)
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
+    CloudDriver(cloud).init("patch")
+    (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "patch.tar.gz")
+
+    import_bundle(bundle, local)
+    import_bundle(bundle, local)
+
+    assert (local / "result.txt").read_text(encoding="utf-8") == "cloud result\n"
+    assert CloudStateStore(local).load().seed == "patch"
+
+
+def test_bundle_import_recovers_when_patch_was_applied_before_a_crash(
+    tmp_path: Path,
+) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    _git_repo(cloud)
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
+    CloudDriver(cloud).init("patch")
+    (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "patch.tar.gz")
+
+    with tarfile.open(bundle, "r:gz") as archive:
+        member = archive.extractfile(".ouroboros-cloud/execution.patch")
+        assert member is not None
+        bundle_module._apply_patch(local, member.read())
+
+    import_bundle(bundle, local)
+
+    assert (local / "result.txt").read_text(encoding="utf-8") == "cloud result\n"
+    assert CloudStateStore(local).load().seed == "patch"
+
+
 def test_replanning_refreshes_the_git_patch_base(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     _git_repo(workspace)
@@ -543,11 +585,34 @@ def test_interrupted_step_is_not_replayed_and_can_be_recovered(
 
     recovered = restarted.recover(returncode=0, stdout="observed")
     assert recovered.index == 0
+    retried = restarted.recover(returncode=0, stdout="observed")
+    assert retried == recovered
     with pytest.raises(ValueError, match="no interrupted step"):
         restarted.recover(returncode=0)
     restarted.record_evidence("command", "observed")
     assert restarted.verify()
     assert (tmp_path / "side-effect.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_recovery_does_not_match_an_ordinary_completed_checkpoint(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    driver.next()
+
+    with pytest.raises(ValueError, match="no interrupted step"):
+        driver.recover(returncode=0)
+
+
+def test_recovery_rejects_inconsistent_completed_checkpoints(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true", "true"])
+    state = driver.state
+    state.next_step = 1
+    state.in_flight = {"index": 1, "command": "true"}
+    driver.store.save(state)
+
+    with pytest.raises(ValueError, match="invalid completed checkpoints"):
+        driver.recover(returncode=0)
 
 
 def test_launch_failure_preserves_recovery_intent_across_restart(

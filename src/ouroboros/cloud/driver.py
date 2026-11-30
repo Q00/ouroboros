@@ -212,12 +212,41 @@ class CloudDriver:
         with self.store.lock():
             state = self.store.load()
             if state.in_flight is None:
+                for checkpoint in reversed(state.checkpoints):
+                    if _checkpoint_matches_recovery(
+                        checkpoint,
+                        returncode=returncode,
+                        stdout=stdout,
+                        stderr=stderr,
+                    ):
+                        return StepResult(
+                            checkpoint["index"],
+                            checkpoint["command"],
+                            checkpoint["returncode"],
+                            checkpoint["stdout"],
+                            checkpoint["stderr"],
+                        )
                 raise ValueError("cloud state has no interrupted step to recover")
             index = state.in_flight["index"]
             command = state.in_flight["command"]
+            if len(state.checkpoints) != index:
+                raise ValueError(
+                    "cloud state has invalid completed checkpoints: "
+                    f"expected {index}, found {len(state.checkpoints)}"
+                )
+            checkpoint_errors = [
+                position for position in _checkpoint_errors(state) if position != index
+            ]
+            if checkpoint_errors:
+                raise ValueError(
+                    "cloud state has invalid completed checkpoints: "
+                    + ", ".join(str(position) for position in checkpoint_errors)
+                )
             result = StepResult(index, command, returncode, stdout, stderr)
             state.next_step = index + 1
-            state.checkpoints.append({**result.to_dict(), "next_step": state.next_step})
+            state.checkpoints.append(
+                {**result.to_dict(), "next_step": state.next_step, "recovered": True}
+            )
             state.in_flight = None
             self.store.save(state)
             return result
@@ -373,6 +402,18 @@ def _output_exceeds_limit(value: str | bytes | None) -> bool:
     if isinstance(value, bytes):
         return len(value) > MAX_OUTPUT_BYTES
     return len(value.encode("utf-8")) > MAX_OUTPUT_BYTES
+
+
+def _checkpoint_matches_recovery(
+    checkpoint: dict[str, Any], *, returncode: int, stdout: str, stderr: str
+) -> bool:
+    """Recognize a retry after recovery was durably committed."""
+    return (
+        checkpoint.get("recovered") is True
+        and checkpoint.get("returncode") == returncode
+        and checkpoint.get("stdout") == stdout
+        and checkpoint.get("stderr") == stderr
+    )
 
 
 def _run_host_turn(
