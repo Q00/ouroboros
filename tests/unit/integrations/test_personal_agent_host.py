@@ -304,6 +304,42 @@ async def test_json_store_reserves_start_before_two_adapters_can_call_tool(
 
 
 @pytest.mark.asyncio
+async def test_explicit_start_rejection_releases_the_reservation_for_retry(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        if calls == 1:
+            return {
+                "isError": True,
+                "content": [{"type": "text", "text": "temporary rejection"}],
+            }
+        return {
+            "meta": {
+                "job_id": "job-retry",
+                "auto_session_id": "auto-retry",
+                "runtime_backend": "host",
+                "status": "queued",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    with pytest.raises(HostAdapterError, match="temporary rejection"):
+        await adapter.start("/ouroboros retry this request", host_session_id="retry")
+
+    receipt = await adapter.start("/ouroboros retry this request", host_session_id="retry")
+
+    assert receipt is not None
+    assert receipt.job_id == "job-retry"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
 async def test_start_supports_a_legacy_receipt_store_without_atomic_claim() -> None:
     class LegacyReceiptStore:
         def __init__(self) -> None:

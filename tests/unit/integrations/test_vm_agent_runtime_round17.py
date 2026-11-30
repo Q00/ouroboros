@@ -15,6 +15,7 @@ from ouroboros.integrations.personal_agent_host import (
     parse_explicit_invocation,
 )
 from ouroboros.integrations.vm_agent_runtime import (
+    VMPathError,
     VMPersonalAgentRuntime,
     VMRuntimeError,
     VMTransportDisconnected,
@@ -66,6 +67,37 @@ def test_artifact_hash_uses_the_verified_relative_path_for_case_variant_spelling
 
     assert size == len("inside")
     assert digest == hashlib.sha256(b"inside").hexdigest()
+
+
+def test_artifact_hash_rejects_workspace_replacement_before_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.open not in os.supports_dir_fd:
+        pytest.skip("directory-relative opens are unavailable")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "result.txt"
+    target.write_text("inside", encoding="utf-8")
+    original = tmp_path / "original-workspace"
+    real_stat = os.stat
+    expected_stat = real_stat(workspace, follow_symlinks=False)
+    swapped = False
+
+    def racing_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal swapped
+        if Path(path) == workspace and not swapped:
+            workspace.rename(original)
+            workspace.mkdir()
+            (workspace / "result.txt").write_text("outside", encoding="utf-8")
+            swapped = True
+            return expected_stat
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", racing_stat)
+    with pytest.raises(VMPathError, match="changed during access"):
+        _hash_file(target, 1024, workspace_root=workspace)
 
 
 @pytest.mark.asyncio

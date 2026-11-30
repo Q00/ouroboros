@@ -373,6 +373,26 @@ async def test_mcp_transport_uses_a_generic_public_command_surface(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_mcp_transport_maps_host_artifacts_to_vm_paths(tmp_path: Path) -> None:
+    artifact = tmp_path / "result.json"
+    artifact.write_text('{"ok": true}', encoding="utf-8")
+    target = RecordingMCP()
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(target),
+        workspace=VMWorkspaceMapper(tmp_path, "/cloud/workspace"),
+    )
+
+    await runtime.execute_command(
+        "pytest -q",
+        dispatch_id="artifact-dispatch",
+        session_id="artifact-session",
+        artifact_paths=(str(artifact),),
+    )
+
+    assert target.calls[0][1]["artifact_paths"] == ["/cloud/workspace/result.json"]
+
+
+@pytest.mark.asyncio
 async def test_mcp_transport_unwraps_internal_result_envelopes(tmp_path: Path) -> None:
     class ResultMCP:
         async def call_tool(self, _name: str, _arguments: dict[str, Any]) -> Result[Any, str]:
@@ -1033,6 +1053,8 @@ async def test_timeout_without_execution_id_is_recovery_required_and_not_replaye
     )
 
     assert timed_out.status == "timed_out"
+    assert timed_out.recovery_required is True
+    assert "recovery required" in (timed_out.error or "")
     assert recovered.status == "recovery_required"
     assert "refusing to replay" in (recovered.error or "")
 

@@ -305,6 +305,7 @@ class VMExecutionRequest:
     timeout_seconds: float = 300.0
     idempotency_key: str | None = None
     artifact_paths: tuple[str, ...] = ()
+    vm_artifact_paths: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -342,6 +343,18 @@ class VMExecutionRequest:
                 raise VMRuntimeError("artifact_paths must contain non-empty text paths")
             if "\x00" in path:
                 raise VMRuntimeError("artifact_paths must not contain NUL bytes")
+        if self.vm_artifact_paths is not None:
+            if isinstance(self.vm_artifact_paths, (str, bytes)) or not isinstance(
+                self.vm_artifact_paths, Iterable
+            ):
+                raise VMRuntimeError("vm_artifact_paths must be an iterable of text paths")
+            vm_paths = tuple(self.vm_artifact_paths)
+            object.__setattr__(self, "vm_artifact_paths", vm_paths)
+            for path in vm_paths:
+                if not isinstance(path, str) or not path.strip():
+                    raise VMRuntimeError("vm_artifact_paths must contain non-empty text paths")
+                if "\x00" in path:
+                    raise VMRuntimeError("vm_artifact_paths must not contain NUL bytes")
 
     @property
     def correlation_key(self) -> str:
@@ -791,6 +804,11 @@ class MCPVMTransport:
     cancel_tool: str = "vm.cancel"
 
     async def execute(self, request: VMExecutionRequest) -> Any:
+        artifact_paths = (
+            request.artifact_paths
+            if request.vm_artifact_paths is None
+            else request.vm_artifact_paths
+        )
         return await self._call(
             self.execute_tool,
             {
@@ -801,7 +819,7 @@ class MCPVMTransport:
                 "idempotency_key": request.correlation_key,
                 "dispatch_id": request.dispatch_id,
                 "session_id": request.session_id,
-                "artifact_paths": list(request.artifact_paths),
+                "artifact_paths": list(artifact_paths),
             },
         )
 
@@ -1212,8 +1230,12 @@ class VMPersonalAgentRuntime:
             receipt,
             status="timed_out",
             execution_id=execution_id,
-            error=f"{detail}{cleanup_error or ''}",
-            recovery_required=execution_id is not None,
+            error=(
+                f"{detail}{cleanup_error or ''}"
+                if execution_id is not None
+                else f"{detail}; remote execution identity is unknown; recovery required"
+            ),
+            recovery_required=True,
             finished_at=_now(),
         )
         self.receipt_store.put(updated)
@@ -1223,12 +1245,15 @@ class VMPersonalAgentRuntime:
         host_workspace = request.host_workspace or str(self.workspace.host_root)
         resolved_workspace = self.workspace._resolve_host_path(host_workspace)
         vm_workspace = self.workspace.map_host_path(resolved_workspace)
-        for artifact in request.artifact_paths:
-            self.workspace.resolve_artifact_path(artifact)
+        vm_artifact_paths = tuple(
+            self.workspace.map_host_path(self.workspace.resolve_artifact_path(path))
+            for path in request.artifact_paths
+        )
         return replace(
             request,
             host_workspace=str(resolved_workspace),
             vm_workspace=vm_workspace,
+            vm_artifact_paths=vm_artifact_paths,
         )
 
     def _receipt_from_response(
@@ -1608,7 +1633,15 @@ def _hash_file_beneath(
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory = getattr(os, "O_DIRECTORY", 0)
-    root_fd = os.open(workspace_root, os.O_RDONLY | directory | nofollow)
+    try:
+        expected_root = os.stat(workspace_root, follow_symlinks=False)
+        root_fd = os.open(workspace_root, os.O_RDONLY | directory | nofollow)
+        actual_root = os.fstat(root_fd)
+    except OSError as exc:
+        raise VMPathError(f"artifact workspace cannot be opened: {workspace_root}") from exc
+    if (actual_root.st_dev, actual_root.st_ino) != (expected_root.st_dev, expected_root.st_ino):
+        os.close(root_fd)
+        raise VMPathError(f"artifact workspace changed during access: {workspace_root}")
     parent_fd = root_fd
     opened_parents: list[int] = []
     try:

@@ -330,6 +330,9 @@ class HostReceiptStore(Protocol):
     def finalize_start(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Publish the receipt for a previously reserved start key."""
 
+    def abort_start(self, key: str) -> None:
+        """Release a reservation when the host explicitly rejected the start."""
+
 
 class MemoryHostReceiptStore:
     """Small in-memory store for hosts that do not need process restart recovery."""
@@ -367,6 +370,10 @@ class MemoryHostReceiptStore:
             return existing
         self._receipts[key] = receipt
         return receipt
+
+    def abort_start(self, key: str) -> None:
+        if isinstance(self._receipts.get(key), HostStartReservation):
+            del self._receipts[key]
 
 
 class JsonHostReceiptStore:
@@ -452,8 +459,21 @@ class JsonHostReceiptStore:
 
     def finalize_start(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Replace the reservation with the first durable start receipt."""
+        existing = self._read_record(key)
+        if isinstance(existing, HostExecutionReceipt):
+            return existing
+        if not isinstance(existing, HostStartReservation):
+            raise HostAdapterError(f"host start reservation disappeared for {key!r}")
         self.put(key, receipt)
-        return receipt
+        return self.get(key) or receipt
+
+    def abort_start(self, key: str) -> None:
+        path = self._path(key)
+        try:
+            if isinstance(self._read_record(key), HostStartReservation):
+                path.unlink()
+        except FileNotFoundError:
+            return
 
     def _read_record(self, key: str) -> HostExecutionReceipt | HostStartReservation | None:
         path = self._path(key)
@@ -856,7 +876,14 @@ class PersonalAgentHostAdapter:
                     persisted = await self._wait_for_start_receipt(key, state)
                     self._start_receipts[key] = persisted
                     return persisted
-                response = await self._call(START_AUTO_TOOL, arguments)
+                try:
+                    response = await self._call(START_AUTO_TOOL, arguments)
+                except HostAdapterError as exc:
+                    if exc.response is not None:
+                        abort = getattr(self.receipt_store, "abort_start", None)
+                        if callable(abort):
+                            abort(key)
+                    raise
                 payload = response.payload
                 runtime_backend = payload.get("runtime_backend")
                 if (
