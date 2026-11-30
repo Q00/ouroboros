@@ -30,7 +30,10 @@ def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
             operation=operation,
             details={"received_type": type(event).__name__},
         )
-    if event.aggregate_type != _WATCHDOG_AGGREGATE_TYPE or event.type != _WATCHDOG_CANCEL_EVENT_TYPE:
+    if (
+        event.aggregate_type != _WATCHDOG_AGGREGATE_TYPE
+        or event.type != _WATCHDOG_CANCEL_EVENT_TYPE
+    ):
         raise PersistenceError(
             "Conditional watchdog append requires a runtime watchdog cancel event.",
             operation=operation,
