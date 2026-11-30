@@ -932,6 +932,7 @@ class JobManager:
                             self._append_progress_accounting_failed_event(
                                 job_id,
                                 progress_blocker,
+                                event_id=f"mcp-job-progress-accounting-failed-{job_id}",
                             )
                         )
                     except Exception:
@@ -1233,22 +1234,22 @@ class JobManager:
             snapshot = await self.get_snapshot(job_id)
             if snapshot.is_terminal or snapshot.status == JobStatus.CANCEL_REQUESTED:
                 return False
-        await self._append_event(
-            "mcp.job.failed",
-            job_id,
-            {
-                "status": JobStatus.FAILED.value,
-                "message": "Job failed: workflow progress accounting stalled",
-                "error": blocker,
-                "result_text": blocker,
-                "result_meta": {
-                    "failed_from_progress_accounting_stall": True,
-                    **dict(result_meta or {}),
-                },
-                "is_error": True,
+        data = {
+            "status": JobStatus.FAILED.value,
+            "message": "Job failed: workflow progress accounting stalled",
+            "error": blocker,
+            "result_text": blocker,
+            "result_meta": {
+                "failed_from_progress_accounting_stall": True,
+                **dict(result_meta or {}),
             },
-            event_id=event_id,
-        )
+            "is_error": True,
+        }
+        try:
+            await self._append_event("mcp.job.failed", job_id, data, event_id=event_id)
+        except Exception:
+            await asyncio.sleep(_TERMINAL_APPEND_RETRY_DELAY_SECONDS)
+            await self._append_event("mcp.job.failed", job_id, data, event_id=event_id)
         return True
 
     async def _append_linked_execution_failed_event(
