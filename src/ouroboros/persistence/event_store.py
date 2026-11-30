@@ -1609,6 +1609,22 @@ class EventStore:
                 operation="append_batch",
             )
 
+        if events is None or isinstance(events, (str, bytes, bytearray, Mapping)):
+            raise PersistenceError(
+                "append_batch requires an iterable of BaseEvent instances.",
+                operation="append_batch",
+            )
+        try:
+            # Validate and insert the same snapshot.  Reusing a caller-provided
+            # one-shot iterable after validation would otherwise silently append
+            # zero events after the validation pass consumed it.
+            events = list(events)
+        except TypeError as exc:
+            raise PersistenceError(
+                "append_batch requires an iterable of BaseEvent instances.",
+                operation="append_batch",
+            ) from exc
+
         if not events:
             return  # Nothing to do
         invalid_events = [

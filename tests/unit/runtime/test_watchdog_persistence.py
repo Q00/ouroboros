@@ -60,6 +60,34 @@ async def test_public_watchdog_append_rejects_raw_inputs(event_store: EventStore
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [None, {}, {"type": "raw.event"}])
+async def test_append_batch_rejects_non_batch_inputs(
+    event_store: EventStore,
+    batch: object,
+) -> None:
+    """Scalar and mapping inputs cannot cross the batch persistence boundary."""
+    with pytest.raises(PersistenceError, match="iterable of BaseEvent"):
+        await event_store.append_batch(batch)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_append_batch_materializes_one_shot_iterables(
+    event_store: EventStore,
+) -> None:
+    """Validation must not consume a generator before the insert transaction."""
+    event = BaseEvent(
+        type="runtime.batch.input-tested",
+        aggregate_type="runtime_test",
+        aggregate_id="one-shot-batch",
+    )
+
+    await event_store.append_batch(event_item for event_item in (event,))
+
+    stored = await event_store.replay("runtime_test", "one-shot-batch")
+    assert [item.id for item in stored] == [event.id]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "event",
     [
