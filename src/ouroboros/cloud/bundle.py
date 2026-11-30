@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from ouroboros.cloud.state import CloudState, CloudStateStore
+from ouroboros.cloud.state import CloudState, CloudStateStore, _reject_nonstandard_json
 from ouroboros.runtime.child_env import build_child_env
 
 _MAX_MEMBER_SIZE = 2 * 1024 * 1024
@@ -311,7 +311,7 @@ def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:
 
 def _decode_state(payload: bytes) -> CloudState:
     try:
-        value = json.loads(payload.decode("utf-8"))
+        value = json.loads(payload.decode("utf-8"), parse_constant=_reject_nonstandard_json)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("cloud checkpoint is corrupted") from exc
     if not isinstance(value, dict):
@@ -328,7 +328,7 @@ def _decode_manifest(payload: bytes | None) -> dict[str, object]:
         # importable, but cannot carry a patch and receive no checksum claim.
         return {}
     try:
-        value = json.loads(payload.decode("utf-8"))
+        value = json.loads(payload.decode("utf-8"), parse_constant=_reject_nonstandard_json)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("cloud bundle manifest is corrupted") from exc
     if not isinstance(value, dict) or value.get("format") != 2:

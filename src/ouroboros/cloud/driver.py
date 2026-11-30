@@ -7,7 +7,9 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import threading
 from typing import Any
 
 from ouroboros.cloud.limits import (
@@ -167,18 +169,21 @@ class CloudDriver:
                 post_build=_force_noninteractive_git,
             )
             try:
-                completed = subprocess.run(
-                    ["/bin/sh", "-c", command],
+                returncode, raw_stdout, raw_stderr, timed_out = _run_host_turn(
+                    command,
                     cwd=self.store.workspace,
                     env=child_env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
                     timeout=self.step_timeout,
                 )
                 returncode, stdout, stderr = _normalize_step_result(
-                    completed.returncode, completed.stdout, completed.stderr
+                    returncode, raw_stdout, raw_stderr
                 )
+                if timed_out:
+                    returncode = _TIMEOUT_RETURN_CODE
+                    stderr = _append_failure(
+                        stderr,
+                        f"cloud step exceeded the {self.step_timeout:g}-second timeout",
+                    )
             except subprocess.TimeoutExpired as exc:
                 stdout = _bounded_text(_timeout_output(exc.stdout))
                 stderr = _bounded_text(_timeout_output(exc.stderr))
@@ -358,13 +363,97 @@ def _normalize_step_result(
     """Apply the same bounded-output contract to execution and recovery paths."""
     bounded_stdout = _bounded_text(stdout)
     bounded_stderr = _bounded_text(stderr)
-    if bounded_stdout != stdout or bounded_stderr != stderr:
+    if _output_exceeds_limit(stdout) or _output_exceeds_limit(stderr):
         bounded_stderr = _append_failure(
             bounded_stderr,
             f"cloud step output exceeded the {MAX_OUTPUT_BYTES}-byte resource ceiling",
         )
         return _OUTPUT_LIMIT_RETURN_CODE, bounded_stdout, bounded_stderr
     return returncode, bounded_stdout, bounded_stderr
+
+
+def _output_exceeds_limit(value: str | bytes | None) -> bool:
+    """Detect truncation without confusing equivalent bytes and text values."""
+    if value is None:
+        return False
+    if isinstance(value, bytes):
+        return len(value) > MAX_OUTPUT_BYTES
+    return len(value.encode("utf-8")) > MAX_OUTPUT_BYTES
+
+
+def _run_host_turn(
+    command: str,
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout: float | None,
+) -> tuple[int, bytes, bytes, bool]:
+    """Run one host turn with bounded capture and descendant cleanup.
+
+    ``subprocess.run(capture_output=True)`` buffers an untrusted command's
+    complete output before the cloud limit can truncate it.  Dedicated reader
+    threads retain only one output limit plus one sentinel byte while draining
+    the pipes, so a noisy command cannot deadlock the child or grow memory
+    without bound.  A new POSIX session lets a timeout terminate descendants
+    before the checkpoint is committed.
+    """
+    popen_options: dict[str, Any] = {
+        "cwd": cwd,
+        "env": dict(env),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": False,
+    }
+    if os.name == "nt":  # pragma: no cover - exercised by the Windows CI job
+        popen_options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_options["start_new_session"] = True
+    process = subprocess.Popen(["/bin/sh", "-c", command], **popen_options)
+    assert process.stdout is not None
+    assert process.stderr is not None
+    output: list[bytes] = [b"", b""]
+    stdout_reader = threading.Thread(
+        target=_read_bounded_pipe, args=(process.stdout, output, 0), daemon=True
+    )
+    stderr_reader = threading.Thread(
+        target=_read_bounded_pipe, args=(process.stderr, output, 1), daemon=True
+    )
+    stdout_reader.start()
+    stderr_reader.start()
+    timed_out = False
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_host_turn(process)
+        process.wait()
+    stdout_reader.join()
+    stderr_reader.join()
+    return process.returncode, output[0], output[1], timed_out
+
+
+def _read_bounded_pipe(stream: Any, output: list[bytes], index: int) -> None:
+    chunks = bytearray()
+    while True:
+        chunk = stream.read(8192)
+        if not chunk:
+            break
+        if len(chunks) <= MAX_OUTPUT_BYTES:
+            chunks.extend(chunk[: MAX_OUTPUT_BYTES + 1 - len(chunks)])
+    output[index] = bytes(chunks)
+
+
+def _terminate_host_turn(process: subprocess.Popen[bytes]) -> None:
+    try:
+        if os.name == "nt":  # pragma: no cover - exercised by the Windows CI job
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
 
 
 def _checkpoint_errors(state: CloudState) -> list[int]:

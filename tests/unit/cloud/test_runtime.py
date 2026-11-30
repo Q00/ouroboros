@@ -472,8 +472,9 @@ def test_completed_step_is_restart_idempotent(tmp_path: Path) -> None:
     driver.plan(["printf x >> side-effect.txt"])
     assert driver.next() is not None
 
-    restarted = CloudDriver(tmp_path)
-    assert restarted.next() is None
+    for _ in range(3):
+        restarted = CloudDriver(tmp_path)
+        assert restarted.next() is None
     assert (tmp_path / "side-effect.txt").read_text(encoding="utf-8") == "x"
 
 
@@ -487,7 +488,7 @@ def test_interrupted_step_is_not_replayed_and_can_be_recovered(
         (tmp_path / "side-effect.txt").write_text("x", encoding="utf-8")
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(driver_module.subprocess, "run", crash_after_side_effect)
+    monkeypatch.setattr(driver_module, "_run_host_turn", crash_after_side_effect)
     with pytest.raises(KeyboardInterrupt):
         driver.next()
 
@@ -498,9 +499,52 @@ def test_interrupted_step_is_not_replayed_and_can_be_recovered(
 
     recovered = restarted.recover(returncode=0, stdout="observed")
     assert recovered.index == 0
+    with pytest.raises(ValueError, match="no interrupted step"):
+        restarted.recover(returncode=0)
     restarted.record_evidence("command", "observed")
     assert restarted.verify()
     assert (tmp_path / "side-effect.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_launch_failure_preserves_recovery_intent_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["printf x >> side-effect.txt"])
+
+    def fail_to_launch(*_args: object, **_kwargs: object) -> object:
+        raise OSError("host shell unavailable")
+
+    monkeypatch.setattr(driver_module, "_run_host_turn", fail_to_launch)
+    with pytest.raises(OSError, match="host shell unavailable"):
+        driver.next()
+
+    restarted = CloudDriver(tmp_path)
+    assert restarted.state.in_flight == {"index": 0, "command": "printf x >> side-effect.txt"}
+    restarted.recover(returncode=1, stderr="launch failed")
+    assert CloudDriver(tmp_path).next() is None
+    assert not (tmp_path / "side-effect.txt").exists()
+
+
+def test_host_turn_accepts_empty_and_exact_limit_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true", "true"])
+    results = iter(
+        [
+            (0, b"", b"", False),
+            (0, b"x" * MAX_OUTPUT_BYTES, b"", False),
+        ]
+    )
+    monkeypatch.setattr(driver_module, "_run_host_turn", lambda *_args, **_kwargs: next(results))
+
+    empty = driver.next()
+    exact = driver.next()
+
+    assert empty is not None and empty.returncode == 0
+    assert exact is not None and exact.returncode == 0
+    assert len(exact.stdout.encode("utf-8")) == MAX_OUTPUT_BYTES
 
 
 def test_recovery_applies_the_same_output_ceiling_as_execution(tmp_path: Path) -> None:
@@ -534,7 +578,7 @@ def test_recovery_preserves_exactly_once_cursor_across_each_step(
             stream.write(str(crash_index))
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(driver_module.subprocess, "run", crash_after_side_effect)
+    monkeypatch.setattr(driver_module, "_run_host_turn", crash_after_side_effect)
     with pytest.raises(KeyboardInterrupt):
         driver.next()
     monkeypatch.undo()
@@ -879,12 +923,11 @@ def test_step_output_is_bounded_and_verification_fails(tmp_path: Path, monkeypat
     driver = CloudDriver(tmp_path)
     driver.plan(["true"])
 
-    class Completed:
-        returncode = 0
-        stdout = "x" * (MAX_OUTPUT_BYTES + 1)
-        stderr = ""
-
-    monkeypatch.setattr(driver_module.subprocess, "run", lambda *_args, **_kwargs: Completed())
+    monkeypatch.setattr(
+        driver_module,
+        "_run_host_turn",
+        lambda *_args, **_kwargs: (0, b"x" * (MAX_OUTPUT_BYTES + 1), b"", False),
+    )
     result = driver.next()
 
     assert result is not None
@@ -902,7 +945,7 @@ def test_step_timeout_is_recorded_as_a_failed_checkpoint(tmp_path: Path, monkeyp
     def timed_out(*_args, **_kwargs):
         raise subprocess.TimeoutExpired("/bin/sh", 0.01, output="partial", stderr="waiting")
 
-    monkeypatch.setattr(driver_module.subprocess, "run", timed_out)
+    monkeypatch.setattr(driver_module, "_run_host_turn", timed_out)
     result = driver.next()
 
     assert result is not None

@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 from ouroboros.cloud.limits import (
     DEFAULT_LOCK_TIMEOUT_SECONDS,
@@ -260,7 +260,7 @@ class CloudStateStore:
                 f"cloud state file exceeds the {MAX_STATE_BYTES}-byte resource ceiling"
             )
         try:
-            value = json.loads(payload.decode("utf-8"))
+            value = json.loads(payload.decode("utf-8"), parse_constant=_reject_nonstandard_json)
         except UnicodeDecodeError as exc:
             raise ValueError("cloud state must be UTF-8 JSON") from exc
         if not isinstance(value, dict):
@@ -297,6 +297,10 @@ class CloudStateStore:
 def _check_text_size(value: str, limit: int, name: str) -> None:
     if len(value.encode("utf-8")) > limit:
         raise ValueError(f"{name} exceeds the {limit}-byte resource ceiling")
+
+
+def _reject_nonstandard_json(value: str) -> NoReturn:
+    raise ValueError(f"cloud state contains non-standard JSON number: {value}")
 
 
 def _check_json_size(value: object, limit: int, name: str) -> None:

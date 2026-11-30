@@ -436,4 +436,53 @@ inside the declared cloud-runtime boundary:
   cloud-selected acceptance suite remained green.
 
 The working tree was checked for the scratch-root `STATUS.md`,
-machine-specific absolute paths, and stale running-state wording. None remain.
+machine-specific absolute paths, and stale process-state wording. None remain.
+
+## Round 11 — crash, disconnect, restart, and adversarial property audit
+
+The adversarial review of `origin/main...HEAD` and the open Draft PR checks
+found four concrete gaps at the host-turn boundary:
+
+1. **Normal byte output was falsely classified as oversized.** The new
+   streaming runner returns bytes, while the normalizer returns text. Comparing
+   those values directly made even an empty successful command receive return
+   code `125`, which caused 17 cloud regressions. The normalizer now checks the
+   encoded size of the original value and preserves empty output and output at
+   exactly the configured ceiling.
+2. **Crash tests exercised a removed subprocess hook.** The runner moved from
+   `subprocess.run` to Popen plus reader threads, but interruption tests still
+   patched the old call and therefore did not prove the durable in-flight
+   intent. The tests now interrupt the runner seam directly after recording a
+   side effect and cover a launch-level OSError as well.
+3. **Restart coverage stopped after one fresh driver.** A completed step was
+   proven only across one restart. The regression now creates three fresh
+   drivers and confirms every subsequent `next()` is a no-op, while the
+   interrupted path rejects a second recovery acknowledgement and never
+   replays the side effect.
+4. **The most recent PR check had an unrelated Windows timeout failure.** The
+   completed remote run reported
+   `test_the_callers_timeout_path_leaves_nothing_behind` in the existing
+   Windows execution-sandbox suite; it did not touch `ouroboros.cloud`. The
+   local Windows-targeted selection on this host completed with 58 passed and
+   40 skipped. A fresh remote run after this commit is required to distinguish
+   that pre-existing platform failure from this cloud change.
+
+### Round 11 empirical evidence
+
+- `uv run pytest tests/unit/cloud tests/unit/cli/test_cli_telemetry.py -q` —
+  **75 passed**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main && uv run
+  pytest tests/ -k 'cloud' -q` — **80 passed, 8 skipped**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK**.
+- `uv run mypy src/ouroboros` — **OK**.
+- `uv run pytest tests/unit/runtime/test_exec_sandbox.py
+  tests/unit/runtime/test_exec_sandbox_windows.py -n 0 -q` — **58 passed,
+  40 skipped** on the current host.
+- The new tests cover empty and exact-ceiling byte output, launch failure with
+  restart recovery, three repeated fresh-process no-op restarts, and duplicate
+  recovery acknowledgement rejection.
+
+The full repository pytest run was started for independent audit coverage. Its
+final result is recorded in the PR description and must not be represented as
+cloud-suite evidence unless the process completes successfully.
