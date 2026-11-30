@@ -116,10 +116,14 @@ def test_workspace_mapping_accepts_case_variant_existing_path_on_casefolding_fs(
     workspace = tmp_path / "CaseRoot"
     payload = workspace / "Payload"
     payload.mkdir(parents=True)
+
+    def samefile(left: str | Path, right: str | Path) -> bool:
+        return Path(left).as_posix().casefold() == Path(right).as_posix().casefold()
+
     monkeypatch.setattr(
         runtime_module.os.path,
         "samefile",
-        lambda left, right: Path(left).as_posix().casefold() == Path(right).as_posix().casefold(),
+        samefile,
     )
     mapper = VMWorkspaceMapper(workspace, "/workspace")
 
@@ -134,47 +138,23 @@ def test_workspace_mapping_accepts_case_variant_existing_path_on_casefolding_fs(
     )
 
 
-def test_workspace_mapping_detects_casefolding_from_parent_for_empty_numeric_root(
+def test_workspace_mapping_rejects_case_variant_without_samefile_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import ouroboros.integrations.vm_agent_runtime as runtime_module
 
-    workspace = tmp_path / "123"
+    workspace = tmp_path / "CaseRoot"
     workspace.mkdir()
     monkeypatch.setattr(
         runtime_module.os.path,
         "samefile",
-        lambda left, right: Path(left).as_posix().casefold() == Path(right).as_posix().casefold(),
+        lambda _left, _right: False,
     )
     mapper = VMWorkspaceMapper(workspace, "/workspace")
 
-    variant = str(workspace).upper() + "/missing"
-    assert mapper.map_host_path(variant) == "/workspace/missing"
-
-
-def test_casefold_detector_stops_after_the_first_existing_alpha_entry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import ouroboros.integrations.vm_agent_runtime as runtime_module
-
-    workspace = tmp_path / "123"
-    workspace.mkdir()
-    (workspace / "First").write_text("one", encoding="utf-8")
-    (workspace / "Second").write_text("two", encoding="utf-8")
-    child_checks: list[Path] = []
-
-    def samefile(left: str | Path, right: str | Path) -> bool:
-        if Path(left).parent == workspace:
-            child_checks.append(Path(left))
-        return False
-
-    monkeypatch.setattr(runtime_module.os.path, "samefile", samefile)
-
-    assert runtime_module._filesystem_is_case_insensitive(workspace) is False
-    assert len(child_checks) == 1
-    assert child_checks[0] in {workspace / "First", workspace / "Second"}
+    with pytest.raises(VMPathError, match="escapes"):
+        mapper.map_host_path(str(workspace).lower() + "/payload")
 
 
 def test_overlapping_host_and_vm_roots_keep_absolute_host_paths_unambiguous(

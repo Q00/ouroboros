@@ -152,47 +152,12 @@ def _path_text(value: str | os.PathLike[str], label: str) -> str:
     return text
 
 
-def _filesystem_is_case_insensitive(path: Path) -> bool:
-    """Detect case folding without creating a probe entry on the host filesystem."""
-    for component in (path, *path.parents):
-        variant_name = component.name.swapcase()
-        if not component.name or variant_name == component.name:
-            continue
-        try:
-            if os.path.samefile(component, component.with_name(variant_name)):
-                return True
-        except OSError:
-            pass
-
-    try:
-        with os.scandir(path) as entries:
-            for entry in entries:
-                variant_name = entry.name.swapcase()
-                if variant_name == entry.name:
-                    continue
-                variant = os.path.join(path, variant_name)
-                try:
-                    entry.stat(follow_symlinks=True)
-                except OSError:
-                    continue
-                try:
-                    return os.path.samefile(entry.path, variant)
-                except FileNotFoundError:
-                    return False
-                except OSError:
-                    continue
-    except OSError:
-        pass
-    return False
-
-
 @dataclass(frozen=True, slots=True)
 class VMWorkspaceMapper:
     """Map paths between one approved host root and one VM root."""
 
     host_root: Path
     vm_root: PurePosixPath
-    _case_insensitive: bool = field(init=False, repr=False, compare=False)
 
     def __init__(self, host_root: str | Path, vm_root: str) -> None:
         host_text = _path_text(host_root, "host_root")
@@ -208,7 +173,6 @@ class VMWorkspaceMapper:
             raise VMPathError("vm_root must not contain parent traversal")
         object.__setattr__(self, "host_root", host)
         object.__setattr__(self, "vm_root", vm)
-        object.__setattr__(self, "_case_insensitive", _filesystem_is_case_insensitive(host))
 
     def map_host_path(self, path: str | Path) -> str:
         """Map an approved host path to its VM path, rejecting escapes."""
@@ -308,12 +272,11 @@ class VMWorkspaceMapper:
         return resolved
 
     def _relative_host_path(self, path: Path) -> Path:
-        """Return a relative path while honoring verified filesystem case folding."""
+        """Return a relative path while verifying case-folded roots by identity."""
         try:
             return path.relative_to(self.host_root)
         except ValueError:
-            if not self._case_insensitive:
-                raise
+            pass
         root_parts = self.host_root.parts
         path_parts = path.parts
         if len(path_parts) < len(root_parts) or tuple(
@@ -322,10 +285,11 @@ class VMWorkspaceMapper:
             raise ValueError
         root_spelling = type(self.host_root)(*path_parts[: len(root_parts)])
         try:
-            if not os.path.samefile(root_spelling, self.host_root):
-                raise ValueError
+            same_root = os.path.samefile(root_spelling, self.host_root)
         except OSError as exc:
             raise ValueError from exc
+        if not same_root:
+            raise ValueError
         return type(self.host_root)(*path_parts[len(root_parts) :])
 
 
