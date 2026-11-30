@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ from ouroboros.integrations.personal_agent_host import (
     parse_explicit_invocation,
 )
 from ouroboros.integrations.vm_agent_runtime import (
+    JsonVMReceiptStore,
+    VMExecutionReceipt,
     VMPathError,
     VMPersonalAgentRuntime,
     VMRuntimeError,
@@ -133,6 +136,31 @@ def test_artifact_hash_closes_workspace_after_root_stat_failure(
         _hash_file(target, 1024, workspace_root=workspace)
 
     assert closed
+
+
+def test_terminal_vm_receipt_cannot_be_regressed_by_a_stale_write(tmp_path: Path) -> None:
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    terminal = VMExecutionReceipt(
+        dispatch_id="stale-terminal",
+        session_id="tenant-a",
+        idempotency_key="tenant-a:stale-terminal",
+        status="completed",
+        command="verify",
+        host_workspace=str(tmp_path),
+        vm_workspace="/workspace",
+        timeout_seconds=30.0,
+        stdout="done",
+        started_at="now",
+        finished_at="later",
+    )
+    store.put(terminal)
+
+    store.put(replace(terminal, status="running", finished_at=None, stdout=""))
+
+    persisted = store.get(terminal.idempotency_key)
+    assert persisted is not None
+    assert persisted.status == "completed"
+    assert persisted.stdout == "done"
 
 
 @pytest.mark.asyncio

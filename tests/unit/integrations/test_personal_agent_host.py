@@ -12,6 +12,7 @@ from ouroboros.core.types import Result
 from ouroboros.integrations.personal_agent_host import (
     HostAdapterError,
     HostExecutionReceipt,
+    HostSubmissionError,
     JsonHostReceiptStore,
     MCPToolTransport,
     PersonalAgentHostAdapter,
@@ -301,6 +302,216 @@ async def test_json_store_reserves_start_before_two_adapters_can_call_tool(
     assert first is not None
     assert second == first
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sparse_equal_cursor_snapshot_keeps_newer_pending_dispatch(
+    tmp_path: Path,
+) -> None:
+    pending = {
+        "dispatch_id": "dispatch-sparse",
+        "fanout_id": "fanout-sparse",
+        "session_id": "auto-sparse",
+        "result_correlation_key": "result",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "actionable": True,
+        "subagents": [{"prompt": "run it", "context": {}}],
+    }
+    waits = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal waits
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-sparse",
+                    "auto_session_id": "auto-sparse",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                    "cursor": 0,
+                }
+            }
+        waits += 1
+        if waits == 1:
+            return {
+                "meta": {
+                    "job_id": "job-sparse",
+                    "auto_session_id": "auto-sparse",
+                    "status": "running",
+                    "cursor": 2,
+                    "pending_host_dispatches": [pending],
+                }
+            }
+        return {
+            "meta": {
+                "job_id": "job-sparse",
+                "auto_session_id": "auto-sparse",
+                "status": "running",
+                "cursor": 2,
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    initial = await adapter.start("/ouroboros preserve sparse work", host_session_id="sparse")
+    assert initial is not None
+    newest = await adapter.wait(initial)
+    repeated = await adapter.wait(initial)
+
+    assert newest.cursor == 2
+    assert [item.dispatch_id for item in repeated.pending_host_dispatches] == ["dispatch-sparse"]
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_snapshot_rejects_a_foreign_job_identity() -> None:
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-owned",
+                    "auto_session_id": "auto-owned",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        return {
+            "meta": {
+                "job_id": "job-foreign",
+                "auto_session_id": "auto-owned",
+                "status": "completed",
+                "is_terminal": True,
+            }
+        }
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    receipt = await adapter.start("/ouroboros reject foreign lifecycle state")
+    assert receipt is not None
+
+    with pytest.raises(HostAdapterError, match="job_id does not match"):
+        await adapter.wait(receipt)
+
+
+@pytest.mark.asyncio
+async def test_equal_cursor_terminal_snapshot_keeps_persisted_evidence() -> None:
+    waits = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal waits
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-terminal-merge",
+                    "auto_session_id": "auto-terminal-merge",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        waits += 1
+        if waits == 1:
+            return {
+                "meta": {
+                    "job_id": "job-terminal-merge",
+                    "auto_session_id": "auto-terminal-merge",
+                    "status": "completed",
+                    "cursor": 2,
+                    "is_terminal": True,
+                    "result_available": True,
+                    "verification": {"passed": True},
+                }
+            }
+        return {
+            "meta": {
+                "job_id": "job-terminal-merge",
+                "auto_session_id": "auto-terminal-merge",
+                "status": "completed",
+                "cursor": 2,
+                "is_terminal": True,
+            }
+        }
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    initial = await adapter.start("/ouroboros preserve terminal evidence")
+    assert initial is not None
+    terminal = await adapter.wait(initial)
+    stale = await adapter.wait(initial)
+
+    assert terminal.verification == {"passed": True}
+    assert stale.verification == {"passed": True}
+    assert stale.result_available is True
+
+
+@pytest.mark.asyncio
+async def test_submit_intent_blocks_replay_after_store_failure_after_acceptance(
+    tmp_path: Path,
+) -> None:
+    pending = {
+        "dispatch_id": "dispatch-submit-crash",
+        "fanout_id": "fanout-submit-crash",
+        "session_id": "auto-submit-crash",
+        "result_correlation_key": "result",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "actionable": True,
+        "subagents": [{"prompt": "run it", "context": {}}],
+    }
+
+    class CrashAfterAcceptanceStore(JsonHostReceiptStore):
+        def __init__(self, directory: Path) -> None:
+            super().__init__(directory)
+            self.put_calls = 0
+            self.fail_on: int | None = None
+
+        def put(self, key: str, receipt: HostExecutionReceipt) -> None:
+            self.put_calls += 1
+            if self.fail_on == self.put_calls:
+                raise OSError("simulated crash after remote acceptance")
+            super().put(key, receipt)
+
+    calls: list[str] = []
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        calls.append(name)
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-submit-crash",
+                    "auto_session_id": "auto-submit-crash",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        if name == "ouroboros_job_wait":
+            return {
+                "meta": {
+                    "job_id": "job-submit-crash",
+                    "auto_session_id": "auto-submit-crash",
+                    "status": "running",
+                    "cursor": 1,
+                    "pending_host_dispatches": [pending],
+                }
+            }
+        assert name == "ouroboros_submit_fanout_results"
+        return {"meta": {"status": "complete", "job_id": "job-submit-crash"}}
+
+    store = CrashAfterAcceptanceStore(tmp_path / "host-receipts")
+    adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    receipt = await adapter.start("/ouroboros submit once", host_session_id="submit-crash")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    dispatch = waiting.pending_host_dispatches[0]
+    store.fail_on = store.put_calls + 2
+
+    with pytest.raises(OSError, match="simulated crash"):
+        await adapter.submit_dispatch(waiting, dispatch, {"result": "done"})
+
+    restored = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros submit once", host_session_id="submit-crash"
+    )
+    assert restored is not None
+    with pytest.raises(HostSubmissionError, match="unknown submission outcome"):
+        await PersonalAgentHostAdapter(call_tool, receipt_store=store).submit_dispatch(
+            restored, dispatch, {"result": "done"}
+        )
+    assert calls.count("ouroboros_submit_fanout_results") == 1
 
 
 def test_json_store_rejects_symlinked_receipt_reads(tmp_path: Path) -> None:

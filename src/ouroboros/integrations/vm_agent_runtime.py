@@ -551,6 +551,9 @@ class MemoryVMReceiptStore:
         return self._receipts.get(key)
 
     def put(self, receipt: VMExecutionReceipt) -> None:
+        existing = self.get(receipt.idempotency_key)
+        if existing is not None and existing.is_terminal:
+            return
         self._receipts[receipt.idempotency_key] = receipt
 
     def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
@@ -598,6 +601,9 @@ class JsonVMReceiptStore:
 
     def put(self, receipt: VMExecutionReceipt) -> None:
         path = self._path(receipt.idempotency_key)
+        existing = self.get(receipt.idempotency_key)
+        if existing is not None and existing.is_terminal:
+            return
         fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -953,7 +959,13 @@ class VMPersonalAgentRuntime:
         idempotency_key: str | None = None,
     ) -> VMExecutionReceipt:
         """Execute one command, or return the durable receipt for its retry."""
-        artifact_paths = _bounded_paths(artifact_paths, self.max_artifact_paths)
+        artifact_paths = _bounded_paths(
+            artifact_paths,
+            self.max_artifact_paths,
+            identity=lambda item: self.workspace.host_relative(
+                self.workspace.resolve_artifact_path(item)
+            ),
+        )
         request = VMExecutionRequest(
             dispatch_id=dispatch_id,
             session_id=session_id,
@@ -1038,12 +1050,22 @@ class VMPersonalAgentRuntime:
     def collect_artifacts(self, paths: Iterable[str]) -> tuple[VMArtifact, ...]:
         """Collect metadata only for files within the approved workspace."""
         artifacts: list[VMArtifact] = []
+        seen_relative_paths: set[str] = set()
         total_bytes = 0
-        for path in _bounded_paths(paths, self.max_artifact_paths):
+        for path in _bounded_paths(
+            paths,
+            self.max_artifact_paths,
+            identity=lambda item: self.workspace.host_relative(
+                self.workspace.resolve_artifact_path(item)
+            ),
+        ):
             if not isinstance(path, str) or not path.strip():
                 raise VMPathError("artifact paths must be non-empty strings")
             host_path = self.workspace.resolve_artifact_path(path)
             relative = self.workspace.host_relative(host_path)
+            if relative in seen_relative_paths:
+                continue
+            seen_relative_paths.add(relative)
             vm_path = self.workspace.map_host_path(host_path)
             if not host_path.exists():
                 artifacts.append(VMArtifact(relative, vm_path, False))
@@ -1174,8 +1196,7 @@ class VMPersonalAgentRuntime:
                 error=str(exc),
                 recovery_required=True,
             )
-            self.receipt_store.put(updated)
-            return updated
+            return self._store_receipt(updated)
         except asyncio.CancelledError:
             updated = replace(
                 receipt,
@@ -1183,18 +1204,16 @@ class VMPersonalAgentRuntime:
                 error="VM execution task was cancelled before completion; refusing replay.",
                 recovery_required=True,
             )
-            self.receipt_store.put(updated)
+            self._store_receipt(updated)
             raise
         except (ConnectionError, BrokenPipeError, EOFError) as exc:
             updated = replace(
                 receipt, status="disconnected", error=str(exc), recovery_required=True
             )
-            self.receipt_store.put(updated)
-            return updated
+            return self._store_receipt(updated)
         except Exception as exc:  # transport errors are evidence in the receipt
             updated = replace(receipt, status="failed", error=str(exc), finished_at=_now())
-            self.receipt_store.put(updated)
-            return updated
+            return self._store_receipt(updated)
 
         try:
             updated = self._receipt_from_response(receipt, request, raw)
@@ -1206,8 +1225,7 @@ class VMPersonalAgentRuntime:
                 recovery_required=False,
                 finished_at=_now(),
             )
-        self.receipt_store.put(updated)
-        return updated
+        return self._store_receipt(updated)
 
     async def _store_timeout(
         self,
@@ -1242,8 +1260,7 @@ class VMPersonalAgentRuntime:
             recovery_required=True,
             finished_at=_now(),
         )
-        self.receipt_store.put(updated)
-        return updated
+        return self._store_receipt(updated)
 
     def _prepare_request(self, request: VMExecutionRequest) -> VMExecutionRequest:
         host_workspace = request.host_workspace or str(self.workspace.host_root)
@@ -1288,7 +1305,10 @@ class VMPersonalAgentRuntime:
         if status in _REMOTE_RUNNING_STATUSES:
             status = "running"
         artifact_paths = _artifact_paths(
-            payload, request.artifact_paths, max_paths=self.max_artifact_paths
+            payload,
+            request.artifact_paths,
+            max_paths=self.max_artifact_paths,
+            workspace=self.workspace,
         )
         artifacts = self.collect_artifacts(artifact_paths)
         stdout, stdout_truncated = _truncate_text(
@@ -1327,8 +1347,15 @@ class VMPersonalAgentRuntime:
 
     def _store_recovery(self, receipt: VMExecutionReceipt, error: str) -> VMExecutionReceipt:
         updated = replace(receipt, status="recovery_required", error=error, recovery_required=True)
-        self.receipt_store.put(updated)
-        return updated
+        return self._store_receipt(updated)
+
+    def _store_receipt(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
+        """Keep a terminal receipt from being regressed by a stale writer."""
+        existing = self.receipt_store.get(receipt.idempotency_key)
+        if existing is not None and existing.is_terminal:
+            return existing
+        self.receipt_store.put(receipt)
+        return receipt
 
 
 async def _await_if_needed(value: Any) -> Any:
@@ -1537,7 +1564,12 @@ def _response_exit_code(values: Mapping[str, Any]) -> int | None:
     return value
 
 
-def _bounded_paths(paths: Iterable[str], limit: int) -> tuple[str, ...]:
+def _bounded_paths(
+    paths: Iterable[str],
+    limit: int,
+    *,
+    identity: Any = None,
+) -> tuple[str, ...]:
     if isinstance(paths, (str, bytes)):
         raise VMRuntimeError("artifact_paths must be an iterable of text paths")
     try:
@@ -1545,19 +1577,39 @@ def _bounded_paths(paths: Iterable[str], limit: int) -> tuple[str, ...]:
     except TypeError as exc:
         raise VMRuntimeError("artifact_paths must be an iterable of text paths") from exc
     bounded: list[str] = []
+    seen: set[Any] = set()
+    raw_limit = limit if identity is None else max(limit * 4, limit + 32)
     for index, path in enumerate(iterator):
-        if index >= limit:
+        if index >= raw_limit:
             raise VMRuntimeError(f"artifact_paths cannot contain more than {limit} paths")
+        path_identity = path if identity is None else identity(path)
+        if path_identity in seen:
+            continue
+        if len(bounded) >= limit:
+            raise VMRuntimeError(f"artifact_paths cannot contain more than {limit} paths")
+        seen.add(path_identity)
         bounded.append(path)
     return tuple(bounded)
 
 
 def _artifact_paths(
-    payload: Mapping[str, Any], requested: Iterable[str], *, max_paths: int
+    payload: Mapping[str, Any],
+    requested: Iterable[str],
+    *,
+    max_paths: int,
+    workspace: VMWorkspaceMapper | None = None,
 ) -> tuple[str, ...]:
     paths: list[str] = []
     seen = set(paths)
-    for path in _bounded_paths(requested, max_paths):
+    identity = (
+        None
+        if workspace is None
+        else lambda item: workspace.host_relative(workspace.resolve_artifact_path(item))
+    )
+    seen_identities: set[Any] = set()
+    for path in _bounded_paths(requested, max_paths, identity=identity):
+        path_identity = path if identity is None else identity(path)
+        seen_identities.add(path_identity)
         if path not in seen:
             paths.append(path)
             seen.add(path)
@@ -1566,8 +1618,9 @@ def _artifact_paths(
     remote = payload["artifacts"]
     if not isinstance(remote, Iterable) or isinstance(remote, (str, bytes, Mapping)):
         raise VMTransportError("VM artifacts must be a list of paths or path objects")
+    raw_limit = max(max_paths * 4, max_paths + 32)
     for index, item in enumerate(remote):
-        if index >= max_paths:
+        if index >= raw_limit:
             raise VMTransportError(f"VM artifacts cannot contain more than {max_paths} paths")
         if isinstance(item, str) and item.strip():
             path = item
@@ -1577,12 +1630,14 @@ def _artifact_paths(
             path = item["path"]
         else:
             raise VMTransportError("VM artifacts must contain path strings or path objects")
-        if path in seen:
+        path_identity = path if identity is None else identity(path)
+        if path_identity in seen_identities:
             continue
         if len(paths) >= max_paths:
             raise VMTransportError(f"VM artifacts cannot contain more than {max_paths} paths")
         paths.append(path)
         seen.add(path)
+        seen_identities.add(path_identity)
     return tuple(paths)
 
 

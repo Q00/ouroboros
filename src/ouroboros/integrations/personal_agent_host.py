@@ -1007,10 +1007,11 @@ class PersonalAgentHostAdapter:
             },
         )
         payload = response.payload
+        _validate_lifecycle_identity(receipt, payload, JOB_WAIT_TOOL)
         pending = (
             _pending_dispatches(payload["pending_host_dispatches"], JOB_WAIT_TOOL)
             if "pending_host_dispatches" in payload
-            else receipt.pending_host_dispatches
+            else self._durable_pending_dispatches(receipt)
         )
         return self._persist_receipt(_updated_receipt(receipt, payload, response, pending=pending))
 
@@ -1059,11 +1060,19 @@ class PersonalAgentHostAdapter:
                     f"host dispatch advertised an unsupported submission tool "
                     f"{dispatch.submit_tool!r}"
                 )
+            if _submission_is_in_flight(receipt.last_submission, dispatch.dispatch_id):
+                raise HostSubmissionError(
+                    f"dispatch {dispatch.dispatch_id} has an unknown submission outcome; "
+                    "wait for a fresh job snapshot before retrying"
+                )
             if undispatched:
                 result_entry: dict[str, Any] = {"key": "result", "undispatched": True}
             else:
                 _validate_host_content(content)
                 result_entry = {"key": "result", "content": _json_copy(content)}
+            receipt = self._persist_receipt(
+                replace(receipt, last_submission=_submission_intent(dispatch))
+            )
             response = await self._call(
                 dispatch.submit_tool or SUBMIT_FANOUT_TOOL,
                 {
@@ -1095,10 +1104,11 @@ class PersonalAgentHostAdapter:
         """Fetch and preserve terminal Seed/execution/evaluation evidence."""
         response = await self._call(JOB_RESULT_TOOL, {"job_id": receipt.job_id})
         payload = response.payload
+        _validate_lifecycle_identity(receipt, payload, JOB_RESULT_TOOL)
         pending = (
             _pending_dispatches(payload["pending_host_dispatches"], JOB_RESULT_TOOL)
             if "pending_host_dispatches" in payload
-            else receipt.pending_host_dispatches
+            else self._durable_pending_dispatches(receipt)
         )
         return self._persist_receipt(
             _updated_receipt(
@@ -1114,6 +1124,7 @@ class PersonalAgentHostAdapter:
         """Request cancellation while retaining the correlated receipt."""
         response = await self._call(CANCEL_JOB_TOOL, {"job_id": receipt.job_id})
         payload = response.payload
+        _validate_lifecycle_identity(receipt, payload, CANCEL_JOB_TOOL)
         if "pending_host_dispatches" in payload:
             pending = _pending_dispatches(payload["pending_host_dispatches"], CANCEL_JOB_TOOL)
         elif (
@@ -1124,8 +1135,19 @@ class PersonalAgentHostAdapter:
         else:
             # A cancellation request is not proof that the job stopped. Keep
             # actionable work durable until a terminal snapshot confirms it.
-            pending = receipt.pending_host_dispatches
+            pending = self._durable_pending_dispatches(receipt)
         return self._persist_receipt(_updated_receipt(receipt, payload, response, pending=pending))
+
+    def _durable_pending_dispatches(
+        self, receipt: HostExecutionReceipt
+    ) -> tuple[PendingHostDispatch, ...]:
+        """Use a newer persisted pending set when a response is sparse."""
+        if not receipt.start_key:
+            return receipt.pending_host_dispatches
+        persisted = self.receipt_store.get(receipt.start_key)
+        if persisted is not None and persisted.cursor >= receipt.cursor:
+            return persisted.pending_host_dispatches
+        return receipt.pending_host_dispatches
 
     def _persist_receipt(
         self,
@@ -1289,6 +1311,37 @@ def _pending_dispatches(value: Any, tool_name: str) -> tuple[PendingHostDispatch
             )
         )
     return tuple(parsed)
+
+
+def _validate_lifecycle_identity(
+    receipt: HostExecutionReceipt, payload: Mapping[str, Any], tool_name: str
+) -> None:
+    """Reject lifecycle evidence that belongs to another job or session."""
+    for key, expected in (
+        ("job_id", receipt.job_id),
+        ("auto_session_id", receipt.auto_session_id),
+        ("session_id", receipt.auto_session_id),
+    ):
+        value = payload.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise HostAdapterError(
+                f"{tool_name} response {key} must be non-empty text", tool_name=tool_name
+            )
+        if value.strip() != expected:
+            raise HostAdapterError(
+                f"{tool_name} response {key} does not match the active receipt",
+                tool_name=tool_name,
+            )
+    links = _model_mapping(payload.get("links"))
+    if links is not None:
+        linked_session = links.get("session_id")
+        if linked_session is not None and linked_session != receipt.auto_session_id:
+            raise HostAdapterError(
+                f"{tool_name} response links.session_id does not match the active receipt",
+                tool_name=tool_name,
+            )
 
 
 def _receipt_from_payload(
@@ -1457,6 +1510,15 @@ def _updated_receipt(
         recovery=_named_evidence(state, "recovery", "recovery_action", "next_step")
         or receipt.recovery,
         state={**receipt.state, **state},
+        last_submission=(
+            {}
+            if _submission_is_in_flight(receipt.last_submission, None)
+            and not any(
+                item.dispatch_id == receipt.last_submission.get("dispatch_id")
+                for item in pending_snapshot
+            )
+            else receipt.last_submission
+        ),
         last_response=response,
         result_response=result_response or receipt.result_response,
     )
@@ -1468,12 +1530,38 @@ def _merge_receipts(
     """Keep a newer durable lifecycle snapshot from a stale host writer."""
     if persisted.start_key != incoming.start_key:
         return incoming
+    if persisted.is_terminal and (not incoming.is_terminal or incoming.cursor < persisted.cursor):
+        return persisted
     if persisted.cursor > incoming.cursor:
         return persisted
     if persisted.cursor < incoming.cursor:
         return incoming
-    if persisted.is_terminal and not incoming.is_terminal:
-        return persisted
+    if persisted.is_terminal and incoming.is_terminal:
+        persisted_ids = {item.dispatch_id for item in persisted.pending_host_dispatches}
+        pending = incoming.pending_host_dispatches
+        if persisted.last_submission and incoming.last_submission:
+            pending = tuple(item for item in pending if item.dispatch_id in persisted_ids)
+        elif not pending:
+            pending = persisted.pending_host_dispatches
+        return replace(
+            incoming,
+            cursor=max(persisted.cursor, incoming.cursor),
+            is_terminal=persisted.is_terminal or incoming.is_terminal,
+            result_available=persisted.result_available or incoming.result_available,
+            links={**persisted.links, **incoming.links},
+            pending_host_dispatches=pending,
+            seed={**persisted.seed, **incoming.seed},
+            execution={**persisted.execution, **incoming.execution},
+            evaluation={**persisted.evaluation, **incoming.evaluation},
+            verification={**persisted.verification, **incoming.verification},
+            failure={**persisted.failure, **incoming.failure},
+            recovery={**persisted.recovery, **incoming.recovery},
+            state={**persisted.state, **incoming.state},
+            last_submission=incoming.last_submission or persisted.last_submission,
+            start_response=incoming.start_response or persisted.start_response,
+            last_response=incoming.last_response or persisted.last_response,
+            result_response=incoming.result_response or persisted.result_response,
+        )
     if persisted.last_submission and not incoming.last_submission:
         return persisted
     if persisted.last_submission and incoming.last_submission:
@@ -1564,6 +1652,25 @@ def _validate_host_content(content: Any) -> None:
     )
     if not substantive:
         raise HostSubmissionError("successful host execution content needs substantive output")
+
+
+def _submission_intent(dispatch: PendingHostDispatch) -> dict[str, Any]:
+    return {
+        "status": "in_flight",
+        "dispatch_id": dispatch.dispatch_id,
+        "fanout_id": dispatch.fanout_id,
+        "session_id": dispatch.session_id,
+        "correlation_key": dispatch.result_correlation_key,
+    }
+
+
+def _submission_is_in_flight(submission: Mapping[str, Any], dispatch_id: str | None) -> bool:
+    if submission.get("status") != "in_flight":
+        return False
+    recorded_dispatch_id = submission.get("dispatch_id")
+    return isinstance(recorded_dispatch_id, str) and (
+        dispatch_id is None or recorded_dispatch_id == dispatch_id
+    )
 
 
 def _same_dispatch_claim(left: PendingHostDispatch, right: PendingHostDispatch) -> bool:

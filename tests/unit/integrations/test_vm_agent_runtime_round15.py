@@ -52,6 +52,28 @@ def test_duplicate_artifacts_are_hashed_once_and_recorded_once(tmp_path: Path) -
     assert len(receipt.artifacts) == 1
 
 
+def test_host_and_vm_artifact_aliases_are_hashed_once(tmp_path: Path) -> None:
+    artifact = tmp_path / "result.json"
+    artifact.write_text('{"ok": true}', encoding="utf-8")
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(CompletedCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_artifact_paths=1,
+    )
+
+    receipt = asyncio.run(
+        runtime.execute_command(
+            "verify",
+            dispatch_id="aliased-artifact",
+            session_id="session",
+            artifact_paths=("result.json", "/workspace/result.json"),
+        )
+    )
+
+    assert receipt.artifact_paths == ("result.json",)
+    assert len(receipt.artifacts) == 1
+
+
 class CountingReceiptStore(JsonVMReceiptStore):
     def __init__(self, directory: Path) -> None:
         self.index_builds = 0
