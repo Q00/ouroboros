@@ -154,6 +154,16 @@ def detached_jobs_dir() -> Path:
 
 
 def request_path_for(job_id: str) -> Path:
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or job_id in {".", ".."}
+        or any(
+            character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+            for character in job_id
+        )
+    ):
+        raise ValueError("Detached job request path requires a safe job_id filename")
     return detached_jobs_dir() / f"{job_id}.json"
 
 

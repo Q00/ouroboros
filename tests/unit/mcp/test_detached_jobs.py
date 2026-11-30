@@ -175,6 +175,19 @@ def test_request_rejects_malformed_launch_token(token: object, tmp_path: Path) -
         detached_jobs.DetachedJobRequest.from_json(payload)
 
 
+@pytest.mark.parametrize(
+    "job_id",
+    ["../outside", "nested/job", "/tmp/outside", r"..\outside", ".", ".."],
+)
+def test_request_path_rejects_job_id_path_components(
+    job_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(detached_jobs, "detached_jobs_dir", lambda: tmp_path / "requests")
+
+    with pytest.raises(ValueError, match="job_id"):
+        detached_jobs.request_path_for(job_id)
+
+
 def test_request_preserves_optional_project_dir_and_legacy_requests(tmp_path: Path) -> None:
     payload = {
         "job_id": "job_token_test",
