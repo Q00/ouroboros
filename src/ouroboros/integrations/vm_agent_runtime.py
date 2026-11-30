@@ -1043,7 +1043,18 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return {}
 
 
+def _unwrap_result(value: Any) -> Any:
+    """Unwrap Ouroboros's ``Result`` without importing the core type."""
+    if hasattr(value, "is_err"):
+        if bool(value.is_err):
+            error = getattr(value, "error", "VM MCP tool call failed")
+            raise VMTransportError(str(error))
+        return value.value
+    return value
+
+
 def _payload(value: Any) -> dict[str, Any]:
+    value = _unwrap_result(value)
     if isinstance(value, (str, bytes, bytearray)):
         try:
             decoded = json.loads(value)

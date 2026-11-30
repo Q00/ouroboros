@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ouroboros.core.types import Result
 from ouroboros.integrations.personal_agent_host import (
     HostAdapterError,
     JsonHostReceiptStore,
@@ -213,6 +214,110 @@ async def test_json_receipt_store_prevents_a_duplicate_start_after_host_restart(
     assert second is not None
     assert second.cursor == 4
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_start_supports_a_legacy_receipt_store_without_atomic_claim() -> None:
+    class LegacyReceiptStore:
+        def __init__(self) -> None:
+            self.receipts: dict[str, object] = {}
+
+        def get(self, key: str) -> object:
+            return self.receipts.get(key)
+
+        def put(self, key: str, receipt: object) -> None:
+            self.receipts[key] = receipt
+
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        return {
+            "meta": {
+                "job_id": "job-legacy",
+                "auto_session_id": "auto-legacy",
+                "runtime_backend": "host",
+                "status": "queued",
+            }
+        }
+
+    store = LegacyReceiptStore()
+    first = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros preserve the old store contract",
+        host_session_id="legacy-session",
+    )
+    second = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros preserve the old store contract",
+        host_session_id="legacy-session",
+    )
+
+    assert first is not None
+    assert second == first
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_flags_reject_string_values_instead_of_coercing_them() -> None:
+    async def call_tool(_name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        return {
+            "meta": {
+                "job_id": "job-flags",
+                "auto_session_id": "auto-flags",
+                "runtime_backend": "host",
+                "status": "queued",
+                "is_terminal": "false",
+            }
+        }
+
+    with pytest.raises(HostAdapterError, match="is_terminal must be a boolean"):
+        await PersonalAgentHostAdapter(call_tool).start("/ouroboros validate lifecycle flags")
+
+
+@pytest.mark.asyncio
+async def test_cursor_rejects_ambiguous_wire_values_instead_of_silently_resetting() -> None:
+    calls: list[str] = []
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        calls.append(name)
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-cursor",
+                    "auto_session_id": "auto-cursor",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        return {"meta": {"status": "running", "cursor": "2"}}
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    receipt = await adapter.start("/ouroboros validate cursor")
+    assert receipt is not None
+
+    with pytest.raises(HostAdapterError, match="cursor must be a non-negative integer"):
+        await adapter.wait(receipt)
+
+    assert calls == ["ouroboros_start_auto", "ouroboros_job_wait"]
+
+
+@pytest.mark.asyncio
+async def test_host_transport_unwraps_internal_result_envelopes() -> None:
+    response = normalize_tool_response(
+        "ouroboros_start_auto",
+        Result.ok(
+            {
+                "meta": {
+                    "job_id": "job-result",
+                    "auto_session_id": "auto-result",
+                    "runtime_backend": "host",
+                }
+            }
+        ),
+    )
+
+    assert response.payload["job_id"] == "job-result"
 
 
 @pytest.mark.asyncio

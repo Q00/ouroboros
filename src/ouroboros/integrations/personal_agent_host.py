@@ -70,6 +70,9 @@ _HOST_RESPONSE_KEYS = frozenset(
 
 _DEFAULT_INVOCATION_PREFIXES: tuple[str, ...] = ("/ouroboros", "ooo auto")
 _RESUME_WORDS = frozenset({"resume", "--resume"})
+_HOST_TERMINAL_STATUSES = frozenset(
+    {"completed", "complete", "failed", "cancelled", "canceled", "interrupted"}
+)
 
 
 class HostToolTransport(Protocol):
@@ -419,7 +422,7 @@ def _model_mapping(value: Any) -> dict[str, Any] | None:
 
 def _unwrap_result(value: Any) -> Any:
     """Unwrap Ouroboros's ``Result`` without importing the core type."""
-    if hasattr(value, "is_err") and hasattr(value, "value"):
+    if hasattr(value, "is_err"):
         if bool(value.is_err):
             error = getattr(value, "error", "MCP tool call failed")
             raise HostAdapterError(str(error))
@@ -748,8 +751,7 @@ class PersonalAgentHostAdapter:
                 start_response=response,
                 start_key=key,
             )
-            claim = self.receipt_store.put_if_absent(key, receipt)
-            cached = claim or receipt
+            cached = self._claim_receipt(key, receipt)
             self._start_receipts[key] = cached
             return cached
 
@@ -886,6 +888,24 @@ class PersonalAgentHostAdapter:
             self._start_receipts[receipt.start_key] = receipt
         return receipt
 
+    def _claim_receipt(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        """Claim a first receipt while supporting older custom stores.
+
+        Stores that implement ``put_if_absent`` provide the cross-process claim
+        guarantee.  Older stores fall back to a read followed by a write so
+        they keep working, while their existing process-safety boundary stays
+        unchanged.
+        """
+        claim = getattr(self.receipt_store, "put_if_absent", None)
+        if callable(claim):
+            existing = claim(key, receipt)
+            return existing or receipt
+        existing = self.receipt_store.get(key)
+        if existing is not None:
+            return existing
+        self.receipt_store.put(key, receipt)
+        return receipt
+
     async def _call(self, tool_name: str, arguments: dict[str, Any]) -> HostToolResponse:
         caller = getattr(self.transport, "call_tool", self.transport)
         if not callable(caller):
@@ -1016,16 +1036,18 @@ def _receipt_from_payload(
     start_key: str = "",
 ) -> HostExecutionReceipt:
     state = dict(payload)
+    status = _status_text(payload.get("status"), default="queued")
     return HostExecutionReceipt(
         host_name=host_name,
         invocation=invocation,
         auto_session_id=auto_session_id,
         job_id=job_id,
-        status=str(payload.get("status") or "queued"),
+        status=status,
         start_key=start_key,
         cursor=_non_negative_cursor(payload.get("cursor")),
-        is_terminal=bool(payload.get("is_terminal", False)),
-        result_available=bool(payload.get("result_available", False)),
+        is_terminal=_strict_bool(payload.get("is_terminal"), "is_terminal")
+        or status.casefold() in _HOST_TERMINAL_STATUSES,
+        result_available=_strict_bool(payload.get("result_available"), "result_available"),
         links=_mapping_value(payload.get("links")),
         seed=_named_evidence(state, "seed", "seed_state", "seed_result"),
         execution=_named_evidence(state, "execution", "execution_state", "execution_result"),
@@ -1095,11 +1117,11 @@ def _host_receipt_from_dict(
         invocation=invocation,
         auto_session_id=_required_text(value, "auto_session_id", "host receipt"),
         job_id=_required_text(value, "job_id", "host receipt"),
-        status=str(value.get("status") or "queued"),
+        status=_status_text(value.get("status"), default="queued"),
         start_key=str(value.get("start_key") or _start_key(invocation, None)),
         cursor=_non_negative_cursor(value.get("cursor")),
-        is_terminal=value.get("is_terminal") is True,
-        result_available=value.get("result_available") is True,
+        is_terminal=_strict_bool(value.get("is_terminal"), "is_terminal"),
+        result_available=_strict_bool(value.get("result_available"), "result_available"),
         links=_mapping_value(value.get("links")),
         pending_host_dispatches=tuple(pending),
         seed=_mapping_value(value.get("seed")),
@@ -1122,12 +1144,12 @@ def _updated_receipt(
     result_response: HostToolResponse | None = None,
 ) -> HostExecutionReceipt:
     state = dict(payload)
-    reported_cursor = _non_negative_cursor(payload.get("cursor", receipt.cursor))
-    incoming_status = str(payload.get("status") or receipt.status)
-    terminal_statuses = {"completed", "complete", "failed", "cancelled", "canceled", "interrupted"}
+    reported_cursor = _non_negative_cursor(payload.get("cursor"), default=receipt.cursor)
+    incoming_status = _status_text(payload.get("status"), default=receipt.status)
+    terminal_statuses = _HOST_TERMINAL_STATUSES
     status = (
         receipt.status
-        if receipt.is_terminal and incoming_status not in terminal_statuses
+        if receipt.is_terminal and incoming_status.casefold() not in terminal_statuses
         else incoming_status
     )
     pending_snapshot = (
@@ -1139,10 +1161,13 @@ def _updated_receipt(
         cursor=max(receipt.cursor, reported_cursor),
         is_terminal=bool(
             receipt.is_terminal
-            or payload.get("is_terminal", False)
-            or incoming_status.lower() in terminal_statuses
+            or _strict_bool(payload.get("is_terminal"), "is_terminal")
+            or incoming_status.casefold() in _HOST_TERMINAL_STATUSES
         ),
-        result_available=bool(receipt.result_available or payload.get("result_available", False)),
+        result_available=bool(
+            receipt.result_available
+            or _strict_bool(payload.get("result_available"), "result_available")
+        ),
         links=_mapping_value(payload.get("links")) or receipt.links,
         pending_host_dispatches=pending_snapshot,
         seed=_named_evidence(state, "seed", "seed_state", "seed_result") or receipt.seed,
@@ -1169,12 +1194,28 @@ def _mapping_value(value: Any) -> Mapping[str, Any]:
     return _model_mapping(value) or {}
 
 
-def _non_negative_cursor(value: Any) -> int:
-    try:
-        cursor = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return max(cursor, 0)
+def _status_text(value: Any, *, default: str) -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise HostAdapterError("status must be non-empty text")
+    return value.strip()
+
+
+def _strict_bool(value: Any, key: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise HostAdapterError(f"{key} must be a boolean")
+    return value
+
+
+def _non_negative_cursor(value: Any, *, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise HostAdapterError("cursor must be a non-negative integer")
+    return value
 
 
 def _named_evidence(payload: Mapping[str, Any], *names: str) -> Mapping[str, Any]:

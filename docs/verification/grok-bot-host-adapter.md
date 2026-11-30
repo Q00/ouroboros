@@ -326,3 +326,56 @@ cases are **[Verified locally]**. VM and host execution remain
 **[Simulated VM/Fake Host E2E]**. A paid live Grok Bot account, provider VM,
 private Bot API, and cloud-side execution remain **[Unverified: live paid
 Grokbot account]**.
+
+## Evolution round 6: realistic host journey and failure recovery simulation
+
+Date: 2026-11-30 (Asia/Seoul)
+
+The adversarial audit re-read the complete branch diff, checked Draft PR #3130,
+ran the focused suite and repository gates, and used small direct probes before
+the Round 6 changes. Three concrete contract gaps were reproduced.
+
+- A custom host receipt store implementing the pre-atomic `get` and `put`
+  methods raised `AttributeError` during the first explicit start because the
+  adapter called `put_if_absent` unconditionally. The documented compatibility
+  path existed in the PR boundary but not in the implementation.
+- Host lifecycle payloads accepted truthy strings. A response with
+  `is_terminal: "false"` became a terminal receipt, and the cursor parser
+  silently converted malformed values such as `"2"` to zero. Both behaviors
+  could corrupt restart state or hide progress.
+- A VM MCP transport returning Ouroboros's internal `Result.ok(...)` envelope
+  was treated as an unrecognized payload. The host-side adapter already
+  unwrapped this envelope, but the VM-side public MCP adapter did not.
+
+The adapter now uses a read/write compatibility fallback for legacy receipt
+stores, preserves the atomic claim path for stores that implement it, validates
+status, boolean, and cursor types at the host boundary, and derives terminal
+state from terminal statuses. VM MCP normalization unwraps internal Result
+envelopes without adding an optional SDK dependency.
+
+The new integration journey starts with an explicit `/ouroboros` request,
+receives a host dispatch, runs it through a fake VM transport that disconnects
+after accepting execution, recreates the runtime with the same JSON receipt
+store, resumes the saved execution ID, submits the recovered result, and reads
+the final verification evidence. It asserts one VM execute call and one resume
+call, so the simulated restart does not replay the command.
+
+New automated coverage includes:
+
+- `test_start_supports_a_legacy_receipt_store_without_atomic_claim`
+- `test_lifecycle_flags_reject_string_values_instead_of_coercing_them`
+- `test_cursor_rejects_ambiguous_wire_values_instead_of_silently_resetting`
+- `test_host_transport_unwraps_internal_result_envelopes`
+- `test_mcp_transport_unwraps_internal_result_envelopes`
+- `test_host_and_vm_journey_recovers_a_disconnected_worker_after_restart`
+
+Round-6 evidence:
+
+- **[Verified locally]** The focused acceptance suite passes with 97 tests.
+- **[Verified locally]** Touched-path Ruff format and lint pass after the
+  changes. Repository-wide Ruff and MyPy remain required before the final
+  commit.
+- **[Simulated VM/Fake Host E2E]** The linked recovery journey uses deterministic
+  fake host and VM transports. No provider-side execution is claimed.
+- **[Unverified: live paid Grokbot account]** No paid live Grok Bot account,
+  provider VM, private Bot API, or cloud-side execution was available.

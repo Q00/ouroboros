@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from ouroboros.core.types import Result
 from ouroboros.integrations import (
     GROK_BOT_VM_PROFILE,
     CommandVMTransport,
@@ -313,6 +314,23 @@ async def test_mcp_transport_uses_a_generic_public_command_surface(tmp_path: Pat
     assert name == "agent.command"
     assert arguments["cwd"] == "/cloud/workspace"
     assert arguments["idempotency_key"] == "session-2:dispatch-2"
+
+
+@pytest.mark.asyncio
+async def test_mcp_transport_unwraps_internal_result_envelopes(tmp_path: Path) -> None:
+    class ResultMCP:
+        async def call_tool(self, _name: str, _arguments: dict[str, Any]) -> Result[Any, str]:
+            return Result.ok({"status": "completed", "exit_code": 0, "stdout": "ok"})
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(ResultMCP()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("echo test", dispatch_id="result", session_id="s")
+
+    assert receipt.status == "completed"
+    assert receipt.stdout == "ok"
 
 
 @pytest.mark.asyncio

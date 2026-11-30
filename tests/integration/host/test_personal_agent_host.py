@@ -13,6 +13,10 @@ from ouroboros.integrations.personal_agent_host import (
     GrokBotHostAdapter,
     HostSubmissionError,
 )
+from ouroboros.integrations.vm_agent_runtime import (
+    JsonVMReceiptStore,
+    VMTransportDisconnected,
+)
 
 
 def _response(meta: dict[str, Any], *, text: str = "ok") -> dict[str, Any]:
@@ -23,7 +27,7 @@ def _response(meta: dict[str, Any], *, text: str = "ok") -> dict[str, Any]:
     }
 
 
-def _pending() -> dict[str, Any]:
+def _pending(working_directory: str = "/grok/cloud/workspace") -> dict[str, Any]:
     return {
         "dispatch_id": "fanout_dispatch_1",
         "fanout_id": "fanout_dispatch_1",
@@ -38,7 +42,7 @@ def _pending() -> dict[str, Any]:
                 "prompt": "WORKING DIRECTORY (mandatory): do the Seed work",
                 "context": {
                     "kind": "host_execution",
-                    "working_directory": "/grok/cloud/workspace",
+                    "working_directory": working_directory,
                     "session_id": "auto_session_1",
                 },
             }
@@ -49,9 +53,16 @@ def _pending() -> dict[str, Any]:
 class FakeHostTransport:
     """Deterministic stand-in for a host's MCP client and worker loop."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        working_directory: str = "/grok/cloud/workspace",
+        expected_submission: dict[str, Any] | None = None,
+    ) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.submitted = False
+        self.working_directory = working_directory
+        self.expected_submission = expected_submission or {"final_message": "worker finished"}
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((name, deepcopy(arguments)))
@@ -79,7 +90,7 @@ class FakeHostTransport:
                         "is_terminal": False,
                         "result_available": False,
                         "links": {"session_id": "auto_session_1"},
-                        "pending_host_dispatches": [_pending()],
+                        "pending_host_dispatches": [_pending(self.working_directory)],
                     },
                     text="A host worker is required.",
                 )
@@ -105,9 +116,7 @@ class FakeHostTransport:
             assert arguments["fanout_id"] == "fanout_dispatch_1"
             assert arguments["session_id"] == "auto_session_1"
             assert arguments["correlation_key"] == "result"
-            assert arguments["results"] == [
-                {"key": "result", "content": {"final_message": "worker finished"}}
-            ]
+            assert arguments["results"] == [{"key": "result", "content": self.expected_submission}]
             self.submitted = True
             return _response(
                 {
@@ -345,3 +354,79 @@ async def test_stale_dispatch_correlation_token_is_rejected() -> None:
         await adapter.submit_dispatch(waiting, stale_dispatch, {"final_message": "late"})
 
     assert len(fake_host.calls) == call_count
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_host_and_vm_journey_recovers_a_disconnected_worker_after_restart(
+    tmp_path: Any,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    expected_submission = {
+        "final_message": "worker recovered",
+        "vm_status": "completed",
+        "execution_id": "vm-execution-1",
+    }
+    fake_host = FakeHostTransport(
+        working_directory=str(workspace),
+        expected_submission=expected_submission,
+    )
+    host_adapter = GrokBotHostAdapter(fake_host)
+    host_receipt = await host_adapter.start(
+        "/ouroboros run the verification in the VM",
+        host_session_id="grok-recovery",
+        cwd=str(workspace),
+    )
+    assert host_receipt is not None
+    waiting = await host_adapter.wait(host_receipt)
+    dispatch = waiting.pending_host_dispatches[0]
+
+    class DisconnectThenResume:
+        def __init__(self) -> None:
+            self.execute_calls = 0
+            self.resume_calls = 0
+
+        async def execute(self, _request: Any) -> Any:
+            self.execute_calls += 1
+            raise VMTransportDisconnected(
+                "VM connection dropped after acceptance",
+                execution_id="vm-execution-1",
+            )
+
+        async def resume(self, _request: Any, execution_id: str) -> Any:
+            self.resume_calls += 1
+            assert execution_id == "vm-execution-1"
+            return {"status": "completed", "exit_code": 0, "stdout": "verified"}
+
+    transport = DisconnectThenResume()
+    vm_receipts = JsonVMReceiptStore(tmp_path / "vm-receipts")
+    first_runtime = host_adapter.create_vm_runtime(
+        transport,
+        host_workspace=str(workspace),
+        receipt_store=vm_receipts,
+    )
+    disconnected = await first_runtime.execute_dispatch(dispatch.to_dict())
+
+    assert disconnected.status == "disconnected"
+    assert disconnected.execution_id == "vm-execution-1"
+
+    restarted_runtime = host_adapter.create_vm_runtime(
+        transport,
+        host_workspace=str(workspace),
+        receipt_store=vm_receipts,
+    )
+    recovered = await restarted_runtime.resume_dispatch(
+        dispatch.dispatch_id,
+        session_id=dispatch.session_id,
+    )
+    assert recovered.status == "completed"
+    assert recovered.stdout == "verified"
+
+    submitted = await host_adapter.submit_dispatch(waiting, dispatch, expected_submission)
+    final = await host_adapter.wait(submitted)
+
+    assert final.is_terminal is True
+    assert final.verification["status"] == "passed"
+    assert transport.execute_calls == 1
+    assert transport.resume_calls == 1
