@@ -922,6 +922,7 @@ class LevelCoordinator:
         level_number: int,
         *,
         previous_review: CoordinatorReview | None = None,
+        integration_context: str | None = None,
     ) -> CoordinatorReview:
         """Run a Claude session to review and resolve file conflicts.
 
@@ -938,7 +939,12 @@ class LevelCoordinator:
         start_time = datetime.now(UTC)
         runtime_scope = build_level_coordinator_runtime_scope(execution_id, level_number)
 
-        prompt = _build_review_prompt(conflicts, level_context, level_number)
+        prompt = _build_review_prompt(
+            conflicts,
+            level_context,
+            level_number,
+            integration_context=integration_context,
+        )
 
         log.info(
             "coordinator.review.started",
@@ -1095,6 +1101,8 @@ def _build_review_prompt(
     conflicts: list[FileConflict],
     level_context: LevelContext,
     level_number: int,
+    *,
+    integration_context: str | None = None,
 ) -> str:
     """Build the prompt for the Coordinator Claude session.
 
@@ -1114,6 +1122,19 @@ def _build_review_prompt(
         conflict_lines.append(f"- `{conflict.file_path}` modified by: {ac_list}")
     conflict_text = "\n".join(conflict_lines)
 
+    integration_text = ""
+    if integration_context:
+        integration_text = f"""
+## Whole Product Integration Contract
+{integration_context}
+
+## Integration Review
+Review the complete assembled product across all slices. Verify entrypoints,
+cross-slice imports and wiring, shared state and configuration, and the
+end-to-end user flow. Repair any seam mismatch you find with the available
+editing tools, then report the changes in the JSON response.
+"""
+
     return f"""Review the results of Level {level_number} parallel AC execution.
 
 ## Level {level_number} Results
@@ -1121,6 +1142,7 @@ def _build_review_prompt(
 
 ## File Conflicts Detected
 {conflict_text}
+{integration_text}
 
 ## Your Tasks
 1. Read the conflicting files using the Read tool

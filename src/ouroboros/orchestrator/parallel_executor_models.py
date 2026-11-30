@@ -18,6 +18,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from ouroboros.core.seed import Seed
+from ouroboros.execution.integration_ownership import IntegrationOwnershipResult
 from ouroboros.orchestrator.decomposition_policy import DecompositionDecisionRecord
 from ouroboros.orchestrator.recoverable_failure import UsageLimitPauseConsequence
 
@@ -394,6 +395,7 @@ class ParallelExecutionResult:
     # consequence and exact effect owner so the runner can atomically publish
     # PAUSED and a later resume can consume that one owner exactly once.
     recoverable_coordinator_pause: CoordinatorQuotaPause | None = None
+    integration_ownership: IntegrationOwnershipResult | None = None
 
     @property
     def all_succeeded(self) -> bool:
@@ -407,6 +409,7 @@ class ParallelExecutionResult:
             and self.blocked_count == 0
             and self.invalid_count == 0
             and self.recoverable_coordinator_pause is None
+            and (self.integration_ownership is None or self.integration_ownership.passed)
         )
         # Empty set is trivially successful (no failures); non-empty requires >=1 satisfied
         if not self.results:

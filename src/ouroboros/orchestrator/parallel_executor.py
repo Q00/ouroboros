@@ -4945,9 +4945,6 @@ class ParallelACExecutor:
                         error=str(exc),
                     )
 
-        # All ACs have now finished (including any coordinator reconciliation).
-        # Reconcile verify evidence against the settled shared workspace before
-        # the runner constructs the terminal acceptance plan.
         all_results = await self._settle_verify_gate_results(
             seed=seed,
             results=all_results,
@@ -4965,8 +4962,17 @@ class ParallelACExecutor:
             for stage in stage_results
         ]
 
-        # Aggregate results - sort by AC index for consistent ordering
         sorted_results = sorted(all_results, key=lambda r: r.ac_index)
+        from ouroboros.execution.integration_review import run_parallel_integration_ownership_pass
+
+        integration_ownership = await run_parallel_integration_ownership_pass(
+            self,
+            seed,
+            sorted_results,
+            execution_id,
+            stage_results,
+            lambda: _invoke_execution_authority_guard(self),
+        )
         total_duration = (datetime.now(UTC) - start_time).total_seconds()
         success_count = sum(
             1
@@ -5010,6 +5016,7 @@ class ParallelACExecutor:
             total_duration_seconds=total_duration,
             recoverable_route_pause=recoverable_route_pause,
             recoverable_coordinator_pause=recoverable_coordinator_pause,
+            integration_ownership=integration_ownership,
         )
 
     @staticmethod

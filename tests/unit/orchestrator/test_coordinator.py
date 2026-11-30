@@ -870,6 +870,19 @@ class TestBuildReviewPrompt:
         assert "a.py" in prompt
         assert "b.py" in prompt
 
+    def test_integration_contract_adds_whole_product_review(self):
+        level_ctx = LevelContext(level_number=1, completed_acs=())
+        prompt = _build_review_prompt(
+            [],
+            level_ctx,
+            1,
+            integration_context="Goal\nBuild a cohesive application",
+        )
+
+        assert "Whole Product Integration Contract" in prompt
+        assert "Build a cohesive application" in prompt
+        assert "end-to-end user flow" in prompt
+
 
 # =============================================================================
 # _parse_review_response Tests
