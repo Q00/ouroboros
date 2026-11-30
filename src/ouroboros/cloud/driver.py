@@ -162,17 +162,11 @@ class CloudDriver:
             command = state.plan[index]
             state.in_flight = {"index": index, "command": command}
             self.store.save(state)
-            child_env = build_child_env(
-                base_env={**os.environ, **(env or {})},
-                max_depth=1_000_000,
-                depth_error_factory=RuntimeError,
-                post_build=_force_noninteractive_git,
-            )
             try:
                 returncode, raw_stdout, raw_stderr, timed_out = _run_host_turn(
                     command,
                     cwd=self.store.workspace,
-                    env=child_env,
+                    env={**os.environ, **(env or {})},
                     timeout=self.step_timeout,
                 )
                 returncode, stdout, stderr = _normalize_step_result(
@@ -397,18 +391,36 @@ def _run_host_turn(
     without bound.  A new POSIX session lets a timeout terminate descendants
     before the checkpoint is committed.
     """
-    popen_options: dict[str, Any] = {
-        "cwd": cwd,
-        "env": dict(env),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": False,
-    }
     if os.name == "nt":  # pragma: no cover - exercised by the Windows CI job
-        popen_options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", command],
+            cwd=cwd,
+            env=build_child_env(
+                base_env=env,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
     else:
-        popen_options["start_new_session"] = True
-    process = subprocess.Popen(["/bin/sh", "-c", command], **popen_options)
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", command],
+            cwd=cwd,
+            env=build_child_env(
+                base_env=env,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+            start_new_session=True,
+        )
     assert process.stdout is not None
     assert process.stderr is not None
     output: list[bytes] = [b"", b""]

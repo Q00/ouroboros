@@ -58,10 +58,19 @@ class CloudState:
     next_step: int = 0
     evidence: list[dict[str, Any]] = field(default_factory=list)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
-    # A durable intent written before a host command starts.  It prevents a
+    # A durable intent written before a host command starts. It prevents a
     # disconnect after the command's side effect from silently replaying it.
-    in_flight: dict[str, Any] | None = None
+    active_step: dict[str, Any] | None = None
     verification_receipts: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def in_flight(self) -> dict[str, Any] | None:
+        """Compatibility view for state written before ``active_step``."""
+        return self.active_step
+
+    @in_flight.setter
+    def in_flight(self, value: dict[str, Any] | None) -> None:
+        self.active_step = value
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -136,22 +145,27 @@ class CloudState:
                 raise ValueError("cloud checkpoint output must be strings")
             _check_text_size(item["stdout"], MAX_OUTPUT_BYTES, "cloud checkpoint stdout")
             _check_text_size(item["stderr"], MAX_OUTPUT_BYTES, "cloud checkpoint stderr")
-        in_flight = value.get("in_flight")
-        if in_flight is not None:
-            if not isinstance(in_flight, dict):
-                raise ValueError("cloud in-flight step must be an object or null")
-            in_flight_index = in_flight.get("index")
+        active_step = value.get("active_step")
+        legacy_in_flight = value.get("in_flight")
+        if active_step is None:
+            active_step = legacy_in_flight
+        elif legacy_in_flight is not None and active_step != legacy_in_flight:
+            raise ValueError("cloud active step and in-flight step disagree")
+        if active_step is not None:
+            if not isinstance(active_step, dict):
+                raise ValueError("cloud active step must be an object or null")
+            active_step_index = active_step.get("index")
             if (
-                isinstance(in_flight_index, bool)
-                or not isinstance(in_flight_index, int)
-                or in_flight_index < 0
-                or in_flight_index >= len(plan)
+                isinstance(active_step_index, bool)
+                or not isinstance(active_step_index, int)
+                or active_step_index < 0
+                or active_step_index >= len(plan)
             ):
-                raise ValueError("cloud in-flight step index is invalid")
-            if in_flight_index != next_step:
-                raise ValueError("cloud in-flight step must match next_step")
-            if in_flight.get("command") != plan[in_flight_index]:
-                raise ValueError("cloud in-flight command does not match the plan")
+                raise ValueError("cloud active step and in-flight step index is invalid")
+            if active_step_index != next_step:
+                raise ValueError("cloud active step and in-flight step must match next_step")
+            if active_step.get("command") != plan[active_step_index]:
+                raise ValueError("cloud active step and in-flight command do not match the plan")
         receipts = _validate_records(
             value.get("verification_receipts", []), "verification receipts"
         )
@@ -166,7 +180,7 @@ class CloudState:
             next_step=next_step,
             evidence=evidence,
             checkpoints=checkpoints,
-            in_flight=dict(in_flight) if in_flight is not None else None,
+            active_step=dict(active_step) if active_step is not None else None,
             verification_receipts=receipts,
         )
 
@@ -297,6 +311,12 @@ class CloudStateStore:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
+            if os.name == "posix":
+                directory_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         finally:
             try:
                 Path(temporary).unlink()

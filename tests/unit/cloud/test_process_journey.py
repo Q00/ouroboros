@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
+
+import pytest
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 
@@ -219,3 +223,140 @@ def test_cloud_process_replanning_requires_new_evidence(tmp_path: Path) -> None:
     result = _run(workspace, "cloud", "verify", "--workspace", str(workspace))
     assert result.returncode == 1
     assert _json(result)["missing_evidence_steps"] == [0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGKILL process-group test requires POSIX")
+def test_cloud_process_crash_fails_closed_then_recovers_and_imports(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    sandbox = tmp_path / "sandbox"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    sandbox.mkdir()
+    destination.mkdir()
+
+    result = _run(source, "cloud", "init", "--workspace", str(source), "--seed", "crash")
+    assert result.returncode == 0, result.stderr
+    result = _run(
+        source,
+        "cloud",
+        "plan",
+        "printf started > crash.started; printf '%s' \"$$\" > crash.pid; sleep 30",
+        "--workspace",
+        str(source),
+    )
+    assert result.returncode == 0, result.stderr
+
+    planned_bundle = tmp_path / "planned.tar.gz"
+    result = _run(
+        source,
+        "cloud",
+        "bundle",
+        "export",
+        str(planned_bundle),
+        "--workspace",
+        str(source),
+    )
+    assert result.returncode == 0, result.stderr
+    result = _run(
+        sandbox,
+        "cloud",
+        "bundle",
+        "import",
+        str(planned_bundle),
+        "--workspace",
+        str(sandbox),
+    )
+    assert result.returncode == 0, result.stderr
+
+    crashed = subprocess.Popen(
+        [sys.executable, "-m", "ouroboros", "cloud", "next", "--workspace", str(sandbox)],
+        cwd=sandbox,
+        env=_host_env(sandbox),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    host_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 10
+        started = sandbox / "crash.started"
+        pid_path = sandbox / "crash.pid"
+        while time.monotonic() < deadline and not pid_path.exists():
+            time.sleep(0.02)
+        assert started.exists()
+        host_pid = int(pid_path.read_text(encoding="utf-8"))
+        crashed.send_signal(signal.SIGKILL)
+        assert crashed.wait(timeout=10) == -signal.SIGKILL
+        os.killpg(host_pid, signal.SIGKILL)
+
+        state = json.loads(
+            (sandbox / ".ouroboros-cloud" / "state.json").read_text(encoding="utf-8")
+        )
+        assert state["active_step"] == {"command": state["plan"][0], "index": 0}
+
+        result = _run(sandbox, "cloud", "verify", "--workspace", str(sandbox))
+        assert result.returncode == 1
+        assert _json(result)["recovery_required"] is True
+
+        result = _run(
+            sandbox,
+            "cloud",
+            "recover",
+            "137",
+            "--stdout",
+            "crash observed",
+            "--workspace",
+            str(sandbox),
+        )
+        assert result.returncode == 0, result.stderr
+        result = _run(
+            sandbox,
+            "cloud",
+            "record-evidence",
+            "crash",
+            "recovered",
+            "--step",
+            "0",
+            "--workspace",
+            str(sandbox),
+        )
+        assert result.returncode == 0, result.stderr
+        result = _run(sandbox, "cloud", "verify", "--workspace", str(sandbox))
+        assert result.returncode == 1
+
+        recovered_bundle = tmp_path / "recovered.tar.gz"
+        result = _run(
+            sandbox,
+            "cloud",
+            "bundle",
+            "export",
+            str(recovered_bundle),
+            "--workspace",
+            str(sandbox),
+        )
+        assert result.returncode == 0, result.stderr
+        result = _run(
+            destination,
+            "cloud",
+            "bundle",
+            "import",
+            str(recovered_bundle),
+            "--workspace",
+            str(destination),
+        )
+        assert result.returncode == 0, result.stderr
+        result = _run(destination, "cloud", "verify", "--workspace", str(destination))
+        assert result.returncode == 1
+        assert _json(result)["failed_steps"] == [0]
+    finally:
+        if crashed.poll() is None:
+            crashed.kill()
+            crashed.wait()
+        if host_pid is not None:
+            try:
+                os.killpg(host_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        crashed.communicate(timeout=10)
