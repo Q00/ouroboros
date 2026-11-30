@@ -83,6 +83,7 @@ async def test_watchdog_cancel_cannot_bypass_conditional_append_paths(
     ("field", "value", "message"),
     [
         ("reason", "manual", "canonical cancellation reason"),
+        ("fired_at", "not-a-timestamp", "valid fired_at timestamp"),
         ("elapsed_seconds", True, "non-negative integer elapsed_seconds"),
         ("configured_budget_seconds", -1, "non-negative integer configured_budget_seconds"),
         ("session_started_at", "", "non-empty session_started_at"),
@@ -102,6 +103,20 @@ async def test_watchdog_cas_rejects_malformed_payload(
         await event_store.append_watchdog_cancel_if_absent(event)
 
     assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "malformed-watchdog") == []
+
+
+@pytest.mark.asyncio
+async def test_watchdog_cas_rejects_inconsistent_elapsed_metadata(
+    event_store: EventStore,
+) -> None:
+    """A cancellation cannot claim an elapsed value unrelated to its timestamps."""
+    original = _cancel_event("inconsistent-watchdog")
+    event = original.model_copy(update={"data": {**original.data, "elapsed_seconds": 11}})
+
+    with pytest.raises(PersistenceError, match="match the timestamps"):
+        await event_store.append_watchdog_cancel_if_absent(event)
+
+    assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "inconsistent-watchdog") == []
 
 
 @pytest.mark.asyncio

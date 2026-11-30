@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 import logging
 from typing import Any
 
@@ -55,13 +56,30 @@ def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
             operation=operation,
             details={"event_id": event.id, "reason": data.get("reason")},
         )
+    timestamps: dict[str, datetime] = {}
     for key in ("session_started_at", "fired_at"):
-        if not isinstance(data.get(key), str) or not data[key].strip():
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
             raise PersistenceError(
                 f"Conditional watchdog append requires a non-empty {key}.",
                 operation=operation,
                 details={"event_id": event.id, "field": key},
             )
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise PersistenceError(
+                f"Conditional watchdog append requires a valid {key} timestamp.",
+                operation=operation,
+                details={"event_id": event.id, "field": key},
+            ) from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise PersistenceError(
+                f"Conditional watchdog append requires a timezone-aware {key} timestamp.",
+                operation=operation,
+                details={"event_id": event.id, "field": key},
+            )
+        timestamps[key] = parsed.astimezone(UTC)
     for key in ("elapsed_seconds", "configured_budget_seconds"):
         value = data.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -70,6 +88,28 @@ def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
                 operation=operation,
                 details={"event_id": event.id, "field": key},
             )
+    elapsed_seconds = data["elapsed_seconds"]
+    if timestamps["fired_at"] < timestamps["session_started_at"]:
+        raise PersistenceError(
+            "Conditional watchdog append requires fired_at at or after session_started_at.",
+            operation=operation,
+            details={"event_id": event.id},
+        )
+    expected_elapsed = int(
+        (timestamps["fired_at"] - timestamps["session_started_at"]).total_seconds()
+    )
+    if elapsed_seconds != expected_elapsed:
+        raise PersistenceError(
+            "Conditional watchdog append requires elapsed_seconds to match the timestamps.",
+            operation=operation,
+            details={"event_id": event.id, "expected_elapsed_seconds": expected_elapsed},
+        )
+    if elapsed_seconds <= data["configured_budget_seconds"]:
+        raise PersistenceError(
+            "Conditional watchdog append requires elapsed_seconds to exceed the budget.",
+            operation=operation,
+            details={"event_id": event.id},
+        )
     return event
 
 

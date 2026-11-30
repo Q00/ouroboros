@@ -221,6 +221,7 @@ class Watchdog:
         budget = self._controls.session_wall_clock_seconds
         replayed = await self._replay_existing_decision(
             session_id=session_id,
+            session_started_at=session_started_at,
             fired_at_default=now,
             elapsed_seconds_default=elapsed_seconds,
             budget_default=budget,
@@ -251,6 +252,12 @@ class Watchdog:
         )
         if isinstance(self._appender, _AtomicWatchdogEventAppender):
             persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
+            if not _is_valid_cancel_event(
+                persisted_event,
+                session_id=session_id,
+                session_started_at=session_started_at,
+            ):
+                raise ValueError("Watchdog atomic appender returned an invalid cancellation event")
             decision = self._decision_from_event(
                 persisted_event,
                 session_id=session_id,
@@ -307,6 +314,7 @@ class Watchdog:
         self,
         *,
         session_id: str,
+        session_started_at: datetime,
         fired_at_default: datetime,
         elapsed_seconds_default: int,
         budget_default: int,
@@ -316,18 +324,14 @@ class Watchdog:
             existing = await self._appender.query_events(
                 aggregate_id=session_id,
                 event_type=WATCHDOG_CANCEL_EVENT_TYPE,
-                limit=1,
+                limit=50,
             )
             for event in existing:
-                if not isinstance(event, BaseEvent):
-                    continue
-                if (
-                    event.type != WATCHDOG_CANCEL_EVENT_TYPE
-                    or event.aggregate_type != WATCHDOG_AGGREGATE_TYPE
-                    or event.aggregate_id != session_id
+                if not _is_valid_cancel_event(
+                    event,
+                    session_id=session_id,
+                    session_started_at=session_started_at,
                 ):
-                    continue
-                if not _is_valid_cancel_event_data(event.data):
                     continue
                 self._fired_sessions.add(session_id)
                 return self._decision_from_event(
@@ -399,3 +403,33 @@ def _is_valid_cancel_event_data(data: object) -> bool:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return False
     return True
+
+
+def _is_valid_cancel_event(
+    event: object,
+    *,
+    session_id: str,
+    session_started_at: datetime,
+) -> bool:
+    """Accept a replay or CAS winner only when it matches the requested session."""
+    if not isinstance(event, BaseEvent):
+        return False
+    if (
+        event.type != WATCHDOG_CANCEL_EVENT_TYPE
+        or event.aggregate_type != WATCHDOG_AGGREGATE_TYPE
+        or event.aggregate_id != session_id
+    ):
+        return False
+    if not _is_valid_cancel_event_data(event.data):
+        return False
+    persisted_started = _coerce_datetime(event.data["session_started_at"])
+    fired_at = _coerce_datetime(event.data["fired_at"])
+    if persisted_started != session_started_at or fired_at is None:
+        return False
+    elapsed_seconds = event.data["elapsed_seconds"]
+    configured_budget = event.data["configured_budget_seconds"]
+    return (
+        fired_at >= persisted_started
+        and int((fired_at - persisted_started).total_seconds()) == elapsed_seconds
+        and elapsed_seconds > configured_budget
+    )

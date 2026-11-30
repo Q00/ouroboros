@@ -330,6 +330,67 @@ async def test_concurrent_watchdogs_append_only_one_cancel_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_atomic_appender_winner_must_match_requested_session() -> None:
+    """A broken CAS adapter cannot redirect a cancellation decision."""
+    started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
+
+    class WrongWinnerAppender(_CapturingAppender):
+        async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+            return event.model_copy(update={"aggregate_id": "other-session"})
+
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=WrongWinnerAppender(),
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+
+    with pytest.raises(ValueError, match="invalid cancellation event"):
+        await watchdog.check(session_id="requested-session", session_started_at=started)
+
+
+@pytest.mark.asyncio
+async def test_replay_skips_invalid_row_and_uses_later_valid_winner() -> None:
+    """A corrupt newest row cannot hide a valid durable cancellation."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    fired_at = started + timedelta(seconds=60)
+    appender = _CapturingAppender()
+    appender.events.extend(
+        [
+            BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="multi-row-session",
+                data={"reason": "manual"},
+            ),
+            BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="multi-row-session",
+                data={
+                    "reason": "wall_clock_exceeded",
+                    "session_started_at": started.isoformat(),
+                    "fired_at": fired_at.isoformat(),
+                    "elapsed_seconds": 60,
+                    "configured_budget_seconds": 10,
+                },
+            ),
+        ]
+    )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=120)),
+    )
+
+    decision = await watchdog.check(session_id="multi-row-session", session_started_at=started)
+
+    assert decision is not None
+    assert decision.fired_at == fired_at
+    assert decision.elapsed_seconds == 60
+    assert len(appender.events) == 2
+
+
+@pytest.mark.asyncio
 async def test_malformed_replay_row_does_not_claim_watchdog_decision() -> None:
     """A malformed persisted row is ignored and replaced by a valid decision."""
     started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
@@ -524,6 +585,8 @@ async def test_replayed_offset_timestamp_is_normalized_to_utc() -> None:
             aggregate_type=WATCHDOG_AGGREGATE_TYPE,
             aggregate_id="offset-session",
             data={
+                "reason": "wall_clock_exceeded",
+                "session_started_at": started.isoformat(),
                 "fired_at": "2026-05-22T12:01:00+02:00",
                 "elapsed_seconds": 60,
                 "configured_budget_seconds": 10,
