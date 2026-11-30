@@ -379,3 +379,21 @@ Round-6 evidence:
   fake host and VM transports. No provider-side execution is claimed.
 - **[Unverified: live paid Grokbot account]** No paid live Grok Bot account,
   provider VM, private Bot API, or cloud-side execution was available.
+
+## Round 7 p99, backpressure, and resource-ceiling audit
+
+Round 7 was audited on **2026-11-30** at the branch tip before the final gate run.
+
+The adversarial pass reproduced three concrete weaknesses in the Round 6 runtime.
+
+- Unique dispatches had only per-correlation locking. A burst could create an unbounded set of transport calls and waiting tasks.
+- Artifact collection hashed every returned file synchronously without a byte ceiling. A large artifact could monopolize the event loop and delay unrelated work.
+- A provider could return an unbounded artifact list before the receipt path validated it, increasing CPU and memory pressure during response normalization.
+
+The runtime now uses bounded admission with configurable `max_concurrent_executions` and `max_queue_size`. Excess callers receive `VMBackpressureError` before a durable execution claim is created. `resource_snapshot` exposes active and queued counts for host health reporting. Artifact collection limits both path count and total bytes hashed per response.
+
+New automated coverage includes a blocking burst that proves one active execution, one queued execution, and deterministic rejection of the third caller. A 32-dispatch burst proves active work never exceeds a three-execution ceiling. Artifact tests prove both byte and path limits fail closed.
+
+The local burst benchmark used 64 fake VM calls with a 3 ms service delay and a four-execution ceiling. It measured `max_active=4`, `p50=29.40 ms`, `p99=52.08 ms`, and `wall=59.35 ms`. The final resource snapshot was `active_executions=0` and `queued_executions=0`.
+
+Round 7 evidence is **[Verified locally]** for the focused integration suite, targeted Ruff, the burst benchmark, and the source changes. VM execution remains **[Simulated VM/Fake Host E2E]**. A paid live Grok Bot account, provider-side VM, private Bot API, and cloud execution remain **[Unverified: live paid Grokbot account]**.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
@@ -28,6 +29,10 @@ from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
 
 class VMRuntimeError(RuntimeError):
     """Base error for the VM runtime bridge."""
+
+
+class VMBackpressureError(VMRuntimeError):
+    """The runtime has reached its configured execution queue ceiling."""
 
 
 class VMPathError(VMRuntimeError):
@@ -52,6 +57,85 @@ class VMTransportTimeout(VMTransportError):
     def __init__(self, message: str, *, execution_id: str | None = None) -> None:
         super().__init__(message)
         self.execution_id = execution_id
+
+
+@dataclass(frozen=True, slots=True)
+class VMResourceSnapshot:
+    """Current bounded-admission counters for one runtime instance."""
+
+    active_executions: int
+    queued_executions: int
+    max_concurrent_executions: int
+    max_queue_size: int
+
+
+class _ExecutionAdmission:
+    """Bound transport work and reject excess callers before they allocate state."""
+
+    def __init__(self, max_concurrent: int, max_queue: int) -> None:
+        self.max_concurrent = max_concurrent
+        self.max_queue = max_queue
+        self._slots = asyncio.Semaphore(max_concurrent)
+        self._guard = asyncio.Lock()
+        self._active = 0
+        self._queued = 0
+
+    @property
+    def active(self) -> int:
+        return self._active
+
+    @property
+    def queued(self) -> int:
+        return self._queued
+
+    @asynccontextmanager
+    async def slot(self):
+        """Wait for one execution slot while enforcing the total queue ceiling."""
+        registered = False
+        slot_acquired = False
+        active_registered = False
+        async with self._guard:
+            if self._active + self._queued >= self.max_concurrent + self.max_queue:
+                raise VMBackpressureError(
+                    "VM execution queue is full "
+                    f"(active={self._active}, queued={self._queued}, "
+                    f"max_concurrent={self.max_concurrent}, max_queue={self.max_queue})"
+                )
+            self._queued += 1
+            registered = True
+        try:
+            await self._slots.acquire()
+            slot_acquired = True
+            async with self._guard:
+                self._queued -= 1
+                self._active += 1
+                registered = False
+                active_registered = True
+            yield
+        except BaseException:
+            if registered or active_registered:
+                async with self._guard:
+                    if registered:
+                        self._queued -= 1
+                        registered = False
+                    if active_registered:
+                        self._active -= 1
+                        active_registered = False
+            if slot_acquired:
+                self._slots.release()
+            raise
+        else:
+            async with self._guard:
+                self._active -= 1
+            self._slots.release()
+
+    def snapshot(self) -> VMResourceSnapshot:
+        return VMResourceSnapshot(
+            active_executions=self._active,
+            queued_executions=self._queued,
+            max_concurrent_executions=self.max_concurrent,
+            max_queue_size=self.max_queue,
+        )
 
 
 def _path_text(value: str | os.PathLike[str], label: str) -> str:
@@ -636,6 +720,10 @@ class VMPersonalAgentRuntime:
         receipt_store: VMReceiptStore | None = None,
         default_timeout_seconds: float = 300.0,
         max_output_chars: int = 64 * 1024,
+        max_concurrent_executions: int = 8,
+        max_queue_size: int = 128,
+        max_artifact_paths: int = 128,
+        max_artifact_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         if (
             isinstance(default_timeout_seconds, bool)
@@ -651,12 +739,44 @@ class VMPersonalAgentRuntime:
             or max_output_chars <= 0
         ):
             raise VMRuntimeError("max_output_chars must be a positive integer")
+        if (
+            not isinstance(max_concurrent_executions, int)
+            or isinstance(max_concurrent_executions, bool)
+            or max_concurrent_executions <= 0
+        ):
+            raise VMRuntimeError("max_concurrent_executions must be a positive integer")
+        if (
+            not isinstance(max_queue_size, int)
+            or isinstance(max_queue_size, bool)
+            or max_queue_size < 0
+        ):
+            raise VMRuntimeError("max_queue_size must be a non-negative integer")
+        if (
+            not isinstance(max_artifact_paths, int)
+            or isinstance(max_artifact_paths, bool)
+            or max_artifact_paths <= 0
+        ):
+            raise VMRuntimeError("max_artifact_paths must be a positive integer")
+        if (
+            not isinstance(max_artifact_bytes, int)
+            or isinstance(max_artifact_bytes, bool)
+            or max_artifact_bytes <= 0
+        ):
+            raise VMRuntimeError("max_artifact_bytes must be a positive integer")
         self.transport = transport
         self.workspace = workspace
         self.receipt_store = receipt_store or MemoryVMReceiptStore()
         self.default_timeout_seconds = default_timeout_seconds
         self.max_output_chars = max_output_chars
+        self.max_artifact_paths = max_artifact_paths
+        self.max_artifact_bytes = max_artifact_bytes
         self._locks = KeyedAsyncLockPool()
+        self._admission = _ExecutionAdmission(max_concurrent_executions, max_queue_size)
+
+    @property
+    def resource_snapshot(self) -> VMResourceSnapshot:
+        """Return bounded execution and queue counters for health reporting."""
+        return self._admission.snapshot()
 
     async def execute_command(
         self,
@@ -670,8 +790,7 @@ class VMPersonalAgentRuntime:
         idempotency_key: str | None = None,
     ) -> VMExecutionReceipt:
         """Execute one command, or return the durable receipt for its retry."""
-        if isinstance(artifact_paths, (str, bytes)):
-            raise VMRuntimeError("artifact_paths must be an iterable of text paths")
+        artifact_paths = _bounded_paths(artifact_paths, self.max_artifact_paths)
         request = VMExecutionRequest(
             dispatch_id=dispatch_id,
             session_id=session_id,
@@ -680,7 +799,7 @@ class VMPersonalAgentRuntime:
             timeout_seconds=(
                 self.default_timeout_seconds if timeout_seconds is None else timeout_seconds
             ),
-            artifact_paths=tuple(artifact_paths),
+            artifact_paths=artifact_paths,
             idempotency_key=idempotency_key,
         )
         return await self._execute_request(request)
@@ -746,12 +865,14 @@ class VMPersonalAgentRuntime:
             self._validate_receipt_match(current, request)
             if current.is_terminal:
                 return current
-            return await self._resume_or_recover(current, request)
+            async with self._admission.slot():
+                return await self._resume_or_recover(current, request)
 
     def collect_artifacts(self, paths: Iterable[str]) -> tuple[VMArtifact, ...]:
         """Collect metadata only for files within the approved workspace."""
         artifacts: list[VMArtifact] = []
-        for path in paths:
+        total_bytes = 0
+        for path in _bounded_paths(paths, self.max_artifact_paths):
             if not isinstance(path, str) or not path.strip():
                 raise VMPathError("artifact paths must be non-empty strings")
             host_path = self.workspace.resolve_artifact_path(path)
@@ -763,9 +884,10 @@ class VMPersonalAgentRuntime:
             if not host_path.is_file():
                 raise VMPathError(f"artifact path is not a regular file: {path}")
             try:
-                size, digest = _hash_file(host_path)
+                size, digest = _hash_file(host_path, self.max_artifact_bytes - total_bytes)
             except OSError as exc:
                 raise VMPathError(f"artifact path cannot be read: {path}") from exc
+            total_bytes += size
             artifacts.append(VMArtifact(relative, vm_path, True, size, digest))
         return tuple(artifacts)
 
@@ -778,31 +900,34 @@ class VMPersonalAgentRuntime:
                 self._validate_receipt_match(existing, transport_request)
                 if existing.is_terminal:
                     return existing
-                return await self._resume_or_recover(existing, transport_request)
+                async with self._admission.slot():
+                    return await self._resume_or_recover(existing, transport_request)
 
-            started = _now()
-            running = VMExecutionReceipt(
-                dispatch_id=request.dispatch_id,
-                session_id=request.session_id,
-                idempotency_key=key,
-                status="running",
-                command=request.command,
-                host_workspace=transport_request.host_workspace or str(self.workspace.host_root),
-                vm_workspace=transport_request.vm_workspace or str(self.workspace.vm_root),
-                timeout_seconds=request.timeout_seconds,
-                artifact_paths=request.artifact_paths,
-                started_at=started,
-            )
-            claim = getattr(self.receipt_store, "put_if_absent", None)
-            existing_after_claim = (
-                claim(running) if callable(claim) else self._put_without_claim(running)
-            )
-            if existing_after_claim is not None:
-                self._validate_receipt_match(existing_after_claim, transport_request)
-                if existing_after_claim.is_terminal:
-                    return existing_after_claim
-                return await self._resume_or_recover(existing_after_claim, transport_request)
-            return await self._call_and_store(running, transport_request, resume=False)
+            async with self._admission.slot():
+                started = _now()
+                running = VMExecutionReceipt(
+                    dispatch_id=request.dispatch_id,
+                    session_id=request.session_id,
+                    idempotency_key=key,
+                    status="running",
+                    command=request.command,
+                    host_workspace=transport_request.host_workspace
+                    or str(self.workspace.host_root),
+                    vm_workspace=transport_request.vm_workspace or str(self.workspace.vm_root),
+                    timeout_seconds=request.timeout_seconds,
+                    artifact_paths=request.artifact_paths,
+                    started_at=started,
+                )
+                claim = getattr(self.receipt_store, "put_if_absent", None)
+                existing_after_claim = (
+                    claim(running) if callable(claim) else self._put_without_claim(running)
+                )
+                if existing_after_claim is not None:
+                    self._validate_receipt_match(existing_after_claim, transport_request)
+                    if existing_after_claim.is_terminal:
+                        return existing_after_claim
+                    return await self._resume_or_recover(existing_after_claim, transport_request)
+                return await self._call_and_store(running, transport_request, resume=False)
 
     def _put_without_claim(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
         """Keep compatibility with third-party stores predating atomic claims."""
@@ -983,7 +1108,9 @@ class VMPersonalAgentRuntime:
             status = "failed"
         if status in _REMOTE_RUNNING_STATUSES:
             status = "running"
-        artifact_paths = _artifact_paths(payload, request.artifact_paths)
+        artifact_paths = _artifact_paths(
+            payload, request.artifact_paths, max_paths=self.max_artifact_paths
+        )
         artifacts = self.collect_artifacts(artifact_paths)
         stdout, stdout_truncated = _truncate_text(
             _optional_text(payload, "stdout") or _optional_text(payload, "output") or "",
@@ -1177,32 +1304,62 @@ def _response_exit_code(values: Mapping[str, Any]) -> int | None:
     return value
 
 
-def _artifact_paths(payload: Mapping[str, Any], requested: Iterable[str]) -> tuple[str, ...]:
-    paths = list(requested)
+def _bounded_paths(paths: Iterable[str], limit: int) -> tuple[str, ...]:
+    if isinstance(paths, (str, bytes)):
+        raise VMRuntimeError("artifact_paths must be an iterable of text paths")
+    try:
+        iterator = iter(paths)
+    except TypeError as exc:
+        raise VMRuntimeError("artifact_paths must be an iterable of text paths") from exc
+    bounded: list[str] = []
+    for index, path in enumerate(iterator):
+        if index >= limit:
+            raise VMRuntimeError(f"artifact_paths cannot contain more than {limit} paths")
+        bounded.append(path)
+    return tuple(bounded)
+
+
+def _artifact_paths(
+    payload: Mapping[str, Any], requested: Iterable[str], *, max_paths: int
+) -> tuple[str, ...]:
+    paths = list(_bounded_paths(requested, max_paths))
+    seen = set(paths)
     if "artifacts" not in payload or payload["artifacts"] is None:
-        return tuple(dict.fromkeys(paths))
+        return tuple(paths)
     remote = payload["artifacts"]
     if not isinstance(remote, Iterable) or isinstance(remote, (str, bytes, Mapping)):
         raise VMTransportError("VM artifacts must be a list of paths or path objects")
-    for item in remote:
+    for index, item in enumerate(remote):
+        if index >= max_paths or len(paths) >= max_paths:
+            raise VMTransportError(f"VM artifacts cannot contain more than {max_paths} paths")
         if isinstance(item, str) and item.strip():
-            paths.append(item)
+            path = item
         elif isinstance(item, Mapping) and isinstance(item.get("path"), str):
             if not item["path"].strip():
                 raise VMTransportError("VM artifact path must be non-empty text")
-            paths.append(item["path"])
+            path = item["path"]
         else:
             raise VMTransportError("VM artifacts must contain path strings or path objects")
-    return tuple(dict.fromkeys(paths))
+        if path not in seen:
+            paths.append(path)
+            seen.add(path)
+    return tuple(paths)
 
 
-def _hash_file(path: Path) -> tuple[int, str]:
+def _hash_file(path: Path, max_bytes: int) -> tuple[int, str]:
+    try:
+        if path.stat().st_size > max_bytes:
+            raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
+    except OSError as exc:
+        raise VMPathError(f"artifact path cannot be read: {path}") from exc
     digest = hashlib.sha256()
     size = 0
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             size += len(chunk)
+            if size > max_bytes:
+                raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
             digest.update(chunk)
     return size, digest.hexdigest()
 
@@ -1234,6 +1391,7 @@ __all__ = [
     "ResumableVMTransport",
     "CancellableVMTransport",
     "VMArtifact",
+    "VMBackpressureError",
     "VMCommandTransport",
     "VMExecutionReceipt",
     "VMExecutionRequest",
@@ -1242,6 +1400,7 @@ __all__ = [
     "VMPathError",
     "VMReceiptStore",
     "VMRuntimeError",
+    "VMResourceSnapshot",
     "VMTransport",
     "VMTransportDisconnected",
     "VMTransportTimeout",

@@ -17,6 +17,7 @@ from ouroboros.integrations import (
     JsonVMReceiptStore,
     MCPVMTransport,
     MemoryVMReceiptStore,
+    VMBackpressureError,
     VMExecutionRequest,
     VMPathError,
     VMPersonalAgentRuntime,
@@ -997,4 +998,122 @@ async def test_dispatch_object_uses_prompt_and_rejects_unapproved_working_direct
                 "prompt": "do not run",
                 "working_directory": str(tmp_path.parent),
             }
+        )
+
+
+@pytest.mark.asyncio
+async def test_burst_admission_caps_active_work_and_rejects_excess_queue(
+    tmp_path: Path,
+) -> None:
+    class BlockingCommand:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+            self.active = 0
+            self.max_active = 0
+
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            self.started.set()
+            try:
+                await self.release.wait()
+                return {"status": "completed", "exit_code": 0}
+            finally:
+                self.active -= 1
+
+    target = BlockingCommand()
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(target),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_concurrent_executions=1,
+        max_queue_size=1,
+    )
+
+    first = asyncio.create_task(
+        runtime.execute_command("first", dispatch_id="first", session_id="s")
+    )
+    await target.started.wait()
+    second = asyncio.create_task(
+        runtime.execute_command("second", dispatch_id="second", session_id="s")
+    )
+    for _ in range(20):
+        if runtime.resource_snapshot.queued_executions == 1:
+            break
+        await asyncio.sleep(0)
+
+    assert runtime.resource_snapshot.active_executions == 1
+    assert runtime.resource_snapshot.queued_executions == 1
+    third = runtime.execute_command("third", dispatch_id="third", session_id="s")
+    with pytest.raises(VMBackpressureError, match="queue is full"):
+        await third
+
+    target.release.set()
+    first_result, second_result = await asyncio.gather(first, second)
+
+    assert first_result.status == "completed"
+    assert second_result.status == "completed"
+    assert target.max_active == 1
+    assert runtime.resource_snapshot.active_executions == 0
+    assert runtime.resource_snapshot.queued_executions == 0
+
+
+@pytest.mark.asyncio
+async def test_burst_resource_snapshot_never_exceeds_concurrency_ceiling(tmp_path: Path) -> None:
+    class YieldingCommand:
+        def __init__(self) -> None:
+            self.active = 0
+            self.max_active = 0
+
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            try:
+                await asyncio.sleep(0)
+                return {"status": "completed", "exit_code": 0}
+            finally:
+                self.active -= 1
+
+    target = YieldingCommand()
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(target),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_concurrent_executions=3,
+        max_queue_size=64,
+    )
+
+    receipts = await asyncio.gather(
+        *(
+            runtime.execute_command("burst", dispatch_id=f"burst-{index}", session_id="s")
+            for index in range(32)
+        )
+    )
+
+    assert {receipt.status for receipt in receipts} == {"completed"}
+    assert target.max_active <= 3
+    assert runtime.resource_snapshot.max_concurrent_executions == 3
+    assert runtime.resource_snapshot.active_executions == 0
+    assert runtime.resource_snapshot.queued_executions == 0
+
+
+def test_artifact_collection_enforces_byte_and_count_ceilings(tmp_path: Path) -> None:
+    artifact = tmp_path / "large.bin"
+    artifact.write_bytes(b"0123456789")
+    runtime = VMPersonalAgentRuntime(
+        RecordingCommand(),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_artifact_bytes=4,
+        max_artifact_paths=1,
+    )
+
+    with pytest.raises(VMPathError, match="resource ceiling"):
+        runtime.collect_artifacts(["large.bin"])
+    with pytest.raises(VMRuntimeError, match="more than 1 paths"):
+        asyncio.run(
+            runtime.execute_command(
+                "verify",
+                dispatch_id="too-many-artifacts",
+                session_id="s",
+                artifact_paths=("one", "two"),
+            )
         )
