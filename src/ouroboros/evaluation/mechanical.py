@@ -174,14 +174,31 @@ async def run_command(
     except ValueError as e:
         return CommandResult(return_code=-1, stdout="", stderr=str(e))
     try:
-        process = await asyncio.create_subprocess_exec(
-            *prepared_command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=working_dir,
-            env=env,
-            **_spawn_kwargs(),
+        # Shield process creation so cancellation cannot cancel the spawn after
+        # the OS has created the child but before this coroutine receives its
+        # Process handle. The cancellation path then collects and cleans up the
+        # handle instead of orphaning a child it cannot signal.
+        spawn_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *prepared_command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=working_dir,
+                env=env,
+                **_spawn_kwargs(),
+            )
         )
+        try:
+            process = await asyncio.shield(spawn_task)
+        except asyncio.CancelledError:
+            try:
+                process = await asyncio.shield(spawn_task)
+            except BaseException:
+                # Preserve caller cancellation when the shielded spawn itself
+                # fails while the cancellation is being delivered.
+                raise asyncio.CancelledError from None
+            await _kill_and_reap(process)
+            raise
 
         try:
             stdout, stderr = await asyncio.wait_for(
