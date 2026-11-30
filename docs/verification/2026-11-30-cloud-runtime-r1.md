@@ -347,3 +347,39 @@ The default deadline and ceilings are process-local policy values; callers that
 need a different host budget must construct `CloudDriver` with explicit limits.
 The command remains shell-based by design, so the runtime does not claim to
 contain effects produced by a command that launches its own detached children.
+
+## Round 8 — maintainer-readiness and failure-path audit
+
+The adversarial review of `origin/main...HEAD` found three additional gaps:
+
+1. Evidence names had no size limit. A valid single record could inflate the
+   workspace-local state by megabytes and increase every later state rewrite.
+2. Recovery accepted observed output through a separate path from normal
+   execution. Oversized output could therefore fail late in persistence rather
+   than receive the same bounded failure receipt as a regular host turn.
+3. Bundle export wrote directly to its destination. An archive or filesystem
+   failure after truncation could destroy a previously usable bundle.
+
+The runtime now caps evidence names at 256 bytes, applies the normal output
+ceiling and return code 125 during recovery, and writes bundles to a temporary
+file before atomically replacing the requested destination. New regressions
+cover all three cases, including preservation of an existing bundle when
+archive creation fails.
+
+### Round 8 empirical evidence
+
+- `uv run pytest tests/unit/cloud tests/unit/cli/test_cli_telemetry.py -q` —
+  **69 passed**.
+- `uv run pytest tests/ -k 'cloud' -q` — **74 passed, 8 skipped**.
+- `python3 scripts/check-module-size.py --baseline-ref origin/main` — **OK**.
+- `uv run ruff format --check src/ tests/` — **OK**.
+- `uv run ruff check src/ tests/` — **OK**.
+- `uv run mypy src/ouroboros` — **OK**.
+- `gh pr checks 3129 --repo Q00/ouroboros` reported all completed checks
+  successful; the platform-specific runtime and Python 3.12 jobs had not yet
+  produced a completed result at the time of inspection.
+- Safe live Aside verification used a fresh ChatGPT Work chat and reached the
+  managed cloud terminal. It reported Linux `6.18.57`, clone status `0`, and
+  virtual-environment status `1`; installation and final verification were not
+  run because `ensurepip` was unavailable and the image requested
+  `python3.13-venv`. No live roundtrip pass is claimed.

@@ -14,6 +14,7 @@ from ouroboros.cloud.limits import (
     DEFAULT_LOCK_TIMEOUT_SECONDS,
     DEFAULT_STEP_TIMEOUT_SECONDS,
     MAX_COMMAND_BYTES,
+    MAX_EVIDENCE_NAME_BYTES,
     MAX_EVIDENCE_RECORDS,
     MAX_EVIDENCE_VALUE_BYTES,
     MAX_OUTPUT_BYTES,
@@ -169,15 +170,9 @@ class CloudDriver:
                     check=False,
                     timeout=self.step_timeout,
                 )
-                stdout = _bounded_text(completed.stdout)
-                stderr = _bounded_text(completed.stderr)
-                returncode = completed.returncode
-                if stdout != completed.stdout or stderr != completed.stderr:
-                    returncode = _OUTPUT_LIMIT_RETURN_CODE
-                    stderr = _append_failure(
-                        stderr,
-                        f"cloud step output exceeded the {MAX_OUTPUT_BYTES}-byte resource ceiling",
-                    )
+                returncode, stdout, stderr = _normalize_step_result(
+                    completed.returncode, completed.stdout, completed.stderr
+                )
             except subprocess.TimeoutExpired as exc:
                 stdout = _bounded_text(_timeout_output(exc.stdout))
                 stderr = _bounded_text(_timeout_output(exc.stderr))
@@ -208,6 +203,7 @@ class CloudDriver:
             raise ValueError("cloud recovery returncode must be an integer")
         if not isinstance(stdout, str) or not isinstance(stderr, str):
             raise ValueError("cloud recovery output must be strings")
+        returncode, stdout, stderr = _normalize_step_result(returncode, stdout, stderr)
         with self.store.lock():
             state = self.store.load()
             if state.in_flight is None:
@@ -224,6 +220,10 @@ class CloudDriver:
     def record_evidence(self, name: str, value: Any, step: int | None = None) -> CloudState:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("cloud evidence name must not be empty")
+        if len(name.encode("utf-8")) > MAX_EVIDENCE_NAME_BYTES:
+            raise ValueError(
+                f"cloud evidence name exceeds the {MAX_EVIDENCE_NAME_BYTES}-byte resource ceiling"
+            )
         if step is not None and (isinstance(step, bool) or not isinstance(step, int) or step < 0):
             raise ValueError("cloud evidence step must be a non-negative integer")
         try:
@@ -344,6 +344,21 @@ def _append_failure(stderr: str, message: str) -> str:
     available = max(0, MAX_OUTPUT_BYTES - len(suffix.encode("utf-8")))
     prefix = stderr.encode("utf-8")[:available].decode("utf-8", errors="ignore")
     return prefix + suffix
+
+
+def _normalize_step_result(
+    returncode: int, stdout: str | bytes | None, stderr: str | bytes | None
+) -> tuple[int, str, str]:
+    """Apply the same bounded-output contract to execution and recovery paths."""
+    bounded_stdout = _bounded_text(stdout)
+    bounded_stderr = _bounded_text(stderr)
+    if bounded_stdout != stdout or bounded_stderr != stderr:
+        bounded_stderr = _append_failure(
+            bounded_stderr,
+            f"cloud step output exceeded the {MAX_OUTPUT_BYTES}-byte resource ceiling",
+        )
+        return _OUTPUT_LIMIT_RETURN_CODE, bounded_stdout, bounded_stderr
+    return returncode, bounded_stdout, bounded_stderr
 
 
 def _checkpoint_errors(state: CloudState) -> list[int]:

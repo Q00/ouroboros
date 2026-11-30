@@ -20,6 +20,7 @@ from ouroboros.cloud.environment import detect_environment
 from ouroboros.cloud.limits import (
     DEFAULT_LOCK_TIMEOUT_SECONDS,
     MAX_COMMAND_BYTES,
+    MAX_EVIDENCE_NAME_BYTES,
     MAX_EVIDENCE_RECORDS,
     MAX_EVIDENCE_VALUE_BYTES,
     MAX_OUTPUT_BYTES,
@@ -222,6 +223,24 @@ def test_bundle_export_is_byte_for_byte_deterministic(tmp_path: Path) -> None:
     second = export_bundle(source, tmp_path / "second.tar.gz")
 
     assert first.read_bytes() == second.read_bytes()
+
+
+def test_bundle_export_preserves_an_existing_destination_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    CloudDriver(source).init()
+    destination = tmp_path / "existing.tar.gz"
+    destination.write_bytes(b"previous bundle")
+
+    def fail_archive(*_args: object, **_kwargs: object) -> object:
+        raise OSError("simulated archive failure")
+
+    monkeypatch.setattr(bundle_module.tarfile, "open", fail_archive)
+    with pytest.raises(OSError, match="simulated archive failure"):
+        export_bundle(source, destination)
+
+    assert destination.read_bytes() == b"previous bundle"
 
 
 def test_corrupt_bundle_does_not_replace_valid_checkpoint(tmp_path: Path) -> None:
@@ -438,6 +457,22 @@ def test_interrupted_step_is_not_replayed_and_can_be_recovered(
     restarted.record_evidence("command", "observed")
     assert restarted.verify()
     assert (tmp_path / "side-effect.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_recovery_applies_the_same_output_ceiling_as_execution(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    state = driver.state
+    state.in_flight = {"index": 0, "command": "true"}
+    driver.store.save(state)
+
+    recovered = driver.recover(returncode=0, stdout="x" * (MAX_OUTPUT_BYTES + 1))
+
+    assert recovered.returncode == 125
+    assert len(recovered.stdout.encode("utf-8")) <= MAX_OUTPUT_BYTES
+    assert "resource ceiling" in recovered.stderr
+    driver.record_evidence("observed", "recovered", step=0)
+    assert not driver.verify()
 
 
 @pytest.mark.parametrize("crash_index", [0, 1, 2])
@@ -697,6 +732,15 @@ def test_record_evidence_can_target_a_specific_step(tmp_path: Path) -> None:
     driver.record_evidence("second", "ok", step=1)
 
     assert driver.verify()
+
+
+def test_record_evidence_name_has_a_resource_ceiling(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["true"])
+    driver.next()
+
+    with pytest.raises(ValueError, match=f"{MAX_EVIDENCE_NAME_BYTES}-byte resource ceiling"):
+        driver.record_evidence("n" * (MAX_EVIDENCE_NAME_BYTES + 1), "observed", step=0)
 
 
 def test_record_evidence_rejects_uncompleted_step(tmp_path: Path) -> None:

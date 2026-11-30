@@ -239,19 +239,26 @@ def _checksum(payload: bytes) -> str:
 
 
 def _write_deterministic_tar(destination: Path, files: dict[str, bytes]) -> None:
-    with destination.open("wb") as raw:
-        # Fix gzip's timestamp as well as tar's metadata. This makes two
-        # exports of the same workspace byte-for-byte identical.
-        import gzip
+    fd, temporary = tempfile.mkstemp(
+        prefix=f"{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            # Fix gzip's timestamp as well as tar's metadata. This makes two
+            # exports of the same workspace byte-for-byte identical.
+            import gzip
 
-        with gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed, mode="w") as archive:
-                for name in sorted(files):
-                    info = tarfile.TarInfo(name)
-                    info.size = len(files[name])
-                    info.mode = 0o755 if name == _BOOTSTRAP_NAME else 0o644
-                    info.mtime = 0
-                    archive.addfile(info, io.BytesIO(files[name]))
+            with gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as compressed:
+                with tarfile.open(fileobj=compressed, mode="w") as archive:
+                    for name in sorted(files):
+                        info = tarfile.TarInfo(name)
+                        info.size = len(files[name])
+                        info.mode = 0o755 if name == _BOOTSTRAP_NAME else 0o644
+                        info.mtime = 0
+                        archive.addfile(info, io.BytesIO(files[name]))
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:

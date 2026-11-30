@@ -24,6 +24,7 @@ from ouroboros.cloud.limits import (
     LOCK_POLL_INTERVAL_SECONDS,
     MAX_CHECKPOINTS,
     MAX_COMMAND_BYTES,
+    MAX_EVIDENCE_NAME_BYTES,
     MAX_EVIDENCE_RECORDS,
     MAX_EVIDENCE_VALUE_BYTES,
     MAX_OUTPUT_BYTES,
@@ -95,6 +96,7 @@ class CloudState:
             name = item.get("name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("cloud evidence names must be non-empty strings")
+            _check_text_size(name, MAX_EVIDENCE_NAME_BYTES, "cloud evidence name")
             step = item.get("step")
             if step is not None and (
                 isinstance(step, bool) or not isinstance(step, int) or step < 0
@@ -304,6 +306,9 @@ def _validate_resource_limits(state: CloudState) -> None:
         raise ValueError(f"cloud evidence must contain at most {MAX_EVIDENCE_RECORDS} records")
     for item in state.evidence:
         if isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str):
+                _check_text_size(name, MAX_EVIDENCE_NAME_BYTES, "cloud evidence name")
             _check_json_size(item.get("value"), MAX_EVIDENCE_VALUE_BYTES, "cloud evidence value")
     if len(state.checkpoints) > MAX_CHECKPOINTS:
         raise ValueError(f"cloud checkpoints must contain at most {MAX_CHECKPOINTS} records")
