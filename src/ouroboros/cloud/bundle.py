@@ -44,6 +44,8 @@ def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
         files[_MANIFEST_NAME] = _json_bytes(_manifest(files, state))
 
         destination_path = Path(destination).expanduser().resolve()
+        if destination_path == store.root or store.root in destination_path.parents:
+            raise ValueError("cloud bundle destination must be outside the state directory")
         destination_path.parent.mkdir(parents=True, exist_ok=True)
         _write_deterministic_tar(destination_path, files)
         return destination_path
@@ -75,6 +77,8 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
 
     if destination.exists() and not destination.is_dir():
         raise ValueError("cloud import workspace must be a directory")
+    if patch and not destination.exists():
+        _check_patch_base(destination, state)
     store = CloudStateStore(destination)
     with store.lock():
         # Recheck after acquiring the workspace lock in case another process
@@ -293,7 +297,10 @@ def _write_deterministic_tar(destination: Path, files: dict[str, bytes]) -> None
                         info.mode = 0o755 if name == _BOOTSTRAP_NAME else 0o644
                         info.mtime = 0
                         archive.addfile(info, io.BytesIO(files[name]))
+            raw.flush()
+            os.fsync(raw.fileno())
         os.replace(temporary, destination)
+        _fsync_directory(destination.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -511,7 +518,9 @@ def _write_regular_file(path: Path, payload: bytes) -> None:
         with open(fd, "wb", closefd=True) as stream:
             stream.write(payload)
             stream.flush()
+            os.fsync(stream.fileno())
         Path(temporary).replace(path)
+        _fsync_directory(path.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -541,6 +550,16 @@ def _validate_import_targets(destination: Path) -> None:
 
 def _force_noninteractive_git(child_env: dict[str, str]) -> None:
     child_env["GIT_TERMINAL_PROMPT"] = "0"
+
+
+def _fsync_directory(directory: Path) -> None:
+    if os.name != "posix":
+        return
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 __all__ = ["export_bundle", "import_bundle"]

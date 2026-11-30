@@ -266,6 +266,33 @@ def test_bundle_export_preserves_an_existing_destination_on_write_failure(
     assert destination.read_bytes() == b"previous bundle"
 
 
+def test_bundle_export_rejects_state_directory_destination(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    driver = CloudDriver(source)
+    driver.init("safe")
+    state_before = driver.store.path.read_bytes()
+
+    with pytest.raises(ValueError, match="outside the state directory"):
+        export_bundle(source, driver.store.path)
+
+    assert driver.store.path.read_bytes() == state_before
+
+
+def test_patch_import_does_not_create_failed_absent_destination(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    _git_repo(source)
+    CloudDriver(source).init("patch")
+    (source / "result.txt").write_text("cloud result\n", encoding="utf-8")
+    bundle = export_bundle(source, tmp_path / "patch.tar.gz")
+    destination = tmp_path / "absent"
+
+    with pytest.raises(ValueError, match="cloud patch conflict"):
+        import_bundle(bundle, destination)
+
+    assert not destination.exists()
+
+
 def test_corrupt_bundle_does_not_replace_valid_checkpoint(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "destination"
@@ -808,6 +835,17 @@ def test_state_rejects_malformed_version_and_empty_plan_command(tmp_path: Path) 
 
     state_path.write_text(json.dumps({"plan": ["  "]}), encoding="utf-8")
     with pytest.raises(ValueError, match="non-empty strings"):
+        driver.store.load()
+
+
+def test_state_rejects_non_list_evidence(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.init()
+    driver.store.path.write_text(
+        json.dumps({"plan": ["true"], "evidence": {"name": "bad"}}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="evidence must be a list"):
         driver.store.load()
 
 
