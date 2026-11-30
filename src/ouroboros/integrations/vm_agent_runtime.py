@@ -346,6 +346,9 @@ class VMArtifact:
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed"})
 _REMOTE_RUNNING_STATUSES = frozenset({"accepted", "queued", "running"})
+_RECEIPT_STATUSES = _TERMINAL_STATUSES | frozenset(
+    {"running", "disconnected", "recovery_required", "timed_out"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +376,10 @@ class VMExecutionReceipt:
     started_at: str = ""
     finished_at: str | None = None
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.status not in _RECEIPT_STATUSES:
+            raise ValueError(f"receipt status is unsupported: {self.status!r}")
 
     @property
     def is_terminal(self) -> bool:
@@ -434,11 +441,14 @@ class VMExecutionReceipt:
         raw_payload = value.get("raw", {})
         if not isinstance(raw_payload, Mapping):
             raise ValueError("raw receipt payload must be an object")
+        status = _receipt_text(value.get("status"), "status")
+        if status not in _RECEIPT_STATUSES:
+            raise ValueError(f"receipt status is unsupported: {status!r}")
         return cls(
             dispatch_id=_receipt_text(value.get("dispatch_id"), "dispatch_id"),
             session_id=_receipt_text(value.get("session_id"), "session_id"),
             idempotency_key=_receipt_text(value.get("idempotency_key"), "idempotency_key"),
-            status=_receipt_text(value.get("status"), "status"),
+            status=status,
             command=_receipt_text(value.get("command", ""), "command", allow_empty=True),
             host_workspace=_receipt_text(
                 value.get("host_workspace", ""), "host_workspace", allow_empty=True

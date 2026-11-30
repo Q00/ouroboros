@@ -592,6 +592,13 @@ def normalize_tool_response(tool_name: str, value: Any) -> HostToolResponse:
     text = _content_text(content)
     if not text and isinstance(value, str):
         text = value
+    if not meta and structured is None and text.strip():
+        try:
+            content_payload = json.loads(text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            content_payload = None
+        if isinstance(content_payload, Mapping):
+            structured = dict(content_payload)
     payload_keys = set(meta)
     if isinstance(structured, Mapping):
         payload_keys.update(structured)
@@ -1281,15 +1288,17 @@ def _host_receipt_from_dict(
                 raw=_mapping_value(raw.get("raw")),
             )
         )
+    status = _status_text(value.get("status"), default="queued")
     return receipt_type(
         host_name=_required_text(value, "host", "host receipt"),
         invocation=invocation,
         auto_session_id=_required_text(value, "auto_session_id", "host receipt"),
         job_id=_required_text(value, "job_id", "host receipt"),
-        status=_status_text(value.get("status"), default="queued"),
+        status=status,
         start_key=str(value.get("start_key") or _start_key(invocation, None)),
         cursor=_non_negative_cursor(value.get("cursor")),
-        is_terminal=_strict_bool(value.get("is_terminal"), "is_terminal"),
+        is_terminal=_strict_bool(value.get("is_terminal"), "is_terminal")
+        or status.casefold() in _HOST_TERMINAL_STATUSES,
         result_available=_strict_bool(value.get("result_available"), "result_available"),
         links=_mapping_value(value.get("links")),
         pending_host_dispatches=tuple(pending),

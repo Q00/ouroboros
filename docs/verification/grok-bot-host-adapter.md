@@ -397,3 +397,84 @@ New automated coverage includes a blocking burst that proves one active executio
 The local burst benchmark used 64 fake VM calls with a 3 ms service delay and a four-execution ceiling. It measured `max_active=4`, `p50=29.40 ms`, `p99=52.08 ms`, and `wall=59.35 ms`. The final resource snapshot was `active_executions=0` and `queued_executions=0`.
 
 Round 7 evidence is **[Verified locally]** for the focused integration suite, targeted Ruff, the burst benchmark, and the source changes. VM execution remains **[Simulated VM/Fake Host E2E]**. A paid live Grok Bot account, provider-side VM, private Bot API, and cloud execution remain **[Unverified: live paid Grokbot account]**.
+
+## Evolution round 28: architecture math and reviewer walkthrough audit
+
+Date: 2026-11-30 (Asia/Seoul)
+
+This round audited the complete `origin/main...HEAD` diff, checked Draft PR
+#3130, reran the focused integration suite, repository Ruff, MyPy, module-size,
+and existing burst and stress coverage, then ran three direct pre-fix probes.
+The probes found these concrete gaps:
+
+- A standard MCP envelope containing only JSON in `content` was rejected when
+  `structuredContent` and `meta` were absent. The pre-fix result was
+  `HostAdapterError: MCP response did not contain a recognized Ouroboros
+  payload`, so a public text-only JSON response could not start or advance a
+  host lifecycle.
+- A restored host receipt with `status=completed` and a stale
+  `is_terminal=false` flag remained nonterminal. The pre-fix value of
+  `receipt.is_terminal` was `False`, allowing a restarted host loop to poll a
+  completed job again.
+- A persisted VM receipt with `status=mystery-state` was accepted as a
+  resumable nonterminal record. The pre-fix probe called the fake transport's
+  `resume` once and returned `completed`, allowing an unrecognized durable
+  state to authorize a remote operation.
+
+The host response normalizer now parses a JSON object from text content when
+the standard structured fields are absent, while still rejecting non-JSON
+plain text as an unrecognized lifecycle payload. Restored host receipts derive
+terminal state from the terminal status set, so a stale boolean cannot reopen
+a completed job. `VMExecutionReceipt` now enforces the finite persisted state
+set (`running`, `disconnected`, `recovery_required`, `timed_out`, `completed`,
+or `failed`) at construction and JSON restore; an unknown state fails closed
+before workspace mapping or transport resume.
+
+The architecture walkthrough records these invariants:
+
+- `active_executions <= max_concurrent_executions` and
+  `active_executions + queued_executions <= max_concurrent_executions +
+  max_queue_size`; the burst tests observe zero counters after release.
+- A dispatch receipt is claimed before VM execution, and only a stored
+  execution ID can authorize resume; an invalid stored state authorizes none.
+- Host cursors are monotonic and omitted pending dispatch fields preserve the
+  last actionable set; restored terminal status is monotonic as well.
+- Artifact count and hashed bytes remain bounded by the configured path and
+  byte ceilings, with the existing directory-relative no-follow hash test
+  covering a parent-symlink swap.
+
+The 64-dispatch deterministic burst benchmark used a 3 ms fake VM service and
+a four-execution ceiling. It observed `max_active=4`, `p50=29.44 ms`,
+`p99=51.59 ms`, `wall=59.25 ms`, and a final snapshot of
+`active_executions=0, queued_executions=0`.
+
+New automated coverage:
+
+- `test_wire_response_normalization_parses_json_text_content_without_structured_content`
+- `test_restored_terminal_status_overrides_a_stale_non_terminal_flag`
+- `test_persisted_unknown_receipt_status_fails_before_resume`
+
+Round-28 verification:
+
+```text
+uv run pytest tests/unit/integrations/ tests/integration/host/ -q
+112 passed in 4.41s
+uv run ruff format --check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+12 files already formatted
+uv run ruff check src/ouroboros/integrations tests/unit/integrations tests/integration/host
+All checks passed
+uv run ruff check src/ tests/
+All checks passed
+uv run mypy src/ouroboros
+Success: no issues found in 819 source files
+python3 scripts/check-module-size.py --baseline-ref origin/main
+module-size: OK (818 modules, cap 2000, 23 grandfathered)
+```
+
+The focused tests, source gates, receipt invariants, path containment, and
+deterministic burst/stress probes are **[Verified locally]**. The host and VM
+journey still uses deterministic fake transports and is **[Simulated VM/Fake
+Host E2E]**. No paid live Grok Bot account, provider VM, private Bot API, or
+cloud-side execution was available, so those remain **[Unverified: live paid
+Grokbot account]**. Root scratch `STATUS.md` was removed from the branch; no
+scratch root file is part of the Round-28 diff.

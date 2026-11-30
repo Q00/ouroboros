@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from ouroboros.core.types import Result
 from ouroboros.integrations.personal_agent_host import (
     HostAdapterError,
+    HostExecutionReceipt,
     JsonHostReceiptStore,
     MCPToolTransport,
     PersonalAgentHostAdapter,
@@ -127,6 +129,47 @@ def test_wire_response_normalization_preserves_structured_content() -> None:
 
     assert response.text == "started"
     assert response.payload == {"status": "queued", "job_id": "job_1"}
+
+
+def test_wire_response_normalization_parses_json_text_content_without_structured_content() -> None:
+    response = normalize_tool_response(
+        "ouroboros_start_auto",
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps({"status": "queued", "job_id": "job-text"}),
+                }
+            ],
+            "isError": False,
+        },
+    )
+
+    assert response.text
+    assert response.payload == {"status": "queued", "job_id": "job-text"}
+
+
+def test_restored_terminal_status_overrides_a_stale_non_terminal_flag() -> None:
+    receipt = HostExecutionReceipt.from_dict(
+        {
+            "host": "personal_agent",
+            "request": {
+                "request_id": "req-1",
+                "host_session_id": "session-1",
+                "raw_message": "/ouroboros verify",
+                "command_prefix": "/ouroboros",
+                "goal": "verify",
+                "explicit": True,
+            },
+            "auto_session_id": "auto-1",
+            "job_id": "job-1",
+            "status": "completed",
+            "is_terminal": False,
+            "result_available": True,
+        }
+    )
+
+    assert receipt.is_terminal is True
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ from ouroboros.integrations import (
     MCPVMTransport,
     MemoryVMReceiptStore,
     VMBackpressureError,
+    VMExecutionReceipt,
     VMExecutionRequest,
     VMPathError,
     VMPersonalAgentRuntime,
@@ -1117,3 +1118,45 @@ def test_artifact_collection_enforces_byte_and_count_ceilings(tmp_path: Path) ->
                 artifact_paths=("one", "two"),
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_persisted_unknown_receipt_status_fails_before_resume(tmp_path: Path) -> None:
+    class ResumeProbe:
+        def __init__(self) -> None:
+            self.resume_calls = 0
+
+        async def resume(self, _request: Any, _execution_id: str) -> Any:
+            self.resume_calls += 1
+            return {"status": "completed", "exit_code": 0}
+
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    store.put(
+        VMExecutionReceipt(
+            dispatch_id="dispatch-status",
+            session_id="session-status",
+            idempotency_key="session-status:dispatch-status",
+            status="running",
+            command="verify",
+            host_workspace=str(tmp_path),
+            vm_workspace="/workspace",
+            timeout_seconds=30.0,
+            execution_id="remote-status",
+            started_at="now",
+        )
+    )
+    receipt_path = store._path("session-status:dispatch-status")
+    payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+    payload["status"] = "mystery-state"
+    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    transport = ResumeProbe()
+    runtime = VMPersonalAgentRuntime(
+        transport,
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        receipt_store=store,
+    )
+
+    with pytest.raises(VMRuntimeError, match="corrupt VM receipt"):
+        await runtime.resume_dispatch("dispatch-status", session_id="session-status")
+    assert transport.resume_calls == 0
