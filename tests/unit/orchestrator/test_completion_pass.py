@@ -210,8 +210,22 @@ def test_the_recheck_asks_only_for_what_stops_basic_use() -> None:
     assert GOAL in prompt
     assert "Do not modify any file." in prompt
     assert "does not exist or is not loaded" in prompt
+    assert "inverted show/hide and enable/disable conditions" in prompt
+    assert "hidden = hasItems" in prompt
+    assert "CSS display rules can mask the wrong DOM state" in prompt
     assert "Do not list missing features." in prompt
     assert prompt.endswith("Reply with the list only, or the single word NONE.")
+
+
+def test_the_recheck_receives_the_worker_changed_code_summary() -> None:
+    seed = Seed.from_dict(yaml.safe_load(_seed_content()))
+
+    prompt = build_recheck_prompt(
+        seed, "--- a/src/main.js\n+++ b/src/main.js\n+list.hidden = hasItems"
+    )
+
+    assert "Changed code to inspect:" in prompt
+    assert "+list.hidden = hasItems" in prompt
 
 
 @pytest.mark.asyncio
@@ -960,6 +974,10 @@ def test_the_play_prompts_say_what_to_write_and_what_to_look_for() -> None:
     assert "Do not modify any file." in plan
     assert "the controls the code really listens to" in plan
     assert "submit it by pressing Enter, as most people do" in plan
+    assert (
+        'after every one-line field you type into, include a {"press": "Enter"} step'
+        " before any Save or Add click"
+    ) in plan
     assert (
         "click a text field before typing into it, with click_text naming its placeholder" in plan
     )

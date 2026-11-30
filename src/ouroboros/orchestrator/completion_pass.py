@@ -94,6 +94,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 import contextlib
+import difflib
 import inspect
 import json
 import os
@@ -178,7 +179,7 @@ Fix every defect above, the ones about the request's basic use first.{seen} Keep
 
 PLAY_PLAN_PROMPT = """An AI built an app for this request: {goal}
 
-Read the code paths that run. Do not modify any file. If the app runs in a web browser from a static page in this directory, with no build step and no server code of its own, write a short script that plays it the way a first-time user would for about half a minute: open it, start it, and use its main features with the controls the code really listens to. When the code takes more than one control for the same action (arrow keys and letter keys, say), use each of them in some step: a later change can drop one, and users press either. Act as that user does: click a text field before typing into it, with click_text naming its placeholder or label, since a click by position guessed from the code can miss the field and send the typing nowhere; after typing into a one-line field, submit it by pressing Enter, as most people do, not by clicking a button. If the app keeps what the user makes or changes, reload the page once near the end and take a screenshot after it, as a user who comes back later would. Take a screenshot after each meaningful moment, at most {max_shots}, and name each for what the user has just done (for example "after-typing-a-task" or "after-holding-up-5s"), not for what the app should show by then: half a minute rarely reaches the end of anything that takes a real user longer.
+Read the code paths that run. Do not modify any file. If the app runs in a web browser from a static page in this directory, with no build step and no server code of its own, write a short script that plays it the way a first-time user would for about half a minute: open it, start it, and use its main features with the controls the code really listens to. When the code takes more than one control for the same action (arrow keys and letter keys, say), use each of them in some step: a later change can drop one, and users press either. Act as that user does: click a text field before typing into it, with click_text naming its placeholder or label, since a click by position guessed from the code can miss the field and send the typing nowhere; after typing into a one-line field, submit it by pressing Enter, as most people do; after every one-line field you type into, include a {{"press": "Enter"}} step before any Save or Add click, so the play tests the user's Enter submission path. If the app keeps what the user makes or changes, reload the page once near the end and take a screenshot after it, as a user who comes back later would. Take a screenshot after each meaningful moment, at most {max_shots}, and name each for what the user has just done (for example "after-typing-a-task" or "after-holding-up-5s"), not for what the app should show by then: half a minute rarely reaches the end of anything that takes a real user longer.
 
 Reply with one JSON object only: {{"page": "<page path in this directory>", "steps": [...]}}. Each step is one of: {{"wait": ms}}, {{"shot": "name"}}, {{"key": "ArrowUp", "hold": ms}}, {{"keys": ["ArrowUp", "ArrowLeft"], "hold": ms}}, {{"press": "Enter"}}, {{"type": "text"}}, {{"click_text": "visible label or a field's placeholder"}}, {{"click": [x, y]}}, {{"drag": [x0, y0, x1, y1, ms]}}, {{"wheel": [x, y, dy]}}, {{"reload": true}}. The window is 1280x800. A step waits or holds at most 5000 ms. Keys: the arrow keys, Enter, Escape, Space, Shift, Tab, Backspace or one character.
 If the app does not run that way, reply with the single word {none}."""
@@ -202,7 +203,9 @@ PLAY_LOOK_FINISH = """ Then, at most three, what makes the screen look unfinishe
 
 RECHECK_PROMPT = """A worker just changed an app an AI built for this request: {goal}
 
-Read the code paths that run, as a strict reviewer. Do not modify any file. List only what stops the app from loading or its basic use from working for a first-time user, one per line starting with "- ", naming the file: an error on load or in the main loop, an element, file, function, asset or module the running code uses that does not exist or is not loaded, a control that does nothing. Do not list missing features.
+Read the code paths that run, as a strict reviewer. Do not modify any file. List only what stops the app from loading or its basic use from working for a first-time user, one per line starting with "- ", naming the file: an error on load or in the main loop, an element, file, function, asset or module the running code uses that does not exist or is not loaded, a control that does nothing. Also check for inverted show/hide and enable/disable conditions in the changed code, such as `hidden = hasItems`, `aria-hidden`, `display`, `visibility`, `disabled` or `aria-disabled` assigned from a state with the opposite meaning. CSS display rules can mask the wrong DOM state, so report the inverted condition even when the current screenshot looks correct. Do not list missing features.
+Changed code to inspect:
+{changed}
 Reply with the list only, or the single word {none}."""
 
 
@@ -276,10 +279,65 @@ def build_review_prompt(seed: Seed) -> str:
     return REVIEW_PROMPT.format(goal=scope.goal or seed.goal, expected=expected, none=NO_DEFECTS)
 
 
-def build_recheck_prompt(seed: Seed) -> str:
+MAX_RECHECK_DIFF_CHARS = 12000
+
+
+def build_recheck_prompt(seed: Seed, changed: str = "") -> str:
     scope = seed.sourced_scope
     assert scope is not None
-    return RECHECK_PROMPT.format(goal=scope.goal or seed.goal, none=NO_DEFECTS)
+    changed_summary = (
+        changed
+        or "Changed-file summary unavailable. Inspect all state updates in the running code."
+    )
+    return RECHECK_PROMPT.format(
+        goal=scope.goal or seed.goal, changed=changed_summary, none=NO_DEFECTS
+    )
+
+
+def _source_snapshot(root: Path) -> dict[str, str]:
+    """Capture readable app files so a recheck can focus on the worker's edits."""
+    if not root.is_dir():
+        return {}
+    ignored = {".git", ".ouroboros", ".venv", "node_modules"}
+    files: dict[str, str] = {}
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(root)
+        if ignored.intersection(relative.parts):
+            continue
+        try:
+            data = path.read_bytes()
+            if len(data) > 512 * 1024:
+                continue
+            files[relative.as_posix()] = data.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    return files
+
+
+def _changed_source_summary(before: dict[str, str], root: Path) -> str:
+    """Render bounded unified diffs for files changed since the worker began."""
+    after = _source_snapshot(root)
+    chunks: list[str] = []
+    for name in sorted(set(before) | set(after)):
+        if before.get(name) == after.get(name):
+            continue
+        chunks.extend(
+            difflib.unified_diff(
+                before.get(name, "").splitlines(),
+                after.get(name, "").splitlines(),
+                fromfile=f"a/{name}",
+                tofile=f"b/{name}",
+                lineterm="",
+            )
+        )
+    if not chunks:
+        return "Changed-file summary unavailable. Inspect all state updates in the running code."
+    summary = "Changed code to inspect:\n" + "\n".join(chunks)
+    if len(summary) > MAX_RECHECK_DIFF_CHARS:
+        return summary[:MAX_RECHECK_DIFF_CHARS] + "\n[changed-code summary truncated]"
+    return summary
 
 
 def build_play_plan_prompt(seed: Seed) -> str:
@@ -826,11 +884,13 @@ async def complete_after_run(
             versions: dict[int, app_versions.AppVersion | None] = {}
             if 1 in played:
                 versions[1] = await keep_version()
+            before_fix = _source_snapshot(working_dir)
             fixed = await fix("fix", found, shots)
             record["status"] = "fixed" if fixed is not None else "fix_failed"
             # A worker that rewrote a file, or stopped part-way, can break what worked,
             # and a worker cannot be sure what the page shows now.
-            recheck = await review("recheck", build_recheck_prompt(seed))
+            changed = _changed_source_summary(before_fix, working_dir)
+            recheck = await review("recheck", build_recheck_prompt(seed, changed))
             regressions = parse_defects(recheck) if recheck is not None else ()
             record["recheck"] = (
                 "recheck_failed" if recheck is None else ("found" if regressions else "clean")
