@@ -12,11 +12,12 @@
 - [x] 9단계: Round 4 architecture and documentation precision audit
 - [x] 10단계: Round 5 CI gate and regression-fortress audit
 - [x] 11단계: Round 6 real-runtime user journey and failure-recovery simulation
+- [x] 12단계: Round 8 maintainer-readiness audit, bounded timeout hardening, and archive ceiling
 
 ## 🛑 블로커
 - 블로커: 없음
 
 ## 🤖 AI 실행 맥락
 - 마지막 커밋: `7892be15` Round 5 CI gate and regression-fortress audit
-- 지금 손댄 파일: `snapshot/`, `fuzz_tests/test_round6_real_runtime.py`, `CI_AND_FUZZ_REPORT.md`, `docs/verification/`, `STATE.md`, `STATUS.md`
-- 다음 할 일: 전체 repository gate, commit/push, deterministic acceptance, and fresh Draft PR check verification
+- 지금 손댄 파일: `snapshot/*/cloud/{bundle,process}.py`, `fuzz_tests/conftest.py`, `fuzz_tests/test_round8_maintainer_readiness.py`, `docs/verification/2026-11-30-evolve-r8-maintainer-readiness.md`, `CI_AND_FUZZ_REPORT.md`
+- 다음 할 일: 전체 repository gate 결과 반영, commit/push, deterministic acceptance, and fresh Draft PR check verification

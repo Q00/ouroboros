@@ -17,6 +17,7 @@ from ouroboros.cloud.state import CloudState, CloudStateStore
 from ouroboros.runtime.child_env import build_child_env
 
 _MAX_MEMBER_SIZE = 2 * 1024 * 1024
+_MAX_BUNDLE_MEMBERS = 4
 _STATE_NAME = ".ouroboros-cloud/state.json"
 _PATCH_NAME = ".ouroboros-cloud/execution.patch"
 _MANIFEST_NAME = ".ouroboros-cloud/manifest.json"
@@ -237,7 +238,11 @@ def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:
     allowed = {_STATE_NAME, _PATCH_NAME, _MANIFEST_NAME, _BOOTSTRAP_NAME}
     try:
         with tarfile.open(bundle, "r:gz") as archive:
-            members = archive.getmembers()
+            members: list[tarfile.TarInfo] = []
+            while member := archive.next():
+                members.append(member)
+                if len(members) > _MAX_BUNDLE_MEMBERS:
+                    raise ValueError("bundle contains too many members")
             if len({member.name for member in members}) != len(members):
                 raise ValueError("bundle contains duplicate members")
             if any(

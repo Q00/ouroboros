@@ -62,8 +62,11 @@ def test_bundle_rejects_negative_member_size_before_reading(
         def __exit__(self, *_args: object) -> None:
             return None
 
-        def getmembers(self) -> list[tarfile.TarInfo]:
-            return [info]
+        def next(self) -> tarfile.TarInfo | None:
+            if hasattr(self, "seen"):
+                return None
+            self.seen = True
+            return info
 
         def extractfile(self, _member: tarfile.TarInfo) -> None:
             raise AssertionError("negative member must be rejected before extraction")

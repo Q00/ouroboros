@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 import os
 import signal
 import subprocess
+import threading
+import time
 from typing import BinaryIO
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -63,25 +64,29 @@ def run_bounded_process(
     assert process.stdout is not None
     assert process.stderr is not None
 
-    executor = ThreadPoolExecutor(max_workers=2)
-    stdout_future = executor.submit(_drain, process.stdout, stdout_limit)
-    stderr_future = executor.submit(_drain, process.stderr, stderr_limit)
+    stdout_result: list[tuple[bytes, bool]] = []
+    stderr_result: list[tuple[bytes, bool]] = []
+    stdout_thread = threading.Thread(
+        target=_capture, args=(process.stdout, stdout_limit, stdout_result), daemon=True
+    )
+    stderr_thread = threading.Thread(
+        target=_capture, args=(process.stderr, stderr_limit, stderr_result), daemon=True
+    )
+    stdout_thread.start()
+    stderr_thread.start()
     timed_out = False
     try:
-        try:
-            returncode = process.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_group(process)
-            returncode = _wait_after_kill(process)
-            # Closing the parent-side descriptors also wakes a drainer if a
-            # detached child inherited a pipe before the process-group kill.
-            process.stdout.close()
-            process.stderr.close()
-        stdout, stdout_truncated = stdout_future.result(timeout=_KILL_GRACE_SECONDS)
-        stderr, stderr_truncated = stderr_future.result(timeout=_KILL_GRACE_SECONDS)
-    finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+        returncode = process.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_group(process)
+        returncode = _wait_after_kill(process)
+    # The capture threads are daemon threads because a descendant can retain
+    # an inherited pipe after the direct child has exited. A bounded command
+    # must be able to return while that descendant lives.
+    capture_deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    stdout, stdout_truncated = _finish_capture(stdout_thread, stdout_result, capture_deadline)
+    stderr, stderr_truncated = _finish_capture(stderr_thread, stderr_result, capture_deadline)
 
     return BoundedProcessResult(
         returncode=_TIMEOUT_RETURN_CODE if timed_out else returncode,
@@ -111,6 +116,21 @@ def _drain(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
     except (OSError, ValueError):
         truncated = True
     return bytes(retained), truncated
+
+
+def _capture(stream: BinaryIO, limit: int, result: list[tuple[bytes, bool]]) -> None:
+    result.append(_drain(stream, limit))
+
+
+def _finish_capture(
+    thread: threading.Thread,
+    result: list[tuple[bytes, bool]],
+    deadline: float,
+) -> tuple[bytes, bool]:
+    thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    # If the thread is still blocked, its missing result is reported as
+    # truncated; the daemon drainer can finish when the descendant exits.
+    return result[0] if result else (b"", True)
 
 
 def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
