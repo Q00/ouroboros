@@ -25,6 +25,7 @@ from ouroboros.mcp.job_snapshot import (
     JobSnapshot,
     JobStatus,
     fold_job_events,
+    terminal_retry_blocked,
 )
 from ouroboros.mcp.telemetry_boundary import JobTelemetryBoundary
 from ouroboros.orchestrator.agent_process import AgentProcessHandle
@@ -182,8 +183,7 @@ def _drain_interrupted_data() -> dict[str, Any]:
     )
 
 
-logger = logging.getLogger(__name__)
-log = structlog.get_logger(__name__)
+logger, log = logging.getLogger(__name__), structlog.get_logger(__name__)
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -1235,10 +1235,8 @@ class JobManager:
         result_meta: Mapping[str, Any] | None = None,
     ) -> bool:
         """Persist durable job failure derived from terminal execution evidence."""
-        if check_current:
-            snapshot = await self.get_snapshot(job_id)
-            if snapshot.is_terminal or snapshot.status == JobStatus.CANCEL_REQUESTED:
-                return False
+        if check_current and await terminal_retry_blocked(self.get_snapshot, job_id):
+            return False
         data = {
             "status": JobStatus.FAILED.value,
             "message": "Job failed: workflow progress accounting stalled",
@@ -1254,6 +1252,8 @@ class JobManager:
             await self._append_event("mcp.job.failed", job_id, data, event_id=event_id)
         except Exception:
             await asyncio.sleep(_TERMINAL_APPEND_RETRY_DELAY_SECONDS)
+            if check_current and await terminal_retry_blocked(self.get_snapshot, job_id):
+                return False
             await self._append_event("mcp.job.failed", job_id, data, event_id=event_id)
         return True
 

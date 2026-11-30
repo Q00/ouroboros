@@ -334,25 +334,24 @@ def _preacceptance_rejection(
 def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
     env = build_child_env(base_env=os.environ, depth_error_factory=RuntimeError)
     env["OUROBOROS_DETACHED_JOB_WORKER"] = "1"
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "cwd": cwd,
-        "close_fds": True,
-    }
+    platform_kwargs: dict[str, Any] = {}
     if os.name == "posix":
-        kwargs["start_new_session"] = True
+        platform_kwargs["start_new_session"] = True
     else:  # pragma: no cover - exercised on Windows CI/hosts only
         # A detached venv launcher lets its Python child allocate a console.
         # Use a windowless console without changing the configured interpreter.
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-            subprocess, "CREATE_NO_WINDOW", 0
-        )
+        platform_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        ) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
         [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=cwd,
         env=env,
-        **kwargs,
+        close_fds=True,
+        **platform_kwargs,
     )
     # Reap the child if this MCP process remains alive.  If the MCP process
     # exits first, the detached worker is reparented and the OS reaps it.

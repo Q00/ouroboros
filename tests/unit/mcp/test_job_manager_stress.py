@@ -10,7 +10,8 @@ import tracemalloc
 
 import pytest
 
-from ouroboros.mcp.job_manager import JobManager
+from ouroboros.events.base import BaseEvent
+from ouroboros.mcp.job_manager import JobManager, JobStatus
 from ouroboros.mcp.types import ContentType, MCPContentItem, MCPToolResult
 from ouroboros.persistence.event_store import EventStore
 
@@ -63,6 +64,58 @@ async def test_concurrent_start_calls_initialize_event_store_once(tmp_path: Path
         assert len({snapshot.job_id for snapshot in started}) == 16
         assert initialize_calls == 1
         await manager.drain(0)
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_progress_failure_retry_yields_to_concurrent_cancellation(tmp_path: Path) -> None:
+    """A cancel request observed during retry prevents a stale FAILED event."""
+    store = _event_store(tmp_path)
+    manager = JobManager(store)
+    job_id = "job_progress_cancel_race"
+    await store.initialize()
+    await store.append(
+        BaseEvent(
+            type="mcp.job.created",
+            aggregate_type="job",
+            aggregate_id=job_id,
+            data={"job_type": "stress", "status": JobStatus.RUNNING.value},
+        )
+    )
+    original_append = manager._append_event
+    attempts = 0
+
+    async def fail_once_then_cancel(
+        event_type: str,
+        aggregate_id: str,
+        data: dict[str, object],
+        *,
+        event_id: str | None = None,
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await original_append(
+                "mcp.job.updated",
+                aggregate_id,
+                {"status": JobStatus.CANCEL_REQUESTED.value, "message": "Cancellation requested"},
+            )
+            raise RuntimeError("transient append failure")
+        raise AssertionError("stale progress failure retry crossed cancellation boundary")
+
+    manager._append_event = fail_once_then_cancel  # type: ignore[method-assign]
+    try:
+        persisted = await manager._append_progress_accounting_failed_event(
+            job_id,
+            "progress accounting stalled",
+            event_id="mcp-job-progress-accounting-failed-job_progress_cancel_race",
+        )
+        assert persisted is False
+        assert attempts == 1
+        assert (await manager.get_snapshot(job_id)).status is JobStatus.CANCEL_REQUESTED
+        events, _ = await store.get_events_after("job", job_id, last_row_id=0)
+        assert [event.type for event in events] == ["mcp.job.created", "mcp.job.updated"]
     finally:
         await store.close()
 
