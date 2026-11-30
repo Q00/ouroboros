@@ -454,14 +454,22 @@ def normalize_tool_response(tool_name: str, value: Any) -> HostToolResponse:
     structured = getattr(value, "structured_content", None)
     if structured is None:
         structured = getattr(value, "structuredContent", None)
-    is_error = bool(getattr(value, "is_error", getattr(value, "isError", False)))
+    is_error = _wire_bool(
+        getattr(value, "is_error", getattr(value, "isError", False)),
+        key="is_error",
+        tool_name=tool_name,
+    )
     content = getattr(value, "content", None)
     raw_mapping = _model_mapping(value)
     if raw_mapping is not None:
         meta = _model_mapping(raw_mapping.get("meta")) or meta
         if structured is None:
             structured = raw_mapping.get("structuredContent", raw_mapping.get("structured_content"))
-        is_error = bool(raw_mapping.get("isError", raw_mapping.get("is_error", is_error)))
+        is_error = _wire_bool(
+            raw_mapping.get("isError", raw_mapping.get("is_error", is_error)),
+            key="is_error",
+            tool_name=tool_name,
+        )
         content = raw_mapping.get("content", content)
         envelope_keys = {
             "content",
@@ -1004,6 +1012,11 @@ def _pending_dispatches(value: Any, tool_name: str) -> tuple[PendingHostDispatch
         if worker is None:
             raise HostAdapterError("pending host worker must be an object", tool_name=tool_name)
         context = _model_mapping(worker.get("context")) or {}
+        working_directory = context.get("working_directory")
+        if working_directory is not None and not isinstance(working_directory, str):
+            raise HostAdapterError(
+                "host dispatch working_directory must be text", tool_name=tool_name
+            )
         parsed.append(
             PendingHostDispatch(
                 dispatch_id=_required_text(raw, "dispatch_id", tool_name),
@@ -1012,11 +1025,7 @@ def _pending_dispatches(value: Any, tool_name: str) -> tuple[PendingHostDispatch
                 result_correlation_key=_required_text(raw, "result_correlation_key", tool_name),
                 submit_tool=_required_text(raw, "submit_tool", tool_name),
                 prompt=_required_text(worker, "prompt", tool_name),
-                working_directory=(
-                    str(context["working_directory"])
-                    if context.get("working_directory") is not None
-                    else None
-                ),
+                working_directory=working_directory,
                 actionable=raw.get("actionable") is True,
                 raw=raw,
             )
@@ -1207,6 +1216,12 @@ def _strict_bool(value: Any, key: str) -> bool:
         return False
     if not isinstance(value, bool):
         raise HostAdapterError(f"{key} must be a boolean")
+    return value
+
+
+def _wire_bool(value: Any, *, key: str, tool_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise HostAdapterError(f"{key} must be a boolean", tool_name=tool_name)
     return value
 
 

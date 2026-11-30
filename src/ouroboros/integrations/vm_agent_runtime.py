@@ -190,7 +190,7 @@ class VMWorkspaceMapper:
             relative = candidate.relative_to(self.vm_root)
         except ValueError as exc:
             raise VMPathError(f"VM path escapes approved workspace: {path}") from exc
-        resolved = (self.host_root / Path(*relative.parts)).resolve(strict=False)
+        resolved = (self.host_root / Path(*relative.parts)).resolve()
         try:
             resolved.relative_to(self.host_root)
         except ValueError as exc:
@@ -404,49 +404,67 @@ class VMExecutionReceipt:
     def from_dict(cls, value: Mapping[str, Any]) -> VMExecutionReceipt:
         artifacts: list[VMArtifact] = []
         raw_artifacts = value.get("artifacts", ())
-        if isinstance(raw_artifacts, Iterable) and not isinstance(raw_artifacts, (str, bytes)):
-            for item in raw_artifacts:
-                if isinstance(item, Mapping):
-                    artifacts.append(
-                        VMArtifact(
-                            relative_path=str(item.get("relative_path", "")),
-                            vm_path=str(item.get("vm_path", "")),
-                            exists=bool(item.get("exists", False)),
-                            size=int(item.get("size", 0)),
-                            sha256=(
-                                str(item["sha256"]) if item.get("sha256") is not None else None
-                            ),
-                        )
-                    )
+        if raw_artifacts is None:
+            raw_artifacts = ()
+        if not isinstance(raw_artifacts, (list, tuple)):
+            raise ValueError("artifacts must be a list")
+        for item in raw_artifacts:
+            if not isinstance(item, Mapping):
+                raise ValueError("artifact entries must be objects")
+            artifacts.append(
+                VMArtifact(
+                    relative_path=_receipt_text(item.get("relative_path"), "relative_path"),
+                    vm_path=_receipt_text(item.get("vm_path"), "vm_path"),
+                    exists=_receipt_bool(item.get("exists"), "exists", default=False),
+                    size=_receipt_int(item.get("size"), "size", default=0, minimum=0),
+                    sha256=_receipt_optional_text(item.get("sha256"), "sha256"),
+                )
+            )
         raw_artifact_paths = value.get("artifact_paths", ())
-        artifact_paths = (
-            tuple(item for item in raw_artifact_paths if isinstance(item, str))
-            if isinstance(raw_artifact_paths, Iterable)
-            and not isinstance(raw_artifact_paths, (str, bytes))
-            else ()
+        if raw_artifact_paths is None:
+            raw_artifact_paths = ()
+        if not isinstance(raw_artifact_paths, (list, tuple)):
+            raise ValueError("artifact_paths must be a list")
+        artifact_paths = tuple(
+            _receipt_text(item, "artifact_paths entry") for item in raw_artifact_paths
         )
+        raw_payload = value.get("raw", {})
+        if not isinstance(raw_payload, Mapping):
+            raise ValueError("raw receipt payload must be an object")
         return cls(
-            dispatch_id=str(value["dispatch_id"]),
-            session_id=str(value["session_id"]),
-            idempotency_key=str(value["idempotency_key"]),
-            status=str(value["status"]),
-            command=str(value.get("command", "")),
-            host_workspace=str(value.get("host_workspace", "")),
-            vm_workspace=str(value.get("vm_workspace", "")),
-            timeout_seconds=float(value.get("timeout_seconds", 300.0)),
-            execution_id=(str(value["execution_id"]) if value.get("execution_id") else None),
-            exit_code=(int(value["exit_code"]) if value.get("exit_code") is not None else None),
-            stdout=str(value.get("stdout", "")),
-            stdout_truncated=bool(value.get("stdout_truncated", False)),
-            stderr=str(value.get("stderr", "")),
-            stderr_truncated=bool(value.get("stderr_truncated", False)),
+            dispatch_id=_receipt_text(value.get("dispatch_id"), "dispatch_id"),
+            session_id=_receipt_text(value.get("session_id"), "session_id"),
+            idempotency_key=_receipt_text(value.get("idempotency_key"), "idempotency_key"),
+            status=_receipt_text(value.get("status"), "status"),
+            command=_receipt_text(value.get("command", ""), "command", allow_empty=True),
+            host_workspace=_receipt_text(
+                value.get("host_workspace", ""), "host_workspace", allow_empty=True
+            ),
+            vm_workspace=_receipt_text(
+                value.get("vm_workspace", ""), "vm_workspace", allow_empty=True
+            ),
+            timeout_seconds=_receipt_float(
+                value.get("timeout_seconds", 300.0), "timeout_seconds"
+            ),
+            execution_id=_receipt_optional_text(value.get("execution_id"), "execution_id"),
+            exit_code=_receipt_optional_int(value.get("exit_code"), "exit_code"),
+            stdout=_receipt_text(value.get("stdout", ""), "stdout", allow_empty=True),
+            stdout_truncated=_receipt_bool(
+                value.get("stdout_truncated"), "stdout_truncated", default=False
+            ),
+            stderr=_receipt_text(value.get("stderr", ""), "stderr", allow_empty=True),
+            stderr_truncated=_receipt_bool(
+                value.get("stderr_truncated"), "stderr_truncated", default=False
+            ),
             artifacts=tuple(artifacts),
             artifact_paths=artifact_paths,
-            error=(str(value["error"]) if value.get("error") is not None else None),
-            recovery_required=bool(value.get("recovery_required", False)),
-            started_at=str(value.get("started_at", "")),
-            finished_at=(str(value["finished_at"]) if value.get("finished_at") else None),
-            raw=_mapping(value.get("raw")),
+            error=_receipt_optional_text(value.get("error"), "error"),
+            recovery_required=_receipt_bool(
+                value.get("recovery_required"), "recovery_required", default=False
+            ),
+            started_at=_receipt_text(value.get("started_at", ""), "started_at", allow_empty=True),
+            finished_at=_receipt_optional_text(value.get("finished_at"), "finished_at"),
+            raw=dict(raw_payload),
         )
 
 
@@ -1170,6 +1188,53 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return {}
 
 
+def _receipt_text(value: Any, key: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise ValueError(f"receipt {key} must be text")
+    return value
+
+
+def _receipt_optional_text(value: Any, key: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"receipt {key} must be text or null")
+    return value.strip() or None
+
+
+def _receipt_bool(value: Any, key: str, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"receipt {key} must be boolean")
+    return value
+
+
+def _receipt_int(value: Any, key: str, *, default: int, minimum: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"receipt {key} must be an integer >= {minimum}")
+    return value
+
+
+def _receipt_optional_int(value: Any, key: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"receipt {key} must be an integer or null")
+    return value
+
+
+def _receipt_float(value: Any, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"receipt {key} must be finite")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"receipt {key} must be positive and finite")
+    return number
+
+
 def _unwrap_result(value: Any) -> Any:
     """Unwrap Ouroboros's ``Result`` without importing the core type."""
     if hasattr(value, "is_err"):
@@ -1290,8 +1355,12 @@ def _required_text(values: Mapping[str, Any], key: str) -> str:
 
 
 def _optional_text(values: Mapping[str, Any], key: str) -> str | None:
-    value = values.get(key)
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    if key not in values or values[key] is None:
+        return None
+    value = values[key]
+    if not isinstance(value, str):
+        raise VMTransportError(f"VM {key} must be text or null")
+    return value.strip() or None
 
 
 def _response_exit_code(values: Mapping[str, Any]) -> int | None:
