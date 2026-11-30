@@ -313,6 +313,14 @@ def test_json_store_rejects_symlinked_receipt_reads(tmp_path: Path) -> None:
         store.get("receipt-key")
 
 
+def test_json_store_rejects_an_oversized_receipt_file(tmp_path: Path) -> None:
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    store._path("oversized").write_bytes(b"{" + b"x" * (2 * 1024 * 1024) + b"}")
+
+    with pytest.raises(HostAdapterError, match="corrupt host receipt"):
+        store.get("oversized")
+
+
 @pytest.mark.asyncio
 async def test_explicit_start_rejection_releases_the_reservation_for_retry(
     tmp_path: Path,

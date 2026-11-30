@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import tempfile
 from typing import Any, Protocol
 from uuid import uuid4
@@ -77,6 +78,7 @@ _HOST_TERMINAL_STATUSES = frozenset(
 )
 _START_RESERVATION_WAIT_SECONDS = 5.0
 _START_RESERVATION_POLL_SECONDS = 0.01
+_MAX_HOST_RECEIPT_FILE_BYTES = 2 * 1024 * 1024
 
 
 class HostToolTransport(Protocol):
@@ -504,6 +506,12 @@ class JsonHostReceiptStore:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)
         try:
+            file_stat = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_size > _MAX_HOST_RECEIPT_FILE_BYTES
+            ):
+                raise OSError("host receipt file exceeds the resource ceiling")
             with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
                 descriptor = -1
                 return json.load(handle)
