@@ -1052,13 +1052,28 @@ class PersonalAgentHostAdapter:
     async def cancel(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Request cancellation while retaining the correlated receipt."""
         response = await self._call(CANCEL_JOB_TOOL, {"job_id": receipt.job_id})
+        payload = response.payload
+        if "pending_host_dispatches" in payload:
+            pending = _pending_dispatches(payload["pending_host_dispatches"], CANCEL_JOB_TOOL)
+        elif (
+            _status_text(payload.get("status"), default=receipt.status).casefold()
+            in _HOST_TERMINAL_STATUSES
+        ):
+            pending = ()
+        else:
+            # A cancellation request is not proof that the job stopped. Keep
+            # actionable work durable until a terminal snapshot confirms it.
+            pending = receipt.pending_host_dispatches
         return self._persist_receipt(
-            _updated_receipt(receipt, response.payload, response, pending=())
+            _updated_receipt(receipt, payload, response, pending=pending)
         )
 
     def _persist_receipt(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Persist and refresh the in-process cache after every lifecycle response."""
         if receipt.start_key:
+            persisted = self.receipt_store.get(receipt.start_key)
+            if persisted is not None:
+                receipt = _merge_receipts(persisted, receipt)
             self.receipt_store.put(receipt.start_key, receipt)
             self._start_receipts[receipt.start_key] = receipt
         return receipt
@@ -1225,6 +1240,9 @@ def _receipt_from_payload(
         or status.casefold() in _HOST_TERMINAL_STATUSES,
         result_available=_strict_bool(payload.get("result_available"), "result_available"),
         links=_mapping_value(payload.get("links")),
+        pending_host_dispatches=_pending_dispatches(
+            payload.get("pending_host_dispatches"), START_AUTO_TOOL
+        ),
         seed=_named_evidence(state, "seed", "seed_state", "seed_result"),
         execution=_named_evidence(state, "execution", "execution_state", "execution_result"),
         evaluation=_named_evidence(
@@ -1366,6 +1384,35 @@ def _updated_receipt(
         last_response=response,
         result_response=result_response or receipt.result_response,
     )
+
+
+def _merge_receipts(
+    persisted: HostExecutionReceipt, incoming: HostExecutionReceipt
+) -> HostExecutionReceipt:
+    """Keep a newer durable lifecycle snapshot from a stale host writer."""
+    if persisted.start_key != incoming.start_key:
+        return incoming
+    if persisted.cursor > incoming.cursor:
+        return persisted
+    if persisted.cursor < incoming.cursor:
+        return incoming
+    if persisted.is_terminal and not incoming.is_terminal:
+        return persisted
+    if persisted.last_submission and not incoming.last_submission:
+        return persisted
+    if persisted.last_submission and incoming.last_submission:
+        persisted_ids = {item.dispatch_id for item in persisted.pending_host_dispatches}
+        pending = tuple(
+            item
+            for item in incoming.pending_host_dispatches
+            if item.dispatch_id in persisted_ids
+        )
+        return replace(
+            incoming,
+            pending_host_dispatches=pending,
+            state={**persisted.state, **incoming.state},
+        )
+    return incoming
 
 
 def _mapping_value(value: Any) -> Mapping[str, Any]:

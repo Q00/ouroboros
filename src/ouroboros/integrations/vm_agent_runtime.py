@@ -191,7 +191,7 @@ class VMWorkspaceMapper:
             relative = candidate.relative_to(self.vm_root)
         except ValueError as exc:
             raise VMPathError(f"VM path escapes approved workspace: {path}") from exc
-        resolved = (self.host_root / Path(*relative.parts)).resolve()
+        resolved = (self.host_root / Path(*relative.parts)).resolve(strict=False)
         try:
             resolved.relative_to(self.host_root)
         except ValueError as exc:

@@ -465,6 +465,85 @@ async def test_sparse_wait_snapshot_preserves_pending_dispatch_and_cursor() -> N
 
 
 @pytest.mark.asyncio
+async def test_cancel_keeps_pending_dispatch_until_cancellation_is_terminal() -> None:
+    pending = {
+        "dispatch_id": "dispatch-cancel",
+        "fanout_id": "fanout-cancel",
+        "session_id": "auto-cancel",
+        "result_correlation_key": "result-cancel",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "actionable": True,
+        "subagents": [{"prompt": "finish the work", "context": {}}],
+    }
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-cancel",
+                    "auto_session_id": "auto-cancel",
+                    "runtime_backend": "host",
+                    "status": "running",
+                    "cursor": 1,
+                    "pending_host_dispatches": [pending],
+                }
+            }
+        assert name == "ouroboros_cancel_job"
+        return {"meta": {"status": "cancellation_requested", "cursor": 1}}
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    receipt = await adapter.start("/ouroboros cancel safely")
+    assert receipt is not None
+
+    cancelled = await adapter.cancel(receipt)
+
+    assert cancelled.status == "cancellation_requested"
+    assert [item.dispatch_id for item in cancelled.pending_host_dispatches] == [
+        "dispatch-cancel"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_json_store_does_not_regress_from_a_stale_cross_adapter_snapshot(
+    tmp_path: Path,
+) -> None:
+    wait_calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal wait_calls
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-race",
+                    "auto_session_id": "auto-race",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                    "cursor": 0,
+                }
+            }
+        assert name == "ouroboros_job_wait"
+        wait_calls += 1
+        return {"meta": {"status": "running", "cursor": 2 if wait_calls == 1 else 1}}
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    first = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    second = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    receipt = await first.start("/ouroboros protect lifecycle state", host_session_id="race")
+    assert receipt is not None
+    restored = await second.start("/ouroboros protect lifecycle state", host_session_id="race")
+    assert restored == receipt
+
+    newest = await first.wait(receipt)
+    stale = await second.wait(restored)
+
+    assert newest.cursor == 2
+    assert stale.cursor == 2
+    persisted = store.get(receipt.start_key)
+    assert persisted is not None
+    assert persisted.cursor == 2
+
+
+@pytest.mark.asyncio
 async def test_stale_wait_snapshot_cannot_regress_terminal_evidence() -> None:
     calls = 0
 

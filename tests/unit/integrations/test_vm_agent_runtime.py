@@ -91,6 +91,10 @@ def test_workspace_mapping_rejects_host_and_vm_path_escapes(tmp_path: Path) -> N
     with pytest.raises(VMPathError, match="parent traversal"):
         VMWorkspaceMapper(tmp_path, "/cloud/workspace/../unsafe")
 
+    missing = mapper.map_vm_path("/cloud/workspace/missing/../still-missing.txt")
+    assert missing == tmp_path / "still-missing.txt"
+    assert not missing.exists()
+
 
 def test_workspace_mapping_resolves_symlink_escapes(tmp_path: Path) -> None:
     outside = tmp_path.parent / "outside-vm-workspace.txt"
