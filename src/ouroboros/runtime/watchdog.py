@@ -33,6 +33,7 @@ protects against duplicates within a single pipeline run.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -161,6 +162,7 @@ class Watchdog:
         self._appender = event_appender
         self._now: Callable[[], datetime] = now or (lambda: datetime.now(UTC))
         self._fired_sessions: set[str] = set()
+        self._check_lock = asyncio.Lock()
 
     @property
     def controls(self) -> RuntimeControls:
@@ -185,44 +187,45 @@ class Watchdog:
         ``runtime.watchdog.cancel`` event is appended to the
         configured event appender.
         """
-        if session_id in self._fired_sessions:
-            return None
-        now = self._now()
-        elapsed_seconds = int((now - session_started_at).total_seconds())
-        budget = self._controls.session_wall_clock_seconds
-        replayed = await self._replay_existing_decision(
-            session_id=session_id,
-            fired_at_default=now,
-            elapsed_seconds_default=elapsed_seconds,
-            budget_default=budget,
-        )
-        if replayed is not None:
-            return replayed
-        if not self._controls.watchdog_enabled:
-            return None
-        if elapsed_seconds <= budget:
-            return None
-        decision = WatchdogDecision(
-            session_id=session_id,
-            fired_at=now,
-            elapsed_seconds=elapsed_seconds,
-            configured_budget_seconds=budget,
-        )
-        event = BaseEvent(
-            type=WATCHDOG_CANCEL_EVENT_TYPE,
-            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
-            aggregate_id=session_id,
-            data={
-                "reason": "wall_clock_exceeded",
-                "session_started_at": session_started_at.isoformat(),
-                "fired_at": now.isoformat(),
-                "elapsed_seconds": elapsed_seconds,
-                "configured_budget_seconds": budget,
-            },
-        )
-        await self._appender.append(event)
-        self._fired_sessions.add(session_id)
-        return decision
+        async with self._check_lock:
+            if session_id in self._fired_sessions:
+                return None
+            now = self._now()
+            elapsed_seconds = int((now - session_started_at).total_seconds())
+            budget = self._controls.session_wall_clock_seconds
+            replayed = await self._replay_existing_decision(
+                session_id=session_id,
+                fired_at_default=now,
+                elapsed_seconds_default=elapsed_seconds,
+                budget_default=budget,
+            )
+            if replayed is not None:
+                return replayed
+            if not self._controls.watchdog_enabled:
+                return None
+            if elapsed_seconds <= budget:
+                return None
+            decision = WatchdogDecision(
+                session_id=session_id,
+                fired_at=now,
+                elapsed_seconds=elapsed_seconds,
+                configured_budget_seconds=budget,
+            )
+            event = BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id=session_id,
+                data={
+                    "reason": "wall_clock_exceeded",
+                    "session_started_at": session_started_at.isoformat(),
+                    "fired_at": now.isoformat(),
+                    "elapsed_seconds": elapsed_seconds,
+                    "configured_budget_seconds": budget,
+                },
+            )
+            await self._appender.append(event)
+            self._fired_sessions.add(session_id)
+            return decision
 
     async def _replay_existing_decision(
         self,

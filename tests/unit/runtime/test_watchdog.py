@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -138,6 +139,49 @@ async def test_idempotent_within_instance() -> None:
     assert second is None
     assert len(appender.events) == 1
     assert watchdog.has_fired_for("auto_dup")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_checks_append_only_one_cancel_event() -> None:
+    """Concurrent phase checks cannot race before the fired marker is set."""
+    started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
+
+    class BlockingAppender(_CapturingAppender):
+        def __init__(self) -> None:
+            super().__init__()
+            self.append_started = asyncio.Event()
+            self.release_append = asyncio.Event()
+
+        async def append(self, event: BaseEvent) -> None:
+            await super().append(event)
+            self.append_started.set()
+            await self.release_append.wait()
+
+    appender = BlockingAppender()
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+
+    first = asyncio.create_task(
+        watchdog.check(session_id="auto_concurrent", session_started_at=started)
+    )
+    await appender.append_started.wait()
+    second = asyncio.create_task(
+        watchdog.check(session_id="auto_concurrent", session_started_at=started)
+    )
+    await asyncio.sleep(0)
+
+    assert len(appender.events) == 1
+    assert not second.done()
+
+    appender.release_append.set()
+    first_result, second_result = await asyncio.gather(first, second)
+
+    assert isinstance(first_result, WatchdogDecision)
+    assert second_result is None
+    assert len(appender.events) == 1
 
 
 @pytest.mark.asyncio
