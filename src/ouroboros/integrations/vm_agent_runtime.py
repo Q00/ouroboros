@@ -1633,11 +1633,14 @@ def _hash_file_beneath(
 
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory = getattr(os, "O_DIRECTORY", 0)
+    root_fd = -1
     try:
         expected_root = os.stat(workspace_root, follow_symlinks=False)
         root_fd = os.open(workspace_root, os.O_RDONLY | directory | nofollow)
         actual_root = os.fstat(root_fd)
     except OSError as exc:
+        if root_fd >= 0:
+            os.close(root_fd)
         raise VMPathError(f"artifact workspace cannot be opened: {workspace_root}") from exc
     if (actual_root.st_dev, actual_root.st_ino) != (expected_root.st_dev, expected_root.st_ino):
         os.close(root_fd)

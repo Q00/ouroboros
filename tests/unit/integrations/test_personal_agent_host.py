@@ -303,6 +303,16 @@ async def test_json_store_reserves_start_before_two_adapters_can_call_tool(
     assert calls == 1
 
 
+def test_json_store_rejects_symlinked_receipt_reads(tmp_path: Path) -> None:
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    store._path("receipt-key").symlink_to(outside)
+
+    with pytest.raises(HostAdapterError, match="corrupt host receipt"):
+        store.get("receipt-key")
+
+
 @pytest.mark.asyncio
 async def test_explicit_start_rejection_releases_the_reservation_for_retry(
     tmp_path: Path,

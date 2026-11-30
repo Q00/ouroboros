@@ -100,6 +100,41 @@ def test_artifact_hash_rejects_workspace_replacement_before_open(
         _hash_file(target, 1024, workspace_root=workspace)
 
 
+def test_artifact_hash_closes_workspace_after_root_stat_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.open not in os.supports_dir_fd:
+        pytest.skip("directory-relative opens are unavailable")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "result.txt"
+    target.write_text("inside", encoding="utf-8")
+    real_fstat = os.fstat
+    real_close = os.close
+    fstat_calls = 0
+    closed: list[int] = []
+
+    def failing_fstat(descriptor: int) -> os.stat_result:
+        nonlocal fstat_calls
+        fstat_calls += 1
+        if fstat_calls == 1:
+            raise OSError("simulated root fstat failure")
+        return real_fstat(descriptor)
+
+    def recording_close(descriptor: int) -> None:
+        closed.append(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+    monkeypatch.setattr(os, "close", recording_close)
+    with pytest.raises(VMPathError, match="cannot be opened"):
+        _hash_file(target, 1024, workspace_root=workspace)
+
+    assert closed
+
+
 @pytest.mark.asyncio
 async def test_resume_requires_a_session_binding_for_tenant_isolation(tmp_path: Path) -> None:
     class Disconnected:

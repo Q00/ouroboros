@@ -478,7 +478,7 @@ class JsonHostReceiptStore:
     def _read_record(self, key: str) -> HostExecutionReceipt | HostStartReservation | None:
         path = self._path(key)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = self._read_json(path)
         except FileNotFoundError:
             return None
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -497,6 +497,19 @@ class JsonHostReceiptStore:
                 raise HostAdapterError(f"host start reservation key mismatch for {key!r}")
             return HostStartReservation(key, dict(arguments), created_at)
         return HostExecutionReceipt.from_dict(raw)
+
+    @staticmethod
+    def _read_json(path: Path) -> Any:
+        """Read a receipt without following a replacement symlink."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        try:
+            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                descriptor = -1
+                return json.load(handle)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
 
 
 @dataclass(slots=True)
