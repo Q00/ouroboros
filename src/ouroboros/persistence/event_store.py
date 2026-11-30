@@ -15,7 +15,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote
 
 from sqlalchemy import and_, case, event, func, literal_column, or_, select, text
@@ -676,7 +676,7 @@ class EventStore:
         *,
         operation: str,
         index: int | None = None,
-    ) -> None:
+    ) -> NoReturn:
         """Raise a persistence error for invalid append inputs."""
         details = {"received_type": type(event).__name__}
         if index is not None:

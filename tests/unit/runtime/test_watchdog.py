@@ -67,6 +67,31 @@ async def test_under_budget_does_not_fire() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_id", "started_at", "message"),
+    [
+        ("", datetime(2026, 5, 22, 10, 0, tzinfo=UTC), "session_id"),
+        ("   ", datetime(2026, 5, 22, 10, 0, tzinfo=UTC), "session_id"),
+        ("auto_naive", datetime(2026, 5, 22, 10, 0), "session_started_at"),
+    ],
+)
+async def test_check_rejects_ambiguous_identity_and_time(
+    session_id: str,
+    started_at: datetime,
+    message: str,
+) -> None:
+    """A watchdog cannot persist a blank identity or ambiguous timestamp."""
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=_CapturingAppender(),
+        now=_fixed_now(datetime(2026, 5, 22, 10, 1, tzinfo=UTC)),
+    )
+
+    with pytest.raises(ValueError, match=message):
+        await watchdog.check(session_id=session_id, session_started_at=started_at)
+
+
+@pytest.mark.asyncio
 async def test_exact_budget_does_not_fire() -> None:
     """At ``elapsed == budget`` the watchdog must NOT fire — strict
     inequality reserves the precise budget boundary for the session's
@@ -398,3 +423,32 @@ def test_constants_documented() -> None:
     assert WATCHDOG_AGGREGATE_TYPE == "runtime_control"
     assert WATCHDOG_CANCEL_EVENT_TYPE == "runtime.watchdog.cancel"
     assert WATCHDOG_STOP_REASON_CODE == "watchdog_wall_clock_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_replayed_offset_timestamp_is_normalized_to_utc() -> None:
+    """A durable winner with an offset cannot leak a mixed-zone decision."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    appender = _CapturingAppender()
+    appender.events.append(
+        BaseEvent(
+            type=WATCHDOG_CANCEL_EVENT_TYPE,
+            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+            aggregate_id="offset-session",
+            data={
+                "fired_at": "2026-05-22T12:01:00+02:00",
+                "elapsed_seconds": 60,
+                "configured_budget_seconds": 10,
+            },
+        )
+    )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+
+    decision = await watchdog.check(session_id="offset-session", session_started_at=started)
+
+    assert decision is not None
+    assert decision.fired_at == datetime(2026, 5, 22, 10, 1, tzinfo=UTC)

@@ -194,10 +194,12 @@ class Watchdog:
         ``runtime.watchdog.cancel`` event is appended to the
         configured event appender.
         """
+        _validate_check_inputs(session_id, session_started_at)
+        session_started_at = session_started_at.astimezone(UTC)
         async with self._check_lock:
             if session_id in self._fired_sessions:
                 return None
-            now = self._now()
+            now = _as_utc_datetime(self._now(), field="now")
             elapsed_seconds = int((now - session_started_at).total_seconds())
             budget = self._controls.session_wall_clock_seconds
             replayed = await self._replay_existing_decision(
@@ -283,10 +285,18 @@ class Watchdog:
                 event_type=WATCHDOG_CANCEL_EVENT_TYPE,
                 limit=1,
             )
-            if existing:
+            for event in existing:
+                if not isinstance(event, BaseEvent):
+                    continue
+                if (
+                    event.type != WATCHDOG_CANCEL_EVENT_TYPE
+                    or event.aggregate_type != WATCHDOG_AGGREGATE_TYPE
+                    or event.aggregate_id != session_id
+                ):
+                    continue
                 self._fired_sessions.add(session_id)
                 return self._decision_from_event(
-                    existing[0],
+                    event,
                     session_id=session_id,
                     fired_at_default=fired_at_default,
                     elapsed_seconds_default=elapsed_seconds_default,
@@ -304,9 +314,26 @@ def _coerce_datetime(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _as_utc_datetime(value: object, *, field: str) -> datetime:
+    """Require an aware clock value and normalize it to UTC."""
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"Watchdog {field} must be a timezone-aware datetime")
+    return value.astimezone(UTC)
+
+
+def _validate_check_inputs(session_id: object, session_started_at: object) -> None:
+    """Reject ambiguous session identities and timestamps before persistence."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("Watchdog session_id must be a non-empty string")
+    _as_utc_datetime(session_started_at, field="session_started_at")
 
 
 def _coerce_int(value: object, *, default: int) -> int:

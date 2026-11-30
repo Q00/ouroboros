@@ -18,16 +18,61 @@ from ouroboros.persistence.write_settlement import run_to_settlement as _run_to_
 
 logger = logging.getLogger(__name__)
 
+_WATCHDOG_AGGREGATE_TYPE = "runtime_control"
+_WATCHDOG_CANCEL_EVENT_TYPE = "runtime.watchdog.cancel"
+
+
+def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
+    """Validate the durable watchdog event envelope before taking the CAS."""
+    if not isinstance(event, BaseEvent):
+        raise PersistenceError(
+            "EventStore only persists BaseEvent instances.",
+            operation=operation,
+            details={"received_type": type(event).__name__},
+        )
+    if event.aggregate_type != _WATCHDOG_AGGREGATE_TYPE or event.type != _WATCHDOG_CANCEL_EVENT_TYPE:
+        raise PersistenceError(
+            "Conditional watchdog append requires a runtime watchdog cancel event.",
+            operation=operation,
+            details={
+                "aggregate_type": event.aggregate_type,
+                "event_type": event.type,
+            },
+        )
+    if not event.aggregate_id.strip():
+        raise PersistenceError(
+            "Conditional watchdog append requires a non-empty session ID.",
+            operation=operation,
+            details={"event_id": event.id},
+        )
+    data = event.data
+    if data.get("reason") != "wall_clock_exceeded":
+        raise PersistenceError(
+            "Conditional watchdog append requires the canonical cancellation reason.",
+            operation=operation,
+            details={"event_id": event.id, "reason": data.get("reason")},
+        )
+    for key in ("session_started_at", "fired_at"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise PersistenceError(
+                f"Conditional watchdog append requires a non-empty {key}.",
+                operation=operation,
+                details={"event_id": event.id, "field": key},
+            )
+    for key in ("elapsed_seconds", "configured_budget_seconds"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise PersistenceError(
+                f"Conditional watchdog append requires a non-negative integer {key}.",
+                operation=operation,
+                details={"event_id": event.id, "field": key},
+            )
+    return event
+
 
 async def append_watchdog_cancel_if_absent(store: Any, event: BaseEvent) -> BaseEvent:
     """Append one watchdog cancellation and return the durable winner."""
-    if not isinstance(event, BaseEvent):
-        details = {"received_type": type(event).__name__}
-        raise PersistenceError(
-            "EventStore only persists BaseEvent instances.",
-            operation="append_watchdog_cancel_if_absent",
-            details=details,
-        )
+    event = _validate_watchdog_event(event, operation="append_watchdog_cancel_if_absent")
     return await _run_to_settlement(
         _append_unfenced(store, event),
         registry=store._settling_writes,
@@ -43,16 +88,6 @@ async def _append_unfenced(store: Any, event: BaseEvent) -> BaseEvent:
             "EventStore not initialized. Call initialize() first.",
             operation="append_watchdog_cancel_if_absent",
         )
-    if event.aggregate_type != "runtime_control" or event.type != "runtime.watchdog.cancel":
-        raise PersistenceError(
-            "Conditional watchdog append requires a runtime watchdog cancel event.",
-            operation="append_watchdog_cancel_if_absent",
-            details={
-                "aggregate_type": event.aggregate_type,
-                "event_type": event.type,
-            },
-        )
-
     for attempt in range(3):
         try:
             async with store._engine.connect() as conn:

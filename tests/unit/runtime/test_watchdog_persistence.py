@@ -38,6 +38,7 @@ def _cancel_event(session_id: str, *, marker: str = "first") -> BaseEvent:
         data={
             "reason": "wall_clock_exceeded",
             "marker": marker,
+            "session_started_at": "2026-05-22T10:00:00+00:00",
             "fired_at": "2026-05-22T10:01:00+00:00",
             "elapsed_seconds": 60,
             "configured_budget_seconds": 10,
@@ -74,6 +75,32 @@ async def test_watchdog_cancel_cannot_bypass_conditional_append_paths(
         await event_store.append_batch([event])
 
     assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "guarded-session") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("reason", "manual", "canonical cancellation reason"),
+        ("elapsed_seconds", True, "non-negative integer elapsed_seconds"),
+        ("configured_budget_seconds", -1, "non-negative integer configured_budget_seconds"),
+        ("session_started_at", "", "non-empty session_started_at"),
+    ],
+)
+async def test_watchdog_cas_rejects_malformed_payload(
+    event_store: EventStore,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    """Malformed cancellation metadata cannot claim the durable winner."""
+    original = _cancel_event("malformed-watchdog")
+    event = original.model_copy(update={"data": {**original.data, field: value}})
+
+    with pytest.raises(PersistenceError, match=message):
+        await event_store.append_watchdog_cancel_if_absent(event)
+
+    assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "malformed-watchdog") == []
 
 
 @pytest.mark.asyncio
@@ -188,6 +215,9 @@ async def test_replay_uses_requested_session_and_safe_metadata_defaults() -> Non
     now = started + timedelta(seconds=60)
 
     class CorruptReader:
+        def __init__(self) -> None:
+            self.events: list[BaseEvent] = []
+
         async def query_events(self, **kwargs):  # noqa: ANN003
             return [
                 BaseEvent(
@@ -202,9 +232,13 @@ async def test_replay_uses_requested_session_and_safe_metadata_defaults() -> Non
                 )
             ]
 
+        async def append(self, event: BaseEvent) -> None:
+            self.events.append(event)
+
+    appender = CorruptReader()
     watchdog = Watchdog(
         controls=RuntimeControls(session_wall_clock_seconds=10),
-        event_appender=CorruptReader(),  # type: ignore[arg-type]
+        event_appender=appender,  # type: ignore[arg-type]
         now=lambda: now,
     )
 
@@ -215,3 +249,4 @@ async def test_replay_uses_requested_session_and_safe_metadata_defaults() -> Non
     assert decision.fired_at == now
     assert decision.elapsed_seconds == 60
     assert decision.configured_budget_seconds == 10
+    assert len(appender.events) == 1
