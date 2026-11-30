@@ -25,6 +25,7 @@ import stat
 import tempfile
 from typing import Any, Protocol
 
+from ouroboros.core.file_lock import file_lock
 from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
 
 
@@ -551,10 +552,14 @@ class MemoryVMReceiptStore:
         return self._receipts.get(key)
 
     def put(self, receipt: VMExecutionReceipt) -> None:
+        self.put_monotonic(receipt)
+
+    def put_monotonic(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
         existing = self.get(receipt.idempotency_key)
         if existing is not None and existing.is_terminal:
-            return
+            return existing
         self._receipts[receipt.idempotency_key] = receipt
+        return receipt
 
     def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
         existing = self._receipts.get(receipt.idempotency_key)
@@ -600,10 +605,18 @@ class JsonVMReceiptStore:
             raise VMRuntimeError(f"corrupt VM receipt for {key!r}") from exc
 
     def put(self, receipt: VMExecutionReceipt) -> None:
+        self.put_monotonic(receipt)
+
+    def put_monotonic(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
         path = self._path(receipt.idempotency_key)
-        existing = self.get(receipt.idempotency_key)
-        if existing is not None and existing.is_terminal:
-            return
+        with file_lock(path, stable_parent_authority=True):
+            existing = self.get(receipt.idempotency_key)
+            if existing is not None and existing.is_terminal:
+                return existing
+            self._put_unlocked(receipt, path)
+            return receipt
+
+    def _put_unlocked(self, receipt: VMExecutionReceipt, path: Path) -> None:
         fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -619,26 +632,16 @@ class JsonVMReceiptStore:
     def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
         """Create a receipt without allowing concurrent runtimes to overwrite a claim."""
         path = self._path(receipt.idempotency_key)
-        fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=self.directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
+        with file_lock(path, stable_parent_authority=True):
+            if path.exists():
                 existing = self.get(receipt.idempotency_key)
                 if existing is None:
                     raise VMRuntimeError(
                         "VM receipt claim disappeared; refusing to replay the command"
                     )
                 return existing
-            self._index_put(receipt, path.name)
+            self._put_unlocked(receipt, path)
             return None
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
 
     def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
         self._ensure_find_index()
@@ -1351,6 +1354,9 @@ class VMPersonalAgentRuntime:
 
     def _store_receipt(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
         """Keep a terminal receipt from being regressed by a stale writer."""
+        put_monotonic = getattr(self.receipt_store, "put_monotonic", None)
+        if callable(put_monotonic):
+            return put_monotonic(receipt)
         existing = self.receipt_store.get(receipt.idempotency_key)
         if existing is not None and existing.is_terminal:
             return existing

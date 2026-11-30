@@ -460,11 +460,16 @@ async def test_submit_intent_blocks_replay_after_store_failure_after_acceptance(
             self.put_calls = 0
             self.fail_on: int | None = None
 
-        def put(self, key: str, receipt: HostExecutionReceipt) -> None:
+        def put_merged(
+            self,
+            key: str,
+            incoming: HostExecutionReceipt,
+            acknowledged_dispatch_id: str | None = None,
+        ) -> HostExecutionReceipt:
             self.put_calls += 1
             if self.fail_on == self.put_calls:
                 raise OSError("simulated crash after remote acceptance")
-            super().put(key, receipt)
+            return super().put_merged(key, incoming, acknowledged_dispatch_id)
 
     calls: list[str] = []
 
@@ -498,7 +503,7 @@ async def test_submit_intent_blocks_replay_after_store_failure_after_acceptance(
     assert receipt is not None
     waiting = await adapter.wait(receipt)
     dispatch = waiting.pending_host_dispatches[0]
-    store.fail_on = store.put_calls + 2
+    store.fail_on = store.put_calls + 1
 
     with pytest.raises(OSError, match="simulated crash"):
         await adapter.submit_dispatch(waiting, dispatch, {"result": "done"})
@@ -512,6 +517,73 @@ async def test_submit_intent_blocks_replay_after_store_failure_after_acceptance(
             restored, dispatch, {"result": "done"}
         )
     assert calls.count("ouroboros_submit_fanout_results") == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_submission_can_retry_when_dispatch_remains_pending(
+    tmp_path: Path,
+) -> None:
+    pending = {
+        "dispatch_id": "dispatch-retry-rejected",
+        "fanout_id": "fanout-retry-rejected",
+        "session_id": "auto-retry-rejected",
+        "result_correlation_key": "result",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "actionable": True,
+        "subagents": [{"prompt": "run it", "context": {}}],
+    }
+    submissions = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal submissions
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-retry-rejected",
+                    "auto_session_id": "auto-retry-rejected",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        if name == "ouroboros_job_wait":
+            return {
+                "meta": {
+                    "job_id": "job-retry-rejected",
+                    "auto_session_id": "auto-retry-rejected",
+                    "status": "running",
+                    "cursor": 1,
+                    "pending_host_dispatches": [pending],
+                }
+            }
+        submissions += 1
+        return {
+            "meta": {
+                "status": "partial" if submissions == 1 else "complete",
+                "job_id": "job-retry-rejected",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    receipt = await adapter.start("/ouroboros retry a rejected submission", host_session_id="retry")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    dispatch = waiting.pending_host_dispatches[0]
+
+    with pytest.raises(HostSubmissionError, match="partial"):
+        await adapter.submit_dispatch(waiting, dispatch, {"result": "first"})
+
+    restored = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros retry a rejected submission", host_session_id="retry"
+    )
+    assert restored is not None
+    assert restored.last_submission["status"] == "partial"
+    retried = await PersonalAgentHostAdapter(call_tool, receipt_store=store).submit_dispatch(
+        restored, dispatch, {"result": "second"}
+    )
+
+    assert retried.last_submission["status"] == "complete"
+    assert submissions == 2
 
 
 def test_json_store_rejects_symlinked_receipt_reads(tmp_path: Path) -> None:

@@ -28,6 +28,7 @@ import tempfile
 from typing import Any, Protocol
 from uuid import uuid4
 
+from ouroboros.core.file_lock import file_lock
 from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
 from ouroboros.integrations.vm_agent_profile import (
     GROK_BOT_VM_PROFILE,
@@ -335,6 +336,19 @@ class HostReceiptStore(Protocol):
     def abort_start(self, key: str) -> None:
         """Release a reservation when the host explicitly rejected the start."""
 
+    def put_merged(
+        self,
+        key: str,
+        incoming: HostExecutionReceipt,
+        acknowledged_dispatch_id: str | None = None,
+    ) -> HostExecutionReceipt:
+        """Merge and persist one lifecycle update atomically."""
+
+    def claim_submission(
+        self, key: str, receipt: HostExecutionReceipt, dispatch: PendingHostDispatch
+    ) -> tuple[HostExecutionReceipt, bool]:
+        """Claim one host dispatch exactly once across adapter processes."""
+
 
 class MemoryHostReceiptStore:
     """Small in-memory store for hosts that do not need process restart recovery."""
@@ -348,6 +362,28 @@ class MemoryHostReceiptStore:
 
     def put(self, key: str, receipt: HostExecutionReceipt) -> None:
         self._receipts[key] = receipt
+
+    def put_merged(
+        self,
+        key: str,
+        incoming: HostExecutionReceipt,
+        acknowledged_dispatch_id: str | None = None,
+    ) -> HostExecutionReceipt:
+        persisted = self.get(key)
+        receipt = _receipt_after_persist(persisted, incoming, acknowledged_dispatch_id)
+        self._receipts[key] = receipt
+        return receipt
+
+    def claim_submission(
+        self, key: str, receipt: HostExecutionReceipt, dispatch: PendingHostDispatch
+    ) -> tuple[HostExecutionReceipt, bool]:
+        persisted = self.get(key)
+        current = _receipt_after_persist(persisted, receipt)
+        if _submission_is_in_flight(current.last_submission, dispatch.dispatch_id):
+            return current, False
+        claimed = replace(current, last_submission=_submission_intent(dispatch))
+        self._receipts[key] = claimed
+        return claimed, True
 
     def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
         existing = self._receipts.get(key)
@@ -395,6 +431,10 @@ class JsonHostReceiptStore:
 
     def put(self, key: str, receipt: HostExecutionReceipt) -> None:
         path = self._path(key)
+        with file_lock(path, stable_parent_authority=True):
+            self._put_unlocked(path, receipt)
+
+    def _put_unlocked(self, path: Path, receipt: HostExecutionReceipt) -> None:
         fd, temporary = tempfile.mkstemp(prefix=".host-receipt-", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -406,22 +446,39 @@ class JsonHostReceiptStore:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def put_merged(
+        self,
+        key: str,
+        incoming: HostExecutionReceipt,
+        acknowledged_dispatch_id: str | None = None,
+    ) -> HostExecutionReceipt:
+        path = self._path(key)
+        with file_lock(path, stable_parent_authority=True):
+            persisted = self.get(key)
+            receipt = _receipt_after_persist(persisted, incoming, acknowledged_dispatch_id)
+            self._put_unlocked(path, receipt)
+            return receipt
+
+    def claim_submission(
+        self, key: str, receipt: HostExecutionReceipt, dispatch: PendingHostDispatch
+    ) -> tuple[HostExecutionReceipt, bool]:
+        path = self._path(key)
+        with file_lock(path, stable_parent_authority=True):
+            persisted = self.get(key)
+            current = _receipt_after_persist(persisted, receipt)
+            if _submission_is_in_flight(current.last_submission, dispatch.dispatch_id):
+                return current, False
+            claimed = replace(current, last_submission=_submission_intent(dispatch))
+            self._put_unlocked(path, claimed)
+            return claimed, True
+
     def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
         path = self._path(key)
-        fd, temporary = tempfile.mkstemp(prefix=".host-receipt-", suffix=".tmp", dir=self.directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
+        with file_lock(path, stable_parent_authority=True):
+            if path.exists():
                 return self.get(key)
+            self._put_unlocked(path, receipt)
             return None
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
 
     def reserve_start(
         self, key: str, arguments: Mapping[str, Any]
@@ -1070,9 +1127,18 @@ class PersonalAgentHostAdapter:
             else:
                 _validate_host_content(content)
                 result_entry = {"key": "result", "content": _json_copy(content)}
-            receipt = self._persist_receipt(
-                replace(receipt, last_submission=_submission_intent(dispatch))
-            )
+            claim_submission = getattr(self.receipt_store, "claim_submission", None)
+            if callable(claim_submission) and receipt.start_key:
+                receipt, claimed = claim_submission(receipt.start_key, receipt, dispatch)
+                if not claimed:
+                    raise HostSubmissionError(
+                        f"dispatch {dispatch.dispatch_id} has an unknown submission outcome; "
+                        "wait for a fresh job snapshot before retrying"
+                    )
+            else:
+                receipt = self._persist_receipt(
+                    replace(receipt, last_submission=_submission_intent(dispatch))
+                )
             response = await self._call(
                 dispatch.submit_tool or SUBMIT_FANOUT_TOOL,
                 {
@@ -1084,6 +1150,15 @@ class PersonalAgentHostAdapter:
             )
             payload = response.payload
             if payload.get("status") != "complete":
+                self._persist_receipt(
+                    replace(
+                        receipt,
+                        last_submission={
+                            **payload,
+                            "status": payload.get("status", "rejected"),
+                        },
+                    )
+                )
                 raise HostSubmissionError(
                     f"Ouroboros rejected host dispatch {dispatch.dispatch_id}: "
                     f"{payload.get('status', 'unknown')}",
@@ -1157,6 +1232,15 @@ class PersonalAgentHostAdapter:
     ) -> HostExecutionReceipt:
         """Persist and refresh the in-process cache after every lifecycle response."""
         if receipt.start_key:
+            put_merged = getattr(self.receipt_store, "put_merged", None)
+            if callable(put_merged):
+                receipt = put_merged(
+                    receipt.start_key,
+                    receipt,
+                    acknowledged_dispatch_id,
+                )
+                self._start_receipts[receipt.start_key] = receipt
+                return receipt
             incoming = receipt
             persisted = self.receipt_store.get(receipt.start_key)
             if persisted is not None:
@@ -1575,6 +1659,27 @@ def _merge_receipts(
             state={**persisted.state, **incoming.state},
         )
     return incoming
+
+
+def _receipt_after_persist(
+    persisted: HostExecutionReceipt | None,
+    incoming: HostExecutionReceipt,
+    acknowledged_dispatch_id: str | None = None,
+) -> HostExecutionReceipt:
+    """Merge one lifecycle update before a store writes it under its lock."""
+    receipt = _merge_receipts(persisted, incoming) if persisted is not None else incoming
+    if acknowledged_dispatch_id is not None:
+        receipt = replace(
+            receipt,
+            pending_host_dispatches=tuple(
+                item
+                for item in receipt.pending_host_dispatches
+                if item.dispatch_id != acknowledged_dispatch_id
+            ),
+            last_submission=incoming.last_submission or receipt.last_submission,
+            last_response=incoming.last_response or receipt.last_response,
+        )
+    return receipt
 
 
 def _mapping_value(value: Any) -> Mapping[str, Any]:
