@@ -811,7 +811,7 @@ class EventStore:
         if _is_session_start_event(event):
             await self.append_session_start_if_absent(event)
             return None
-        if event.type == "runtime.watchdog.cancel":
+        if isinstance(event, BaseEvent) and event.type == "runtime.watchdog.cancel":
             await self.append_watchdog_cancel_if_absent(event)
             return None
         # Terminal session lifecycle is a one-winner transition, not a generic
