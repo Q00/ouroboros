@@ -559,6 +559,8 @@ def _start_key(
 def _normalized_session_id(value: str | None) -> str | None:
     if value is None:
         return None
+    if not isinstance(value, str):
+        raise HostAdapterError("host_session_id must be a string")
     normalized = value.strip()
     return normalized or None
 
@@ -720,6 +722,8 @@ class PersonalAgentHostAdapter:
             arguments = {"goal": invocation.goal}
         normalized_cwd: str | None = None
         if cwd is not None:
+            if not isinstance(cwd, str):
+                raise HostAdapterError("cwd must be a string")
             normalized_cwd = cwd.strip()
             if not normalized_cwd:
                 raise HostAdapterError("cwd must not be empty")

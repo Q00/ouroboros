@@ -21,6 +21,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import stat
 import tempfile
 from typing import Any, Protocol
 
@@ -926,6 +927,10 @@ class VMPersonalAgentRuntime:
         session_id: str | None = None,
     ) -> VMExecutionReceipt:
         """Resume a persisted operation without replaying its original command."""
+        if not isinstance(dispatch_id, str) or not dispatch_id.strip():
+            raise VMRuntimeError("dispatch_id must be non-empty text")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise VMRuntimeError("session_id is required to resume a VM dispatch")
         receipt = self.receipt_store.find(dispatch_id, session_id)
         if receipt is None:
             raise VMRuntimeError(f"no persisted VM receipt for dispatch {dispatch_id}")
@@ -964,7 +969,11 @@ class VMPersonalAgentRuntime:
             if not host_path.is_file():
                 raise VMPathError(f"artifact path is not a regular file: {path}")
             try:
-                size, digest = _hash_file(host_path, self.max_artifact_bytes - total_bytes)
+                size, digest = _hash_file(
+                    host_path,
+                    self.max_artifact_bytes - total_bytes,
+                    workspace_root=self.workspace.host_root,
+                )
             except OSError as exc:
                 raise VMPathError(f"artifact path cannot be read: {path}") from exc
             total_bytes += size
@@ -1481,7 +1490,15 @@ def _artifact_paths(
     return tuple(paths)
 
 
-def _hash_file(path: Path, max_bytes: int) -> tuple[int, str]:
+def _hash_file(
+    path: Path,
+    max_bytes: int,
+    *,
+    workspace_root: Path | None = None,
+) -> tuple[int, str]:
+    """Hash a file without reopening a parent symlink outside the workspace."""
+    if workspace_root is not None and os.open in os.supports_dir_fd:
+        return _hash_file_beneath(path, workspace_root, max_bytes)
     try:
         if path.stat().st_size > max_bytes:
             raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
@@ -1497,6 +1514,61 @@ def _hash_file(path: Path, max_bytes: int) -> tuple[int, str]:
                 raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
             digest.update(chunk)
     return size, digest.hexdigest()
+
+
+def _hash_file_beneath(path: Path, workspace_root: Path, max_bytes: int) -> tuple[int, str]:
+    """Open every workspace component with ``O_NOFOLLOW`` where supported."""
+    try:
+        relative = path.relative_to(workspace_root)
+    except ValueError as exc:
+        raise VMPathError(f"artifact path escapes approved workspace: {path}") from exc
+    if not relative.parts:
+        raise VMPathError(f"artifact path is not a regular file: {path}")
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    root_fd = os.open(workspace_root, os.O_RDONLY | directory | nofollow)
+    parent_fd = root_fd
+    opened_parents: list[int] = []
+    try:
+        for component in relative.parts[:-1]:
+            next_fd = os.open(
+                component,
+                os.O_RDONLY | directory | nofollow,
+                dir_fd=parent_fd,
+            )
+            opened_parents.append(next_fd)
+            parent_fd = next_fd
+        file_fd = os.open(
+            relative.parts[-1],
+            os.O_RDONLY | nofollow,
+            dir_fd=parent_fd,
+        )
+        try:
+            file_stat = os.fstat(file_fd)
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise VMPathError(f"artifact path is not a regular file: {path}")
+            if file_stat.st_size > max_bytes:
+                raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
+            digest = hashlib.sha256()
+            size = 0
+            with os.fdopen(file_fd, "rb") as handle:
+                file_fd = -1
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise VMPathError(
+                            f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}"
+                        )
+                    digest.update(chunk)
+            return size, digest.hexdigest()
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+    finally:
+        for parent in reversed(opened_parents):
+            os.close(parent)
+        os.close(root_fd)
 
 
 def _truncate_text(value: str, limit: int, *, label: str = "stdout") -> tuple[str, bool]:
