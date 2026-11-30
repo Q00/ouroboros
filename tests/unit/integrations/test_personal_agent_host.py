@@ -217,6 +217,50 @@ async def test_json_receipt_store_prevents_a_duplicate_start_after_host_restart(
 
 
 @pytest.mark.asyncio
+async def test_json_store_reserves_start_before_two_adapters_can_call_tool(
+    tmp_path: Path,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        entered.set()
+        await release.wait()
+        return {
+            "meta": {
+                "job_id": "job-once",
+                "auto_session_id": "auto-once",
+                "runtime_backend": "host",
+                "status": "queued",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    first_adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    second_adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    first_task = asyncio.create_task(
+        first_adapter.start("/ouroboros reserve this request", host_session_id="shared")
+    )
+    await entered.wait()
+    second_task = asyncio.create_task(
+        second_adapter.start("/ouroboros reserve this request", host_session_id="shared")
+    )
+    await asyncio.sleep(0)
+    assert calls == 1
+
+    release.set()
+    first, second = await asyncio.gather(first_task, second_task)
+
+    assert first is not None
+    assert second == first
+    assert calls == 1
+
+
+@pytest.mark.asyncio
 async def test_start_supports_a_legacy_receipt_store_without_atomic_claim() -> None:
     class LegacyReceiptStore:
         def __init__(self) -> None:

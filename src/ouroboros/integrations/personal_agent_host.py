@@ -14,8 +14,10 @@ host can reach the public Ouroboros MCP tools and, when the selected runtime is
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -73,6 +75,8 @@ _RESUME_WORDS = frozenset({"resume", "--resume"})
 _HOST_TERMINAL_STATUSES = frozenset(
     {"completed", "complete", "failed", "cancelled", "canceled", "interrupted"}
 )
+_START_RESERVATION_WAIT_SECONDS = 5.0
+_START_RESERVATION_POLL_SECONDS = 0.01
 
 
 class HostToolTransport(Protocol):
@@ -297,6 +301,15 @@ class HostExecutionReceipt:
         return _host_receipt_from_dict(cls, value)
 
 
+@dataclass(frozen=True, slots=True)
+class HostStartReservation:
+    """Durable ownership of a start key before the external start call."""
+
+    key: str
+    arguments: Mapping[str, Any]
+    created_at: str
+
+
 class HostReceiptStore(Protocol):
     """Persistence seam for explicit host starts across adapter restarts."""
 
@@ -309,15 +322,24 @@ class HostReceiptStore(Protocol):
     def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
         """Atomically persist a first receipt for a key."""
 
+    def reserve_start(
+        self, key: str, arguments: Mapping[str, Any]
+    ) -> tuple[bool, HostStartReservation | HostExecutionReceipt]:
+        """Reserve a start key before its external side effect."""
+
+    def finalize_start(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        """Publish the receipt for a previously reserved start key."""
+
 
 class MemoryHostReceiptStore:
     """Small in-memory store for hosts that do not need process restart recovery."""
 
     def __init__(self) -> None:
-        self._receipts: dict[str, HostExecutionReceipt] = {}
+        self._receipts: dict[str, HostExecutionReceipt | HostStartReservation] = {}
 
     def get(self, key: str) -> HostExecutionReceipt | None:
-        return self._receipts.get(key)
+        value = self._receipts.get(key)
+        return value if isinstance(value, HostExecutionReceipt) else None
 
     def put(self, key: str, receipt: HostExecutionReceipt) -> None:
         self._receipts[key] = receipt
@@ -325,9 +347,26 @@ class MemoryHostReceiptStore:
     def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
         existing = self._receipts.get(key)
         if existing is not None:
-            return existing
+            return existing if isinstance(existing, HostExecutionReceipt) else None
         self._receipts[key] = receipt
         return None
+
+    def reserve_start(
+        self, key: str, arguments: Mapping[str, Any]
+    ) -> tuple[bool, HostStartReservation | HostExecutionReceipt]:
+        existing = self._receipts.get(key)
+        if existing is not None:
+            return False, existing
+        reservation = HostStartReservation(key, dict(arguments), _now())
+        self._receipts[key] = reservation
+        return True, reservation
+
+    def finalize_start(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        existing = self._receipts.get(key)
+        if isinstance(existing, HostExecutionReceipt):
+            return existing
+        self._receipts[key] = receipt
+        return receipt
 
 
 class JsonHostReceiptStore:
@@ -342,16 +381,8 @@ class JsonHostReceiptStore:
         return self.directory / f"{digest}.json"
 
     def get(self, key: str) -> HostExecutionReceipt | None:
-        path = self._path(key)
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise HostAdapterError(f"corrupt host receipt for {key!r}") from exc
-        if not isinstance(raw, Mapping):
-            raise HostAdapterError(f"corrupt host receipt for {key!r}")
-        return HostExecutionReceipt.from_dict(raw)
+        record = self._read_record(key)
+        return record if isinstance(record, HostExecutionReceipt) else None
 
     def put(self, key: str, receipt: HostExecutionReceipt) -> None:
         path = self._path(key)
@@ -382,6 +413,70 @@ class JsonHostReceiptStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def reserve_start(
+        self, key: str, arguments: Mapping[str, Any]
+    ) -> tuple[bool, HostStartReservation | HostExecutionReceipt]:
+        """Atomically reserve a key before the start tool can create a job."""
+        path = self._path(key)
+        reservation = HostStartReservation(key, dict(arguments), _now())
+        fd, temporary = tempfile.mkstemp(
+            prefix=".host-reservation-", suffix=".tmp", dir=self.directory
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "kind": "start_reservation",
+                        "key": reservation.key,
+                        "arguments": _json_copy(reservation.arguments),
+                        "created_at": reservation.created_at,
+                    },
+                    handle,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                existing = self._read_record(key)
+                if existing is None:
+                    raise HostAdapterError(f"host start record disappeared for {key!r}")
+                return False, existing
+            return True, reservation
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def finalize_start(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        """Replace the reservation with the first durable start receipt."""
+        self.put(key, receipt)
+        return receipt
+
+    def _read_record(self, key: str) -> HostExecutionReceipt | HostStartReservation | None:
+        path = self._path(key)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise HostAdapterError(f"corrupt host receipt for {key!r}") from exc
+        if not isinstance(raw, Mapping):
+            raise HostAdapterError(f"corrupt host receipt for {key!r}")
+        if raw.get("kind") == "start_reservation":
+            arguments = raw.get("arguments")
+            if not isinstance(arguments, Mapping):
+                raise HostAdapterError(f"corrupt host start reservation for {key!r}")
+            created_at = raw.get("created_at")
+            if not isinstance(created_at, str) or not created_at:
+                raise HostAdapterError(f"corrupt host start reservation for {key!r}")
+            stored_key = raw.get("key")
+            if stored_key != key:
+                raise HostAdapterError(f"host start reservation key mismatch for {key!r}")
+            return HostStartReservation(key, dict(arguments), created_at)
+        return HostExecutionReceipt.from_dict(raw)
 
 
 @dataclass(slots=True)
@@ -533,6 +628,10 @@ def _content_text(content: Any) -> str:
 
 def _new_request_id() -> str:
     return f"hostreq_{uuid4().hex}"
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 def _start_key(
@@ -738,6 +837,47 @@ class PersonalAgentHostAdapter:
             if persisted is not None:
                 self._start_receipts[key] = persisted
                 return persisted
+
+            reserve = getattr(self.receipt_store, "reserve_start", None)
+            finalize = getattr(self.receipt_store, "finalize_start", None)
+            if callable(reserve) and callable(finalize):
+                owner, state = reserve(key, arguments)
+                if not owner:
+                    if isinstance(state, HostExecutionReceipt):
+                        self._start_receipts[key] = state
+                        return state
+                    persisted = await self._wait_for_start_receipt(key, state)
+                    self._start_receipts[key] = persisted
+                    return persisted
+                response = await self._call(START_AUTO_TOOL, arguments)
+                payload = response.payload
+                runtime_backend = payload.get("runtime_backend")
+                if (
+                    self.expected_runtime_backend is not None
+                    and runtime_backend != self.expected_runtime_backend
+                ):
+                    raise HostAdapterError(
+                        "Ouroboros start_auto did not negotiate the expected host runtime "
+                        f"(expected={self.expected_runtime_backend!r}, received={runtime_backend!r})",
+                        tool_name=START_AUTO_TOOL,
+                        response=response,
+                    )
+                auto_session_id = _required_text(payload, "auto_session_id", START_AUTO_TOOL)
+                job_id = _required_text(payload, "job_id", START_AUTO_TOOL)
+                receipt = _receipt_from_payload(
+                    host_name=self.host_name,
+                    invocation=invocation,
+                    auto_session_id=auto_session_id,
+                    job_id=job_id,
+                    payload=payload,
+                    response=response,
+                    start_response=response,
+                    start_key=key,
+                )
+                finalized = finalize(key, receipt)
+                self._start_receipts[key] = finalized
+                return finalized
+
             response = await self._call(START_AUTO_TOOL, arguments)
             payload = response.payload
             runtime_backend = payload.get("runtime_backend")
@@ -766,6 +906,22 @@ class PersonalAgentHostAdapter:
             cached = self._claim_receipt(key, receipt)
             self._start_receipts[key] = cached
             return cached
+
+    async def _wait_for_start_receipt(
+        self, key: str, reservation: HostStartReservation
+    ) -> HostExecutionReceipt:
+        """Wait for another adapter to publish a reserved start receipt."""
+        deadline = asyncio.get_running_loop().time() + _START_RESERVATION_WAIT_SECONDS
+        while True:
+            receipt = self.receipt_store.get(key)
+            if receipt is not None:
+                return receipt
+            if asyncio.get_running_loop().time() >= deadline:
+                raise HostAdapterError(
+                    "host start reservation remains unresolved; refusing to create a duplicate "
+                    f"job for {reservation.key!r}"
+                )
+            await asyncio.sleep(_START_RESERVATION_POLL_SECONDS)
 
     async def wait(
         self,
@@ -1302,6 +1458,7 @@ __all__ = [
     "HostAdapterError",
     "HostCapabilityNegotiation",
     "HostExecutionReceipt",
+    "HostStartReservation",
     "HostReceiptStore",
     "HostInvocation",
     "HostSubmissionError",
