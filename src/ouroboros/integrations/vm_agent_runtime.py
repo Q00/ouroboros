@@ -966,28 +966,23 @@ class VMPersonalAgentRuntime:
         execution_id = _optional_text(payload, "execution_id") or receipt.execution_id
         status = _optional_text(payload, "status")
         response_error = _optional_text(payload, "error")
+        exit_code = _response_exit_code(payload)
         if status is None:
             status = (
                 "failed"
-                if response_error is not None or _optional_int(payload, "exit_code", 0) != 0
+                if response_error is not None or (exit_code is not None and exit_code != 0)
                 else "completed"
             )
         elif status == "error" or status == "completed" and response_error is not None:
             status = "failed"
-        elif status == "completed" and _optional_int(payload, "exit_code", None) not in (
-            None,
-            0,
-        ):
-            response_error = response_error or (
-                f"VM execution exited with code {_optional_int(payload, 'exit_code', None)}"
-            )
+        elif status == "completed" and exit_code not in (None, 0):
+            response_error = response_error or (f"VM execution exited with code {exit_code}")
             status = "failed"
         elif status not in _REMOTE_RUNNING_STATUSES | _TERMINAL_STATUSES:
             response_error = response_error or f"unsupported VM execution status: {status!r}"
             status = "failed"
         if status in _REMOTE_RUNNING_STATUSES:
             status = "running"
-        exit_code = _optional_int(payload, "exit_code", None)
         artifact_paths = _artifact_paths(payload, request.artifact_paths)
         artifacts = self.collect_artifacts(artifact_paths)
         stdout, stdout_truncated = _truncate_text(
@@ -1161,23 +1156,32 @@ def _optional_text(values: Mapping[str, Any], key: str) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _optional_int(values: Mapping[str, Any], key: str, default: int | None) -> int | None:
-    value = values.get(key, default)
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return default
+def _response_exit_code(values: Mapping[str, Any]) -> int | None:
+    """Parse an exit code without turning malformed provider data into success."""
+    if "exit_code" not in values or values["exit_code"] is None:
+        return None
+    value = values["exit_code"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise VMTransportError("VM exit_code must be an integer or null")
+    return value
 
 
 def _artifact_paths(payload: Mapping[str, Any], requested: Iterable[str]) -> tuple[str, ...]:
     paths = list(requested)
-    remote = payload.get("artifacts")
-    if isinstance(remote, Iterable) and not isinstance(remote, (str, bytes, Mapping)):
-        for item in remote:
-            if isinstance(item, str):
-                paths.append(item)
-            elif isinstance(item, Mapping) and isinstance(item.get("path"), str):
-                paths.append(item["path"])
+    if "artifacts" not in payload or payload["artifacts"] is None:
+        return tuple(dict.fromkeys(paths))
+    remote = payload["artifacts"]
+    if not isinstance(remote, Iterable) or isinstance(remote, (str, bytes, Mapping)):
+        raise VMTransportError("VM artifacts must be a list of paths or path objects")
+    for item in remote:
+        if isinstance(item, str) and item.strip():
+            paths.append(item)
+        elif isinstance(item, Mapping) and isinstance(item.get("path"), str):
+            if not item["path"].strip():
+                raise VMTransportError("VM artifact path must be non-empty text")
+            paths.append(item["path"])
+        else:
+            raise VMTransportError("VM artifacts must contain path strings or path objects")
     return tuple(dict.fromkeys(paths))
 
 

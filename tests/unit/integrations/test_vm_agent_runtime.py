@@ -454,6 +454,49 @@ async def test_completed_nonzero_exit_code_is_failed_instead_of_success(
     assert receipt.error == "VM execution exited with code 7"
 
 
+@pytest.mark.asyncio
+async def test_malformed_exit_code_is_failed_instead_of_success(tmp_path: Path) -> None:
+    class MalformedExitCodeCommand:
+        calls = 0
+
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            return {"status": "completed", "exit_code": "not-an-integer"}
+
+    target = MalformedExitCodeCommand()
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(target),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verify", dispatch_id="bad-exit", session_id="s")
+    retried = await runtime.execute_command("verify", dispatch_id="bad-exit", session_id="s")
+
+    assert receipt.status == "failed"
+    assert receipt.is_terminal is True
+    assert "invalid VM response" in (receipt.error or "")
+    assert retried == receipt
+    assert target.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_artifact_container_is_failed_instead_of_ignored(tmp_path: Path) -> None:
+    class MalformedArtifactCommand:
+        async def execute_command(self, _command: str, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "completed", "exit_code": 0, "artifacts": {"path": "../escape"}}
+
+    runtime = VMPersonalAgentRuntime(
+        CommandVMTransport(MalformedArtifactCommand()),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verify", dispatch_id="bad-artifacts", session_id="s")
+
+    assert receipt.status == "failed"
+    assert receipt.is_terminal is True
+    assert "invalid VM response" in (receipt.error or "")
+
+
 def test_invalid_output_limit_is_rejected_as_runtime_input(tmp_path: Path) -> None:
     with pytest.raises(VMRuntimeError, match="positive integer"):
         VMPersonalAgentRuntime(

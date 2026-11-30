@@ -766,6 +766,8 @@ class PersonalAgentHostAdapter:
         default keeps a host loop from busy-spinning while still allowing a
         caller to request an immediate snapshot with ``timeout_seconds=0``.
         """
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+            raise HostAdapterError("timeout_seconds must be an integer")
         if timeout_seconds < 0:
             raise HostAdapterError("timeout_seconds must be non-negative")
         response = await self._call(
@@ -1120,21 +1122,29 @@ def _updated_receipt(
     result_response: HostToolResponse | None = None,
 ) -> HostExecutionReceipt:
     state = dict(payload)
+    reported_cursor = _non_negative_cursor(payload.get("cursor", receipt.cursor))
+    incoming_status = str(payload.get("status") or receipt.status)
+    terminal_statuses = {"completed", "complete", "failed", "cancelled", "canceled", "interrupted"}
+    status = (
+        receipt.status
+        if receipt.is_terminal and incoming_status not in terminal_statuses
+        else incoming_status
+    )
+    pending_snapshot = (
+        receipt.pending_host_dispatches if reported_cursor < receipt.cursor else pending
+    )
     return replace(
         receipt,
-        status=str(payload.get("status") or receipt.status),
-        cursor=max(receipt.cursor, _non_negative_cursor(payload.get("cursor", receipt.cursor))),
+        status=status,
+        cursor=max(receipt.cursor, reported_cursor),
         is_terminal=bool(
-            payload.get(
-                "is_terminal",
-                receipt.is_terminal
-                or str(payload.get("status", "")).lower()
-                in {"completed", "complete", "failed", "cancelled", "canceled", "interrupted"},
-            )
+            receipt.is_terminal
+            or payload.get("is_terminal", False)
+            or incoming_status.lower() in terminal_statuses
         ),
-        result_available=bool(payload.get("result_available", receipt.result_available)),
+        result_available=bool(receipt.result_available or payload.get("result_available", False)),
         links=_mapping_value(payload.get("links")) or receipt.links,
-        pending_host_dispatches=pending,
+        pending_host_dispatches=pending_snapshot,
         seed=_named_evidence(state, "seed", "seed_state", "seed_result") or receipt.seed,
         execution=_named_evidence(state, "execution", "execution_state", "execution_result")
         or receipt.execution,
@@ -1149,7 +1159,7 @@ def _updated_receipt(
         failure=_named_evidence(state, "failure", "failure_state", "error") or receipt.failure,
         recovery=_named_evidence(state, "recovery", "recovery_action", "next_step")
         or receipt.recovery,
-        state=state,
+        state={**receipt.state, **state},
         last_response=response,
         result_response=result_response or receipt.result_response,
     )

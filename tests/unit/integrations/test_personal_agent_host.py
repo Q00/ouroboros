@@ -270,3 +270,79 @@ async def test_sparse_wait_snapshot_preserves_pending_dispatch_and_cursor() -> N
     assert len(repeated.pending_host_dispatches) == 1
     assert repeated.pending_host_dispatches[0].dispatch_id == "dispatch-1"
     assert repeated.cursor == 2
+
+
+@pytest.mark.asyncio
+async def test_stale_wait_snapshot_cannot_regress_terminal_evidence() -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        if name == "ouroboros_start_auto":
+            return {
+                "meta": {
+                    "job_id": "job-terminal",
+                    "auto_session_id": "auto-terminal",
+                    "runtime_backend": "host",
+                    "status": "queued",
+                }
+            }
+        calls += 1
+        if calls == 1:
+            return {
+                "meta": {
+                    "status": "complete",
+                    "cursor": 4,
+                    "is_terminal": True,
+                    "result_available": True,
+                    "verification": {"passed": True},
+                    "future_field": {"keep": True},
+                }
+            }
+        return {
+            "meta": {
+                "status": "running",
+                "cursor": 3,
+                "is_terminal": False,
+                "result_available": False,
+                "future_field": {"new": True},
+            }
+        }
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    receipt = await adapter.start("/ouroboros terminal evidence")
+    assert receipt is not None
+    terminal = await adapter.wait(receipt)
+    stale = await adapter.wait(terminal)
+
+    assert stale.status == "complete"
+    assert stale.cursor == 4
+    assert stale.is_terminal is True
+    assert stale.result_available is True
+    assert stale.verification == {"passed": True}
+    assert stale.state["future_field"] == {"new": True}
+
+
+@pytest.mark.asyncio
+async def test_wait_rejects_boolean_timeout_before_calling_host() -> None:
+    calls: list[str] = []
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        calls.append(name)
+        return {
+            "meta": {
+                "job_id": "job-timeout",
+                "auto_session_id": "auto-timeout",
+                "runtime_backend": "host",
+                "status": "queued",
+            }
+        }
+
+    adapter = PersonalAgentHostAdapter(call_tool)
+    receipt = await adapter.start("/ouroboros timeout validation")
+    assert receipt is not None
+
+    with pytest.raises(HostAdapterError, match="timeout_seconds must be an integer"):
+        await adapter.wait(receipt, timeout_seconds=True)
+
+    assert calls == ["ouroboros_start_auto"]
