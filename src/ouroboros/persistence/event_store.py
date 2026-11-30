@@ -808,10 +808,12 @@ class EventStore:
         Raises:
             PersistenceError: If the append operation fails.
         """
+        if not isinstance(event, BaseEvent):
+            self._raise_invalid_append_input(event, operation="append")
         if _is_session_start_event(event):
             await self.append_session_start_if_absent(event)
             return None
-        if isinstance(event, BaseEvent) and event.type == "runtime.watchdog.cancel":
+        if event.type == "runtime.watchdog.cancel":
             await self.append_watchdog_cancel_if_absent(event)
             return None
         # Terminal session lifecycle is a one-winner transition, not a generic
@@ -831,6 +833,11 @@ class EventStore:
         return None
 
     async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+        if not isinstance(event, BaseEvent):
+            self._raise_invalid_append_input(
+                event,
+                operation="append_watchdog_cancel_if_absent",
+            )
         return await append_watchdog_cancel_if_absent(self, event)
 
     async def append_durable(self, event: BaseEvent, *, timeout: float) -> None:

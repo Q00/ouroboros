@@ -21,6 +21,13 @@ logger = logging.getLogger(__name__)
 
 async def append_watchdog_cancel_if_absent(store: Any, event: BaseEvent) -> BaseEvent:
     """Append one watchdog cancellation and return the durable winner."""
+    if not isinstance(event, BaseEvent):
+        details = {"received_type": type(event).__name__}
+        raise PersistenceError(
+            "EventStore only persists BaseEvent instances.",
+            operation="append_watchdog_cancel_if_absent",
+            details=details,
+        )
     return await _run_to_settlement(
         _append_unfenced(store, event),
         registry=store._settling_writes,

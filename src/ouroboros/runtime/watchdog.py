@@ -234,6 +234,7 @@ class Watchdog:
                 persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
                 decision = self._decision_from_event(
                     persisted_event,
+                    session_id=session_id,
                     fired_at_default=now,
                     elapsed_seconds_default=elapsed_seconds,
                     budget_default=budget,
@@ -247,6 +248,7 @@ class Watchdog:
         self,
         event: BaseEvent,
         *,
+        session_id: str,
         fired_at_default: datetime,
         elapsed_seconds_default: int,
         budget_default: int,
@@ -254,7 +256,7 @@ class Watchdog:
         """Build a decision from the durable winner of a cancellation race."""
         fired_at = _coerce_datetime(event.data.get("fired_at")) or fired_at_default
         return WatchdogDecision(
-            session_id=event.aggregate_id,
+            session_id=session_id,
             fired_at=fired_at,
             elapsed_seconds=_coerce_int(
                 event.data.get("elapsed_seconds"),
@@ -285,6 +287,7 @@ class Watchdog:
                 self._fired_sessions.add(session_id)
                 return self._decision_from_event(
                     existing[0],
+                    session_id=session_id,
                     fired_at_default=fired_at_default,
                     elapsed_seconds_default=elapsed_seconds_default,
                     budget_default=budget_default,
@@ -307,11 +310,14 @@ def _coerce_datetime(value: object) -> datetime | None:
 
 
 def _coerce_int(value: object, *, default: int) -> int:
-    if isinstance(value, int):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int) and value >= 0:
         return value
     if isinstance(value, str):
         try:
-            return int(value)
+            parsed = int(value)
         except ValueError:
             return default
+        return parsed if parsed >= 0 else default
     return default

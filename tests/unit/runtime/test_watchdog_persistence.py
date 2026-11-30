@@ -1,0 +1,198 @@
+"""Persistence crash and recovery cases for the runtime watchdog."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import aiosqlite
+import pytest
+
+from ouroboros.core.errors import PersistenceError
+from ouroboros.events.base import BaseEvent
+from ouroboros.persistence import watchdog as watchdog_persistence
+from ouroboros.persistence.event_store import EventStore
+from ouroboros.runtime.controls import RuntimeControls
+from ouroboros.runtime.watchdog import (
+    WATCHDOG_AGGREGATE_TYPE,
+    WATCHDOG_CANCEL_EVENT_TYPE,
+    Watchdog,
+)
+
+
+@pytest.fixture
+async def event_store(tmp_path: Path):
+    """Create an initialized file backed store for crash recovery tests."""
+    store = EventStore(f"sqlite+aiosqlite:///{tmp_path / 'watchdog.db'}")
+    await store.initialize()
+    yield store
+    await store.close()
+
+
+def _cancel_event(session_id: str, *, marker: str = "first") -> BaseEvent:
+    return BaseEvent(
+        type=WATCHDOG_CANCEL_EVENT_TYPE,
+        aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+        aggregate_id=session_id,
+        data={
+            "reason": "wall_clock_exceeded",
+            "marker": marker,
+            "fired_at": "2026-05-22T10:01:00+00:00",
+            "elapsed_seconds": 60,
+            "configured_budget_seconds": 10,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_public_watchdog_append_rejects_raw_inputs(event_store: EventStore) -> None:
+    """The direct CAS API keeps malformed values inside the persistence boundary."""
+    with pytest.raises(PersistenceError, match="BaseEvent"):
+        await event_store.append_watchdog_cancel_if_absent(  # type: ignore[arg-type]
+            {"type": WATCHDOG_CANCEL_EVENT_TYPE}
+        )
+
+    with pytest.raises(PersistenceError, match="BaseEvent"):
+        await event_store.append({"type": WATCHDOG_CANCEL_EVENT_TYPE})  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_cas_returns_the_first_durable_winner(event_store: EventStore) -> None:
+    """A replay or concurrent retry returns one row instead of duplicating cancellation."""
+    first = _cancel_event("cas-session", marker="first")
+    second = _cancel_event("cas-session", marker="retry")
+
+    winner = await event_store.append_watchdog_cancel_if_absent(first)
+    replayed_winner = await event_store.append_watchdog_cancel_if_absent(second)
+
+    assert winner.id == first.id
+    assert replayed_winner.id == first.id
+    stored = await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "cas-session")
+    assert [event.id for event in stored] == [first.id]
+
+
+@pytest.mark.asyncio
+async def test_partial_insert_rolls_back_and_retry_recovers(
+    event_store: EventStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash after insertion but before commit leaves no half event behind."""
+    original_insert = watchdog_persistence._insert_event
+
+    async def insert_then_crash(conn, event, picker_projection_ready):  # noqa: ANN001
+        await original_insert(conn, event, picker_projection_ready)
+        raise RuntimeError("simulated worker crash before commit")
+
+    monkeypatch.setattr(watchdog_persistence, "_insert_event", insert_then_crash)
+    event = _cancel_event("partial-write")
+    with pytest.raises(PersistenceError, match="Failed to conditionally append"):
+        await event_store.append_watchdog_cancel_if_absent(event)
+
+    assert await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "partial-write") == []
+
+    monkeypatch.undo()
+    recovered = await event_store.append_watchdog_cancel_if_absent(event)
+    assert recovered.id == event.id
+    assert len(await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "partial-write")) == 1
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_commit_replays_after_retry(
+    event_store: EventStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit that succeeds before reporting failure remains idempotently recoverable."""
+    original_commit = aiosqlite.Connection.commit
+    failed_once = False
+
+    async def commit_then_report_failure(connection):  # noqa: ANN001
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            await original_commit(connection)
+            raise RuntimeError("simulated crash after commit")
+        await original_commit(connection)
+
+    monkeypatch.setattr(aiosqlite.Connection, "commit", commit_then_report_failure)
+    event = _cancel_event("ambiguous-commit")
+    with pytest.raises(PersistenceError, match="Failed to conditionally append"):
+        await event_store.append_watchdog_cancel_if_absent(event)
+
+    monkeypatch.undo()
+    recovered = await event_store.append_watchdog_cancel_if_absent(
+        _cancel_event("ambiguous-commit", marker="recovery")
+    )
+    assert recovered.id == event.id
+    assert len(await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "ambiguous-commit")) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_commit_settles_then_replays(
+    event_store: EventStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caller cancellation cannot interrupt the commit and cause a duplicate retry."""
+    original_commit = aiosqlite.Connection.commit
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_commit(connection):  # noqa: ANN001
+        entered.set()
+        await release.wait()
+        await original_commit(connection)
+
+    monkeypatch.setattr(aiosqlite.Connection, "commit", gated_commit)
+    event = _cancel_event("cancelled-commit")
+    task = asyncio.create_task(event_store.append_watchdog_cancel_if_absent(event))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+
+    monkeypatch.undo()
+    recovered = await event_store.append_watchdog_cancel_if_absent(
+        _cancel_event("cancelled-commit", marker="recovery")
+    )
+    assert recovered.id == event.id
+    assert len(await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "cancelled-commit")) == 1
+
+
+@pytest.mark.asyncio
+async def test_replay_uses_requested_session_and_safe_metadata_defaults() -> None:
+    """Corrupt replay metadata cannot redirect or poison a resumed decision."""
+    started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
+    now = started + timedelta(seconds=60)
+
+    class CorruptReader:
+        async def query_events(self, **kwargs):  # noqa: ANN003
+            return [
+                BaseEvent(
+                    type=WATCHDOG_CANCEL_EVENT_TYPE,
+                    aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                    aggregate_id="other-session",
+                    data={
+                        "fired_at": "not-a-date",
+                        "elapsed_seconds": True,
+                        "configured_budget_seconds": "-1",
+                    },
+                )
+            ]
+
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=CorruptReader(),  # type: ignore[arg-type]
+        now=lambda: now,
+    )
+
+    decision = await watchdog.check(session_id="requested-session", session_started_at=started)
+
+    assert decision is not None
+    assert decision.session_id == "requested-session"
+    assert decision.fired_at == now
+    assert decision.elapsed_seconds == 60
+    assert decision.configured_budget_seconds == 10
