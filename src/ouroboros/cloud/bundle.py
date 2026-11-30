@@ -19,6 +19,7 @@ _STATE_NAME = ".ouroboros-cloud/state.json"
 _PATCH_NAME = ".ouroboros-cloud/execution.patch"
 _MANIFEST_NAME = ".ouroboros-cloud/manifest.json"
 _BOOTSTRAP_NAME = "bootstrap.sh"
+_MAX_MEMBER_COUNT = 4
 
 
 def export_bundle(workspace: str | Path, destination: str | Path) -> Path:
@@ -294,24 +295,27 @@ def _read_and_validate_bundle(bundle: Path) -> dict[str, bytes]:
     allowed = {_STATE_NAME, _PATCH_NAME, _MANIFEST_NAME, _BOOTSTRAP_NAME}
     try:
         with tarfile.open(bundle, "r:gz") as archive:
-            members = archive.getmembers()
-            if len({member.name for member in members}) != len(members):
-                raise ValueError("bundle contains duplicate members")
-            if any(
-                member.name not in allowed
-                or not member.isfile()
-                or member.issym()
-                or member.islnk()
-                or member.size > _MAX_MEMBER_SIZE
-                for member in members
-            ):
-                raise ValueError("bundle contains an unsupported or unsafe member")
             files: dict[str, bytes] = {}
-            for member in members:
+            for member_count, member in enumerate(archive, start=1):
+                if member_count > _MAX_MEMBER_COUNT:
+                    raise ValueError("bundle contains too many members")
+                if member.name in files:
+                    raise ValueError("bundle contains duplicate members")
+                if (
+                    member.name not in allowed
+                    or not member.isfile()
+                    or member.issym()
+                    or member.islnk()
+                    or member.size > _MAX_MEMBER_SIZE
+                ):
+                    raise ValueError("bundle contains an unsupported or unsafe member")
                 source = archive.extractfile(member)
                 if source is None:
                     raise ValueError("bundle member has no content")
-                files[member.name] = source.read()
+                payload = source.read()
+                if len(payload) > _MAX_MEMBER_SIZE:
+                    raise ValueError(f"bundle member exceeds {_MAX_MEMBER_SIZE} bytes")
+                files[member.name] = payload
     except (tarfile.TarError, OSError) as exc:
         raise ValueError(f"cannot read cloud bundle: {exc}") from exc
     required = {_STATE_NAME, _BOOTSTRAP_NAME}
@@ -398,6 +402,7 @@ def _check_patch_base(workspace: Path, state: CloudState) -> None:
 
 
 def _check_patch(workspace: Path, patch: bytes) -> None:
+    _validate_patch_payload(patch)
     try:
         result = subprocess.run(
             ["git", "apply", "--check", "--whitespace=nowarn", "-"],
@@ -417,6 +422,17 @@ def _check_patch(workspace: Path, patch: bytes) -> None:
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"cloud patch conflict: {detail or 'git apply --check failed'}")
+
+
+def _validate_patch_payload(patch: bytes) -> None:
+    """Reject patch operations that can escape the workspace trust boundary."""
+    for line in patch.splitlines():
+        if line.startswith((b"diff --git ", b"--- ", b"+++ ")) and b"/.ouroboros-cloud" in line:
+            raise ValueError("cloud patch cannot modify its internal state directory")
+        if line.startswith(
+            (b"old mode ", b"new mode ", b"new file mode ")
+        ) and line.rstrip().endswith(b"120000"):
+            raise ValueError("cloud patch cannot create or modify symbolic links")
 
 
 def _apply_patch(workspace: Path, patch: bytes) -> None:

@@ -439,19 +439,34 @@ def _run_host_turn(
         timed_out = True
         _terminate_host_turn(process)
         process.wait()
-    stdout_reader.join()
-    stderr_reader.join()
+    readers = (stdout_reader, stderr_reader)
+    if any(reader.is_alive() for reader in readers):
+        # A detached descendant can retain the inherited pipe after the shell
+        # exits. Kill the process group before waiting so a host turn cannot
+        # outlive the command's own deadline while draining its output.
+        _terminate_host_turn(process)
+    for reader in readers:
+        reader.join(timeout=1.0)
+    if any(reader.is_alive() for reader in readers):
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        for reader in readers:
+            reader.join(timeout=0.1)
     return process.returncode, output[0], output[1], timed_out
 
 
 def _read_bounded_pipe(stream: Any, output: list[bytes], index: int) -> None:
     chunks = bytearray()
-    while True:
-        chunk = stream.read(8192)
-        if not chunk:
-            break
-        if len(chunks) <= MAX_OUTPUT_BYTES:
-            chunks.extend(chunk[: MAX_OUTPUT_BYTES + 1 - len(chunks)])
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(chunks) <= MAX_OUTPUT_BYTES:
+                chunks.extend(chunk[: MAX_OUTPUT_BYTES + 1 - len(chunks)])
+    except (OSError, ValueError):
+        pass
     output[index] = bytes(chunks)
 
 
