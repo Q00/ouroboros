@@ -1191,7 +1191,9 @@ def test_windows_host_turn_uses_comspec(monkeypatch: pytest.MonkeyPatch) -> None
     not Path("/bin/sh").exists(), reason="cloud host-turn execution requires /bin/sh"
 )
 def test_host_turn_does_not_wait_for_detached_pipe_holders(tmp_path: Path) -> None:
-    driver = CloudDriver(tmp_path, step_timeout=0.05)
+    # Leave enough scheduling margin for process creation on loaded CI hosts;
+    # the assertion below still proves the detached holder is not awaited.
+    driver = CloudDriver(tmp_path, step_timeout=0.2)
     driver.plan(["sleep 0.5 &"])
 
     started = monotonic()

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import ouroboros.cloud.bundle as bundle_module
 from ouroboros.cloud.bundle import export_bundle, import_bundle
 from ouroboros.cloud.driver import CloudDriver
 from ouroboros.cloud.limits import MAX_COMMAND_BYTES
@@ -56,3 +57,9 @@ def test_unicode_evidence_uses_utf8_state_size_math(tmp_path: Path) -> None:
     restored = driver.store.load()
     assert restored.evidence[0]["value"] == "한" * 20_000
     assert len(driver.store.path.read_bytes()) < 100_000
+
+
+@pytest.mark.parametrize("path", [b"..\\outside.txt", b"C:\\outside.txt", b"\\\\server\\share"])
+def test_patch_paths_reject_windows_escape_forms(path: bytes) -> None:
+    with pytest.raises(ValueError, match="unsafe path"):
+        bundle_module._validate_patch_payload(b"diff --git a/" + path + b" b/" + path + b"\n")

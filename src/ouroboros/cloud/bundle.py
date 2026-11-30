@@ -7,7 +7,7 @@ from hashlib import sha256
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import subprocess
 import tarfile
@@ -477,7 +477,15 @@ def _validate_patch_payload(patch: bytes) -> None:
                     path = path[2:]
                 if path in {"/dev/null", "nul", "NUL"}:
                     continue
-                if Path(path).is_absolute() or ".." in Path(path).parts:
+                windows_path = PureWindowsPath(path)
+                if (
+                    Path(path).is_absolute()
+                    or Path(path).drive
+                    or windows_path.drive
+                    or windows_path.root
+                    or ".." in Path(path).parts
+                    or ".." in windows_path.parts
+                ):
                     raise ValueError("cloud patch contains an unsafe path")
                 if path == ".ouroboros-cloud" or path.startswith(".ouroboros-cloud/"):
                     raise ValueError("cloud patch cannot modify its internal state directory")
