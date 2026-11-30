@@ -427,6 +427,7 @@ class JobManager:
         self._monitor_terminalized_jobs: set[str] = set()
         self._drained_job_ids: set[str] = set()
         self._recovery_locks: dict[str, asyncio.Lock] = {}
+        self._initialization_lock = asyncio.Lock()
         self._initialized = False
         self._known_job_ids: set[str] = set()
         self._reserved_job_ids: set[str] = set()
@@ -504,7 +505,11 @@ class JobManager:
         )
 
     async def _ensure_initialized(self) -> None:
-        if not self._initialized:
+        if self._initialized:
+            return
+        async with self._initialization_lock:
+            if self._initialized:
+                return
             await self._event_store.initialize()
             self._initialized = True
 
