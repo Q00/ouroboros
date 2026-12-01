@@ -1205,6 +1205,7 @@ class VMPersonalAgentRuntime:
             or receipt.session_id != request.session_id
             or receipt.command != request.command
             or receipt.vm_workspace != request.vm_workspace
+            or receipt.timeout_seconds != request.timeout_seconds
             or receipt.artifact_paths != request.artifact_paths
         ):
             raise VMRuntimeError(

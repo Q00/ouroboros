@@ -1057,20 +1057,51 @@ class PersonalAgentHostAdapter:
                         tool_name=START_AUTO_TOOL,
                         response=response,
                     )
-                auto_session_id = _required_text(payload, "auto_session_id", START_AUTO_TOOL)
-                job_id = _required_text(payload, "job_id", START_AUTO_TOOL)
-                receipt = _receipt_from_payload(
-                    host_name=self.host_name,
-                    invocation=invocation,
-                    auto_session_id=auto_session_id,
-                    job_id=job_id,
-                    payload=payload,
-                    response=response,
-                    start_response=response,
-                    start_key=key,
-                )
-                finalized = finalize(key, receipt)
+                try:
+                    auto_session_id = _required_text(payload, "auto_session_id", START_AUTO_TOOL)
+                    job_id = _required_text(payload, "job_id", START_AUTO_TOOL)
+                    receipt = _receipt_from_payload(
+                        host_name=self.host_name,
+                        invocation=invocation,
+                        auto_session_id=auto_session_id,
+                        job_id=job_id,
+                        payload=payload,
+                        response=response,
+                        start_response=response,
+                        start_key=key,
+                    )
+                except Exception as exc:
+                    receipt = _start_recovery_receipt(
+                        host_name=self.host_name,
+                        invocation=invocation,
+                        key=key,
+                        payload=payload,
+                        response=response,
+                        error=exc,
+                    )
+                try:
+                    finalized = finalize(key, receipt)
+                except Exception as exc:
+                    # A malformed or oversized successful response must still
+                    # leave a durable outcome.  Retry finalization with a
+                    # bounded recovery receipt so a serialization failure
+                    # cannot strand the reservation or permit a duplicate.
+                    recovery = _start_recovery_receipt(
+                        host_name=self.host_name,
+                        invocation=invocation,
+                        key=key,
+                        payload={},
+                        response=response,
+                        error=exc,
+                    )
+                    finalized = finalize(key, recovery)
                 self._start_receipts[key] = finalized
+                if finalized.status == "recovery_required":
+                    raise HostAdapterError(
+                        str(finalized.failure.get("message", "start_auto response is invalid")),
+                        tool_name=START_AUTO_TOOL,
+                        response=response,
+                    )
                 return finalized
 
             response = await self._call(START_AUTO_TOOL, arguments)
@@ -1551,6 +1582,49 @@ def _receipt_from_payload(
         recovery=_named_evidence(state, "recovery", "recovery_action", "next_step"),
         state=state,
         start_response=start_response,
+        last_response=response,
+    )
+
+
+def _start_recovery_receipt(
+    *,
+    host_name: str,
+    invocation: HostInvocation,
+    key: str,
+    payload: Mapping[str, Any],
+    response: HostToolResponse,
+    error: Exception,
+) -> HostExecutionReceipt:
+    """Resolve a successful but unusable start without permitting a duplicate."""
+    token = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    auto_session_id = payload.get("auto_session_id")
+    job_id = payload.get("job_id")
+    safe_auto_session_id = (
+        auto_session_id.strip()
+        if isinstance(auto_session_id, str) and auto_session_id.strip()
+        else f"unknown-start-{token}"
+    )
+    safe_job_id = (
+        job_id.strip() if isinstance(job_id, str) and job_id.strip() else f"unknown-start-{token}"
+    )
+    message = str(error)
+    return HostExecutionReceipt(
+        host_name=host_name,
+        invocation=invocation,
+        auto_session_id=safe_auto_session_id,
+        job_id=safe_job_id,
+        status="recovery_required",
+        start_key=key,
+        failure={
+            "message": message,
+            "kind": "invalid_start_auto_response",
+        },
+        recovery={
+            "action": "inspect_start_auto_outcome",
+            "reason": "start_auto returned an unusable success response",
+        },
+        state={"start_auto_response": "payload validation failed; inspect the live start outcome"},
+        start_response=response,
         last_response=response,
     )
 

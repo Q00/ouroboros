@@ -1009,6 +1009,35 @@ async def test_disconnect_then_new_runtime_resumes_without_duplicate_execution(
 
 
 @pytest.mark.asyncio
+async def test_retry_rejects_a_changed_timeout_but_resume_uses_persisted_timeout(
+    tmp_path: Path,
+) -> None:
+    transport = DisconnectingTransport()
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    runtime = VMPersonalAgentRuntime(
+        transport,
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        receipt_store=store,
+    )
+
+    disconnected = await runtime.execute_command(
+        "make verify", dispatch_id="timeout-policy", session_id="s", timeout_seconds=20
+    )
+    assert disconnected.status == "disconnected"
+
+    with pytest.raises(VMRuntimeError, match="different VM request"):
+        await runtime.execute_command(
+            "make verify", dispatch_id="timeout-policy", session_id="s", timeout_seconds=2
+        )
+
+    assert transport.resume_calls == 0
+    resumed = await runtime.resume_dispatch("timeout-policy", session_id="s")
+    assert resumed.status == "completed"
+    assert resumed.timeout_seconds == 20
+    assert transport.resume_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_resume_dispatch_restores_artifact_paths_from_json_receipt(
     tmp_path: Path,
 ) -> None:
@@ -1245,7 +1274,12 @@ async def test_partial_timeout_cancels_the_remote_execution_before_receipt_is_st
         workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
     )
 
-    running = await runtime.execute_command("long task", dispatch_id="zombie", session_id="s")
+    running = await runtime.execute_command(
+        "long task",
+        dispatch_id="zombie",
+        session_id="s",
+        timeout_seconds=0.01,
+    )
     timed_out = await runtime.execute_command(
         "long task",
         dispatch_id="zombie",

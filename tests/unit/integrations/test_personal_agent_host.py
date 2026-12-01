@@ -783,6 +783,79 @@ async def test_backend_negotiation_failure_releases_the_reservation_for_retry(
 
 
 @pytest.mark.asyncio
+async def test_invalid_start_response_is_durable_across_a_fresh_adapter_retry(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        return {
+            "meta": {
+                "job_id": "job-without-session",
+                "runtime_backend": "host",
+                "status": "queued",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    first = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    with pytest.raises(HostAdapterError, match="missing required auto_session_id"):
+        await first.start("/ouroboros preserve an unusable start", host_session_id="missing")
+
+    second = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    recovered = await second.start(
+        "/ouroboros preserve an unusable start", host_session_id="missing"
+    )
+
+    assert recovered is not None
+    assert recovered.status == "recovery_required"
+    assert recovered.failure["kind"] == "invalid_start_auto_response"
+    assert recovered.auto_session_id.startswith("unknown-start-")
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_oversized_invalid_start_response_resolves_the_reservation(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        return {
+            "meta": {
+                "job_id": "job-oversized-invalid",
+                "auto_session_id": "auto-oversized-invalid",
+                "runtime_backend": "host",
+                "status": "queued",
+                "diagnostic": "x" * (2 * 1024 * 1024),
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    first = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    with pytest.raises(HostAdapterError, match="host receipt exceeds the resource ceiling"):
+        await first.start("/ouroboros preserve oversized invalid start", host_session_id="large")
+
+    second = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    recovered = await second.start(
+        "/ouroboros preserve oversized invalid start", host_session_id="large"
+    )
+
+    assert recovered is not None
+    assert recovered.status == "recovery_required"
+    assert recovered.state["start_auto_response"] == (
+        "payload validation failed; inspect the live start outcome"
+    )
+    assert calls == 1
+
+
+@pytest.mark.asyncio
 async def test_start_supports_a_legacy_receipt_store_without_atomic_claim() -> None:
     class LegacyReceiptStore:
         def __init__(self) -> None:
