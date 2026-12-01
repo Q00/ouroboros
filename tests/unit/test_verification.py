@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -1690,12 +1691,14 @@ class TestSpecVerifier:
         )
 
         try:
+            child_env = os.environ.copy()
+            child_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
             completed = subprocess.run(
                 [sys.executable, "-c", script],
                 capture_output=True,
                 text=True,
                 timeout=60,
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                env=child_env,
             )
         except subprocess.TimeoutExpired:
             pytest.fail("hostile patterns did not finish — nullability is being decided by running")
