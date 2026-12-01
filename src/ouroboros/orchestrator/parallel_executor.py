@@ -2600,6 +2600,7 @@ class ParallelACExecutor:
         resolved_self_governs_rate_limit: bool | None = None,
         expected_runtime_effect_capabilities: Mapping[str, object] | None = None,
         usage_limit_pause_seconds: int | None = None,
+        enable_integration_ownership: bool = False,
         _foundation_a_roots: _FoundationAClosedRoots = _FOUNDATION_A_CLOSED_ROOTS,
         _foundation_a_internal_entry_roots: _FoundationAInternalEntryRoots | None = None,
         _foundation_a_internal_entry_roots_are_closed: bool = False,
@@ -2678,6 +2679,7 @@ class ParallelACExecutor:
         self._usage_limit_pause_seconds = resolve_usage_limit_pause_seconds(
             usage_limit_pause_seconds
         )
+        self._enable_integration_ownership = bool(enable_integration_ownership)
         if decomposition_mode not in {"bounce_only", "off"}:
             msg = f"Unsupported decomposition_mode: {decomposition_mode!r}"
             raise ValueError(msg)
@@ -4965,13 +4967,10 @@ class ParallelACExecutor:
         sorted_results = sorted(all_results, key=lambda r: r.ac_index)
         from ouroboros.execution.integration_review import run_parallel_integration_ownership_pass
 
+        guard = lambda: _invoke_execution_authority_guard(self)  # noqa: E731
+        paused = bool(recoverable_route_pause or recoverable_coordinator_pause)
         integration_ownership = await run_parallel_integration_ownership_pass(
-            self,
-            seed,
-            sorted_results,
-            execution_id,
-            stage_results,
-            lambda: _invoke_execution_authority_guard(self),
+            self, seed, sorted_results, execution_id, stage_results, guard, paused=paused
         )
         total_duration = (datetime.now(UTC) - start_time).total_seconds()
         success_count = sum(

@@ -31,9 +31,13 @@ async def run_parallel_integration_ownership_pass(
     execution_id: str,
     stage_results: list[object],
     authority_guard: AuthorityGuard,
+    *,
+    paused: bool = False,
 ) -> object:
     """Run the execution-owned integration pass with coordinator context."""
 
+    if paused or not getattr(executor, "_enable_integration_ownership", False):
+        return None
     return await run_integration_ownership_pass(
         seed=seed,
         results=results,
@@ -50,11 +54,11 @@ async def run_parallel_integration_ownership_pass(
 
 
 async def review_integration_contract(
+    contract: IntegrationContract,
+    slices: tuple[object, ...],
     *,
     execution_id: str,
     level_number: int,
-    contract: IntegrationContract,
-    slices: tuple[object, ...],
     workspace_root: str | None,
     adaptive_controller: adaptive_concurrency.AdaptiveConcurrencyController,
     coordinator_review: CoordinatorReviewRunner,
