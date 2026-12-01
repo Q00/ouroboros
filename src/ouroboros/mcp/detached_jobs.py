@@ -31,6 +31,7 @@ from typing import Any
 from ouroboros.mcp.errors import MCPToolError
 from ouroboros.mcp.job_manager import JobManager, JobSnapshot
 from ouroboros.persistence.event_store import EventStore
+from ouroboros.runtime.child_env import build_child_env
 
 _STARTUP_TIMEOUT_SECONDS = 20.0
 _POLL_INTERVAL_SECONDS = 0.05
@@ -146,14 +147,30 @@ def _optional_string(value: object) -> str | None:
 
 def detached_jobs_dir() -> Path:
     """Return the private request/status directory, creating it if needed."""
-    path = Path.home() / ".ouroboros" / _STATE_DIR_NAME
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root = Path.home() / ".ouroboros"
+    if root.is_symlink():
+        raise RuntimeError("Detached job state root must not be a symlink")
+    path = root / _STATE_DIR_NAME
+    if path.is_symlink():
+        raise RuntimeError("Detached job state directory must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.mkdir(exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
         path.chmod(0o700)
     return path
 
 
 def request_path_for(job_id: str) -> Path:
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or job_id in {".", ".."}
+        or any(
+            character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+            for character in job_id
+        )
+    ):
+        raise ValueError("Detached job request path requires a safe job_id filename")
     return detached_jobs_dir() / f"{job_id}.json"
 
 
@@ -161,28 +178,60 @@ def status_path_for(request_path: Path) -> Path:
     return request_path.with_suffix(".status.json")
 
 
+def _write_all(fd: int, encoded: bytes) -> None:
+    """Write every encoded byte even when the OS accepts only a short write."""
+    remaining = memoryview(encoded)
+    while remaining:
+        try:
+            written = os.write(fd, remaining)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError("private JSON write made no progress")
+        remaining = remaining[written:]
+
+
 def write_private_json(path: Path, payload: dict[str, Any], *, exclusive: bool) -> None:
-    """Write JSON with owner-only permissions and atomic replacement."""
+    """Write standard JSON with owner-only permissions and atomic replacement."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
     if exclusive:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, encoded)
+            _write_all(fd, encoded)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                path.unlink()
+            raise
         finally:
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
         return
 
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
     try:
-        os.write(fd, encoded)
-    finally:
-        os.close(fd)
-    os.replace(temp, path)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            _write_all(fd, encoded)
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
 
 
 def read_status(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink():
+        return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -321,28 +370,35 @@ def _preacceptance_rejection(
 
 
 def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
-    env = os.environ.copy()
+    env = build_child_env(base_env=os.environ, depth_error_factory=RuntimeError)
     env["OUROBOROS_DETACHED_JOB_WORKER"] = "1"
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "cwd": cwd,
-        "env": env,
-        "close_fds": True,
-    }
     if os.name == "posix":
-        kwargs["start_new_session"] = True
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
+            [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+        )
     else:  # pragma: no cover - exercised on Windows CI/hosts only
         # A detached venv launcher lets its Python child allocate a console.
         # Use a windowless console without changing the configured interpreter.
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
             subprocess, "CREATE_NO_WINDOW", 0
         )
-    process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
-        [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
-        **kwargs,
-    )
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
+            [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            close_fds=True,
+            creationflags=creationflags,
+        )
     # Reap the child if this MCP process remains alive.  If the MCP process
     # exits first, the detached worker is reparented and the OS reaps it.
     try:
@@ -376,6 +432,7 @@ async def launch_detached_job(
     """Spawn a durable owner and wait for its persisted acceptance receipt."""
     request_path: Path | None = None
     status_path: Path | None = None
+    request_created = False
     try:
         if request.database_url != event_store.database_url:
             raise ValueError(
@@ -385,22 +442,13 @@ async def launch_detached_job(
         request = replace(request, launch_token=secrets.token_hex(32))
         request_path = request_path_for(request.job_id)
         status_path = status_path_for(request_path)
-        for stale in (request_path, status_path):
-            try:
-                stale.unlink()
-            except FileNotFoundError:
-                pass
         write_private_json(request_path, asdict(request), exclusive=True)
+        request_created = True
         process = _spawn_worker(request_path, cwd=request.cwd)
     except BaseException:
         job_manager.abandon_reserved_job_id(request.job_id)
-        for artifact in (request_path, status_path):
-            if artifact is None:
-                continue
-            try:
-                artifact.unlink()
-            except OSError:
-                pass
+        if request_created and request_path is not None:
+            cleanup_worker_artifacts(request_path)
         raise
 
     # From successful Popen onward, the worker may accept independently. No

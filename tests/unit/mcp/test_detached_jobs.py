@@ -62,7 +62,11 @@ def test_spawn_worker_preserves_launch_contract_with_platform_isolation(
     assert kwargs["stderr"] == subprocess.DEVNULL
     assert kwargs["cwd"] == cwd
     assert kwargs["close_fds"] is True
-    assert kwargs["env"] == {**parent_env, "OUROBOROS_DETACHED_JOB_WORKER": "1"}
+    assert kwargs["env"] == {
+        "PATH": "inherited-search-path",
+        "_OUROBOROS_DEPTH": "1",
+        "OUROBOROS_DETACHED_JOB_WORKER": "1",
+    }
     assert kwargs["env"] is not parent_env
     assert parent_env["OUROBOROS_DETACHED_JOB_WORKER"] == "0"
 
@@ -74,6 +78,77 @@ def test_spawn_worker_preserves_launch_contract_with_platform_isolation(
     else:
         assert kwargs["start_new_session"] is True
         assert "creationflags" not in kwargs
+
+
+def test_private_json_handles_short_writes_and_rejects_nonfinite_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "status.json"
+    original_write = detached_jobs.os.write
+
+    def short_write(fd: int, data: memoryview) -> int:
+        return original_write(fd, data[: max(1, len(data) // 3)])
+
+    monkeypatch.setattr(detached_jobs.os, "write", short_write)
+    detached_jobs.write_private_json(path, {"message": "x" * 100}, exclusive=False)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"message": "x" * 100}
+    with pytest.raises(ValueError, match="Out of range float values"):
+        detached_jobs.write_private_json(
+            tmp_path / "nonfinite.json", {"value": float("nan")}, exclusive=True
+        )
+
+    def no_progress(_fd: int, _data: memoryview) -> int:
+        return 0
+
+    partial_path = tmp_path / "partial.json"
+    monkeypatch.setattr(detached_jobs.os, "write", no_progress)
+    with pytest.raises(OSError, match="made no progress"):
+        detached_jobs.write_private_json(partial_path, {"state": "pending"}, exclusive=True)
+    assert not partial_path.exists()
+
+
+def test_private_json_removes_temp_file_when_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "status.json"
+
+    def fail_replace(_source: Path, _target: Path) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(detached_jobs.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        detached_jobs.write_private_json(path, {"state": "accepted"}, exclusive=False)
+
+    assert not list(tmp_path.glob(f".{path.name}.*.tmp"))
+
+
+@pytest.mark.asyncio
+async def test_duplicate_launch_does_not_delete_existing_request_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_path = tmp_path / "requests" / "job_duplicate.json"
+    request_path.parent.mkdir()
+    request_path.write_text('{"owner": "existing"}', encoding="utf-8")
+    monkeypatch.setattr(detached_jobs, "request_path_for", lambda _job_id: request_path)
+    manager = SimpleNamespace(abandon_reserved_job_id=MagicMock())
+    request = detached_jobs.DetachedJobRequest(
+        job_id="job_duplicate",
+        tool_name="ouroboros_start_evolve_step",
+        arguments={},
+        database_url="sqlite+aiosqlite:///events.db",
+        cwd=str(tmp_path),
+    )
+
+    with pytest.raises(FileExistsError):
+        await detached_jobs.launch_detached_job(
+            job_manager=manager,
+            event_store=SimpleNamespace(database_url=request.database_url),
+            request=request,
+        )
+
+    assert request_path.read_text(encoding="utf-8") == '{"owner": "existing"}'
+    manager.abandon_reserved_job_id.assert_called_once_with("job_duplicate")
 
 
 def _rejection(*, pid: object = 4242, token: object = "a" * 64) -> dict:
@@ -173,6 +248,56 @@ def test_request_rejects_malformed_launch_token(token: object, tmp_path: Path) -
     }
     with pytest.raises(ValueError, match="invalid launch token"):
         detached_jobs.DetachedJobRequest.from_json(payload)
+
+
+@pytest.mark.parametrize(
+    "job_id",
+    ["../outside", "nested/job", "/tmp/outside", r"..\outside", ".", ".."],
+)
+def test_request_path_rejects_job_id_path_components(
+    job_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(detached_jobs, "detached_jobs_dir", lambda: tmp_path / "requests")
+
+    with pytest.raises(ValueError, match="job_id"):
+        detached_jobs.request_path_for(job_id)
+
+
+def test_detached_jobs_dir_rejects_symlinked_state_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / ".ouroboros"
+    root.mkdir()
+    target = tmp_path / "redirected"
+    target.mkdir()
+    (root / "detached-jobs").symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+
+    with pytest.raises(RuntimeError, match="must not be a symlink"):
+        detached_jobs.detached_jobs_dir()
+
+
+def test_detached_jobs_dir_rejects_symlinked_state_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    redirected = tmp_path / "redirected"
+    redirected.mkdir()
+    (home / ".ouroboros").symlink_to(redirected, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+    with pytest.raises(RuntimeError, match="state root must not be a symlink"):
+        detached_jobs.detached_jobs_dir()
+
+
+def test_read_status_ignores_symlinked_status_artifact(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text('{"state": "rejected"}', encoding="utf-8")
+    link = tmp_path / "job.status.json"
+    link.symlink_to(target)
+
+    assert detached_jobs.read_status(link) is None
 
 
 def test_request_preserves_optional_project_dir_and_legacy_requests(tmp_path: Path) -> None:

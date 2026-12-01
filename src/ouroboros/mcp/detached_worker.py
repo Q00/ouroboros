@@ -9,6 +9,7 @@ worker may finish after handing off a run without killing that run.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,23 @@ _TASK_RELEASE_GRACE_SECONDS = 5.0
 
 
 def _load_request(path: Path) -> DetachedJobRequest:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    if path.is_symlink():
+        raise ValueError("Detached job request must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Unable to open detached job request: {exc}") from exc
+    try:
+        with os.fdopen(fd, encoding="utf-8") as request_file:
+            payload = json.load(request_file)
+            fd = -1
+    finally:
+        if fd != -1:
+            with contextlib.suppress(OSError):
+                os.close(fd)
     if not isinstance(payload, dict):
         raise ValueError("Detached job request must be a JSON object")
     request = DetachedJobRequest.from_json(payload)
@@ -178,7 +195,9 @@ async def run_worker(request_path: Path) -> int:
     event_store: EventStore | None = None
     server = None
     manager: JobManager | None = None
-    cleanup_artifacts = False
+    # The request contains untrusted launch input. Remove it on every exit,
+    # including parse/validation failures before ``request`` is available.
+    cleanup_artifacts = True
     try:
         request = _load_request(request_path)
         os.chdir(request.cwd)
@@ -284,7 +303,7 @@ async def run_worker(request_path: Path) -> int:
                 await event_store.close()
             except Exception:
                 pass
-        if request is not None and cleanup_artifacts:
+        if cleanup_artifacts:
             cleanup_worker_artifacts(request_path)
 
 
