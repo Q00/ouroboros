@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 import stat
 import tempfile
 from typing import Any, Protocol
+import unicodedata
 
 from ouroboros.core.file_lock import file_lock
 from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
@@ -281,8 +282,8 @@ class VMWorkspaceMapper:
         root_parts = self.host_root.parts
         path_parts = path.parts
         if len(path_parts) < len(root_parts) or tuple(
-            part.casefold() for part in path_parts[: len(root_parts)]
-        ) != tuple(part.casefold() for part in root_parts):
+            _normalized_casefold(part) for part in path_parts[: len(root_parts)]
+        ) != tuple(_normalized_casefold(part) for part in root_parts):
             raise ValueError
         root_spelling = type(self.host_root)(*path_parts[: len(root_parts)])
         try:
@@ -396,6 +397,7 @@ _MAX_RAW_RECEIPT_CHARS = 256 * 1024
 _MAX_RECEIPT_FILE_BYTES = 2 * 1024 * 1024
 _MAX_BOUNDED_JSON_NODES = 4096
 _RAW_PAYLOAD_TRUNCATION_MARKER = "...[raw payload truncated]"
+_RESUME_LOCKS = KeyedAsyncLockPool()
 
 
 @dataclass(frozen=True, slots=True)
@@ -595,10 +597,21 @@ class JsonVMReceiptStore:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return self.directory / f"{digest}.json"
 
+    def execution_lock(self, key: str) -> AbstractContextManager[None]:
+        """Return a cross-process lock for one remote resume operation."""
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return file_lock(
+            self.directory / f"{digest}.resume",
+            stable_parent_authority=True,
+        )
+
     def get(self, key: str) -> VMExecutionReceipt | None:
         path = self._path(key)
         try:
-            return VMExecutionReceipt.from_dict(self._read_json(path))
+            receipt = VMExecutionReceipt.from_dict(self._read_json(path))
+            if receipt.idempotency_key != key:
+                raise ValueError("receipt idempotency key does not match its filename")
+            return receipt
         except FileNotFoundError:
             return None
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -620,10 +633,14 @@ class JsonVMReceiptStore:
         fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
+                serialized = json.dumps(receipt.to_dict(), ensure_ascii=False, sort_keys=True)
+                if len(serialized.encode("utf-8")) > _MAX_RECEIPT_FILE_BYTES:
+                    raise VMRuntimeError("VM receipt exceeds the resource ceiling")
+                handle.write(serialized)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
+            _fsync_directory(self.directory)
             self._index_put(receipt, path.name)
         finally:
             if os.path.exists(temporary):
@@ -657,6 +674,8 @@ class JsonVMReceiptStore:
             path = self.directory / path_name
             try:
                 receipt = VMExecutionReceipt.from_dict(self._read_json(path))
+                if self._path(receipt.idempotency_key).name != path.name:
+                    raise ValueError("receipt idempotency key does not match its filename")
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise VMRuntimeError(f"corrupt VM receipt file {path.name!r}") from exc
             if receipt.dispatch_id == dispatch_id and (
@@ -679,6 +698,8 @@ class JsonVMReceiptStore:
         for path in self.directory.glob("*.json"):
             try:
                 receipt = VMExecutionReceipt.from_dict(self._read_json(path))
+                if self._path(receipt.idempotency_key).name != path.name:
+                    raise ValueError("receipt idempotency key does not match its filename")
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 raise VMRuntimeError(f"corrupt VM receipt file {path.name!r}") from exc
             identity = (receipt.dispatch_id, receipt.session_id)
@@ -718,17 +739,42 @@ class JsonVMReceiptStore:
     def _read_json(path: Path) -> Any:
         """Read a receipt without following a replacement symlink."""
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
+        descriptor = -1
+        parent_fd = -1
         try:
+            if (
+                os.name != "nt"
+                and hasattr(os, "O_DIRECTORY")
+                and os.open in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd
+                and os.stat in os.supports_follow_symlinks
+            ):
+                parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                expected_parent = os.fstat(parent_fd)
+                descriptor = os.open(path.name, flags, dir_fd=parent_fd)
+            else:
+                descriptor = os.open(path, flags)
             file_stat = os.fstat(descriptor)
             if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size > _MAX_RECEIPT_FILE_BYTES:
                 raise OSError("VM receipt file exceeds the resource ceiling")
-            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            with os.fdopen(descriptor, "rb") as handle:
                 descriptor = -1
-                return json.load(handle)
+                data = handle.read(_MAX_RECEIPT_FILE_BYTES + 1)
+            if len(data) > _MAX_RECEIPT_FILE_BYTES:
+                raise OSError("VM receipt file exceeds the resource ceiling")
+            if parent_fd >= 0:
+                current_parent = os.stat(path.parent, follow_symlinks=False)
+                if (expected_parent.st_dev, expected_parent.st_ino) != (
+                    current_parent.st_dev,
+                    current_parent.st_ino,
+                ):
+                    raise OSError("VM receipt directory changed during read")
+            return json.loads(data.decode("utf-8"))
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
 
 class VMTransport(Protocol):
@@ -1135,7 +1181,8 @@ class VMPersonalAgentRuntime:
     def _validate_receipt_match(receipt: VMExecutionReceipt, request: VMExecutionRequest) -> None:
         """Reject accidental correlation-key reuse before touching the VM."""
         if (
-            receipt.dispatch_id != request.dispatch_id
+            receipt.idempotency_key != request.correlation_key
+            or receipt.dispatch_id != request.dispatch_id
             or receipt.session_id != request.session_id
             or receipt.command != request.command
             or receipt.vm_workspace != request.vm_workspace
@@ -1146,6 +1193,22 @@ class VMPersonalAgentRuntime:
             )
 
     async def _resume_or_recover(
+        self,
+        receipt: VMExecutionReceipt,
+        request: VMExecutionRequest,
+    ) -> VMExecutionReceipt:
+        async with _RESUME_LOCKS.hold(request.correlation_key):
+            durable_lock = getattr(self.receipt_store, "execution_lock", None)
+            if callable(durable_lock):
+                with durable_lock(request.correlation_key):
+                    current = self.receipt_store.get(request.correlation_key) or receipt
+                    self._validate_receipt_match(current, request)
+                    if current.is_terminal:
+                        return current
+                    return await self._resume_or_recover_unlocked(current, request)
+            return await self._resume_or_recover_unlocked(receipt, request)
+
+    async def _resume_or_recover_unlocked(
         self,
         receipt: VMExecutionReceipt,
         request: VMExecutionRequest,
@@ -1209,6 +1272,15 @@ class VMPersonalAgentRuntime:
             )
             self._store_receipt(updated)
             raise
+        except ProcessLookupError as exc:
+            updated = replace(
+                receipt,
+                status="disconnected",
+                execution_id=getattr(exc, "execution_id", None) or receipt.execution_id,
+                error=f"VM subprocess disappeared: {exc}; refusing replay.",
+                recovery_required=True,
+            )
+            return self._store_receipt(updated)
         except (ConnectionError, BrokenPipeError, EOFError) as exc:
             updated = replace(
                 receipt, status="disconnected", error=str(exc), recovery_required=True
@@ -1307,9 +1379,10 @@ class VMPersonalAgentRuntime:
             status = "failed"
         if status in _REMOTE_RUNNING_STATUSES:
             status = "running"
+        known_artifact_paths = tuple(artifact.vm_path for artifact in receipt.artifacts)
         artifact_paths = _artifact_paths(
             payload,
-            request.artifact_paths,
+            (*request.artifact_paths, *known_artifact_paths),
             max_paths=self.max_artifact_paths,
             workspace=self.workspace,
         )
@@ -1341,7 +1414,7 @@ class VMPersonalAgentRuntime:
             stderr=stderr,
             stderr_truncated=stderr_truncated,
             artifacts=artifacts,
-            artifact_paths=artifact_paths,
+            artifact_paths=request.artifact_paths,
             error=response_error,
             recovery_required=status in {"running", "disconnected", "accepted", "queued"},
             finished_at=None if status == "running" else _now(),
@@ -1368,6 +1441,22 @@ async def _await_if_needed(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def _normalized_casefold(value: str) -> str:
+    """Match case and canonical-equivalent spellings used by APFS."""
+    return unicodedata.normalize("NFD", value).casefold()
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Durably publish a receipt rename on POSIX filesystems."""
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _now() -> str:
@@ -1663,19 +1752,42 @@ def _hash_file(
             relative_path=relative_path,
         )
     try:
-        if path.stat().st_size > max_bytes:
+        resolved_path = path.resolve(strict=True)
+        if workspace_root is not None:
+            resolved_root = workspace_root.resolve(strict=True)
+            resolved_path.relative_to(resolved_root)
+        expected_stat = resolved_path.stat()
+        if not stat.S_ISREG(expected_stat.st_mode):
+            raise VMPathError(f"artifact path is not a regular file: {path}")
+        if expected_stat.st_size > max_bytes:
             raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise VMPathError(f"artifact path cannot be read: {path}") from exc
     digest = hashlib.sha256()
     size = 0
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags), "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            size += len(chunk)
-            if size > max_bytes:
-                raise VMPathError(f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}")
-            digest.update(chunk)
+    descriptor = os.open(resolved_path, flags | getattr(os, "O_NONBLOCK", 0))
+    try:
+        opened_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(opened_stat.st_mode):
+            raise VMPathError(f"artifact path is not a regular file: {path}")
+        if (opened_stat.st_dev, opened_stat.st_ino) != (
+            expected_stat.st_dev,
+            expected_stat.st_ino,
+        ):
+            raise VMPathError(f"artifact path changed during access: {path}")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise VMPathError(
+                        f"artifact exceeds the {max_bytes}-byte resource ceiling: {path}"
+                    )
+                digest.update(chunk)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
     return size, digest.hexdigest()
 
 
@@ -1726,7 +1838,7 @@ def _hash_file_beneath(
             parent_fd = next_fd
         file_fd = os.open(
             relative.parts[-1],
-            os.O_RDONLY | nofollow,
+            os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0),
             dir_fd=parent_fd,
         )
         try:

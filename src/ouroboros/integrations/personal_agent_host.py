@@ -427,9 +427,12 @@ class JsonHostReceiptStore:
 
     def get(self, key: str) -> HostExecutionReceipt | None:
         record = self._read_record(key)
+        if isinstance(record, HostExecutionReceipt) and record.start_key != key:
+            raise HostAdapterError("host receipt key does not match its filename")
         return record if isinstance(record, HostExecutionReceipt) else None
 
     def put(self, key: str, receipt: HostExecutionReceipt) -> None:
+        receipt = _bind_host_receipt_key(key, receipt)
         path = self._path(key)
         with file_lock(path, stable_parent_authority=True):
             self._put_unlocked(path, receipt)
@@ -438,10 +441,12 @@ class JsonHostReceiptStore:
         fd, temporary = tempfile.mkstemp(prefix=".host-receipt-", suffix=".tmp", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(receipt.to_dict(), handle, ensure_ascii=False, sort_keys=True)
+                serialized = _bounded_host_json(receipt.to_dict())
+                handle.write(serialized)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
+            _fsync_directory(self.directory)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
@@ -455,13 +460,18 @@ class JsonHostReceiptStore:
         path = self._path(key)
         with file_lock(path, stable_parent_authority=True):
             persisted = self.get(key)
-            receipt = _receipt_after_persist(persisted, incoming, acknowledged_dispatch_id)
+            receipt = _receipt_after_persist(
+                persisted,
+                _bind_host_receipt_key(key, incoming),
+                acknowledged_dispatch_id,
+            )
             self._put_unlocked(path, receipt)
             return receipt
 
     def claim_submission(
         self, key: str, receipt: HostExecutionReceipt, dispatch: PendingHostDispatch
     ) -> tuple[HostExecutionReceipt, bool]:
+        receipt = _bind_host_receipt_key(key, receipt)
         path = self._path(key)
         with file_lock(path, stable_parent_authority=True):
             persisted = self.get(key)
@@ -473,6 +483,7 @@ class JsonHostReceiptStore:
             return claimed, True
 
     def put_if_absent(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt | None:
+        receipt = _bind_host_receipt_key(key, receipt)
         path = self._path(key)
         with file_lock(path, stable_parent_authority=True):
             if path.exists():
@@ -491,21 +502,21 @@ class JsonHostReceiptStore:
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(
-                    {
-                        "kind": "start_reservation",
-                        "key": reservation.key,
-                        "arguments": _json_copy(reservation.arguments),
-                        "created_at": reservation.created_at,
-                    },
-                    handle,
-                    ensure_ascii=False,
-                    sort_keys=True,
+                handle.write(
+                    _bounded_host_json(
+                        {
+                            "kind": "start_reservation",
+                            "key": reservation.key,
+                            "arguments": _json_copy(reservation.arguments),
+                            "created_at": reservation.created_at,
+                        }
+                    )
                 )
                 handle.flush()
                 os.fsync(handle.fileno())
             try:
                 os.link(temporary, path)
+                _fsync_directory(self.directory)
             except FileExistsError:
                 existing = self._read_record(key)
                 if existing is None:
@@ -518,21 +529,25 @@ class JsonHostReceiptStore:
 
     def finalize_start(self, key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
         """Replace the reservation with the first durable start receipt."""
-        existing = self._read_record(key)
-        if isinstance(existing, HostExecutionReceipt):
-            return existing
-        if not isinstance(existing, HostStartReservation):
-            raise HostAdapterError(f"host start reservation disappeared for {key!r}")
-        self.put(key, receipt)
-        return self.get(key) or receipt
+        path = self._path(key)
+        with file_lock(path, stable_parent_authority=True):
+            existing = self._read_record(key)
+            if isinstance(existing, HostExecutionReceipt):
+                return existing
+            if not isinstance(existing, HostStartReservation):
+                raise HostAdapterError(f"host start reservation disappeared for {key!r}")
+            receipt = _bind_host_receipt_key(key, receipt)
+            self._put_unlocked(path, receipt)
+            return receipt
 
     def abort_start(self, key: str) -> None:
         path = self._path(key)
-        try:
-            if isinstance(self._read_record(key), HostStartReservation):
-                path.unlink()
-        except FileNotFoundError:
-            return
+        with file_lock(path, stable_parent_authority=True):
+            try:
+                if isinstance(self._read_record(key), HostStartReservation):
+                    path.unlink()
+            except FileNotFoundError:
+                return
 
     def _read_record(self, key: str) -> HostExecutionReceipt | HostStartReservation | None:
         path = self._path(key)
@@ -561,20 +576,45 @@ class JsonHostReceiptStore:
     def _read_json(path: Path) -> Any:
         """Read a receipt without following a replacement symlink."""
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
+        descriptor = -1
+        parent_fd = -1
         try:
+            if (
+                os.name != "nt"
+                and hasattr(os, "O_DIRECTORY")
+                and os.open in os.supports_dir_fd
+                and os.stat in os.supports_dir_fd
+                and os.stat in os.supports_follow_symlinks
+            ):
+                parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                expected_parent = os.fstat(parent_fd)
+                descriptor = os.open(path.name, flags, dir_fd=parent_fd)
+            else:
+                descriptor = os.open(path, flags)
             file_stat = os.fstat(descriptor)
             if (
                 not stat.S_ISREG(file_stat.st_mode)
                 or file_stat.st_size > _MAX_HOST_RECEIPT_FILE_BYTES
             ):
                 raise OSError("host receipt file exceeds the resource ceiling")
-            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            with os.fdopen(descriptor, "rb") as handle:
                 descriptor = -1
-                return json.load(handle)
+                data = handle.read(_MAX_HOST_RECEIPT_FILE_BYTES + 1)
+            if len(data) > _MAX_HOST_RECEIPT_FILE_BYTES:
+                raise OSError("host receipt file exceeds the resource ceiling")
+            if parent_fd >= 0:
+                current_parent = os.stat(path.parent, follow_symlinks=False)
+                if (expected_parent.st_dev, expected_parent.st_ino) != (
+                    current_parent.st_dev,
+                    current_parent.st_ino,
+                ):
+                    raise OSError("host receipt directory changed during read")
+            return json.loads(data.decode("utf-8"))
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
 
 @dataclass(slots=True)
@@ -598,6 +638,32 @@ def _json_copy(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_json_copy(item) for item in value]
     return value
+
+
+def _bind_host_receipt_key(key: str, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+    """Keep a host receipt's durable key aligned with its filename."""
+    if receipt.start_key and receipt.start_key != key:
+        raise HostAdapterError("host receipt key does not match its filename")
+    return receipt if receipt.start_key == key else replace(receipt, start_key=key)
+
+
+def _bounded_host_json(value: Any) -> str:
+    """Serialize one host record without creating an unreadable receipt."""
+    serialized = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if len(serialized.encode("utf-8")) > _MAX_HOST_RECEIPT_FILE_BYTES:
+        raise HostAdapterError("host receipt exceeds the resource ceiling")
+    return serialized
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Durably publish a host receipt rename on POSIX filesystems."""
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _model_mapping(value: Any) -> dict[str, Any] | None:
@@ -742,6 +808,8 @@ def _now() -> str:
 def _start_key(
     invocation: HostInvocation,
     cwd: str | None,
+    *,
+    host_name: str = "",
 ) -> str:
     action = (
         f"resume:{invocation.resume_auto_session_id}"
@@ -750,6 +818,7 @@ def _start_key(
     )
     return json.dumps(
         [
+            host_name,
             invocation.host_session_id,
             invocation.command_prefix.casefold(),
             action,
@@ -933,12 +1002,20 @@ class PersonalAgentHostAdapter:
                 raise HostAdapterError("cwd must not be empty")
             arguments["cwd"] = normalized_cwd
 
-        key = _start_key(invocation, normalized_cwd)
+        key = _start_key(invocation, normalized_cwd, host_name=self.host_name)
         async with self._start_locks.hold(key):
             cached = self._start_receipts.get(key)
             if cached is not None:
                 return cached
             persisted = self.receipt_store.get(key)
+            if persisted is None:
+                legacy_key = _start_key(invocation, normalized_cwd)
+                if legacy_key != key:
+                    legacy = self.receipt_store.get(legacy_key)
+                    if legacy is not None and legacy.host_name == self.host_name:
+                        migrated = replace(legacy, start_key=key)
+                        self.receipt_store.put(key, migrated)
+                        persisted = migrated
             if persisted is not None:
                 self._start_receipts[key] = persisted
                 return persisted
@@ -968,6 +1045,9 @@ class PersonalAgentHostAdapter:
                     self.expected_runtime_backend is not None
                     and runtime_backend != self.expected_runtime_backend
                 ):
+                    abort = getattr(self.receipt_store, "abort_start", None)
+                    if callable(abort):
+                        abort(key)
                     raise HostAdapterError(
                         "Ouroboros start_auto did not negotiate the expected host runtime "
                         f"(expected={self.expected_runtime_backend!r}, received={runtime_backend!r})",

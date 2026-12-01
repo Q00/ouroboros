@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -45,6 +46,86 @@ async def test_start_lock_pool_releases_unique_request_keys() -> None:
 def test_ordinary_messages_are_not_claimed() -> None:
     assert parse_explicit_invocation("please remember this for later") is None
     assert parse_explicit_invocation("a sentence containing /ouroboros midway") is None
+
+
+@pytest.mark.asyncio
+async def test_receipt_namespace_includes_host_identity(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        assert name == "ouroboros_start_auto"
+        calls.append(name)
+        host = "personal" if len(calls) == 1 else "grok"
+        return {
+            "meta": {
+                "job_id": f"job-{host}",
+                "auto_session_id": f"auto-{host}",
+                "runtime_backend": "host",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    personal = PersonalAgentHostAdapter(call_tool, host_name="personal", receipt_store=store)
+    grok = PersonalAgentHostAdapter(call_tool, host_name="grok_bot", receipt_store=store)
+
+    first = await personal.start("/ouroboros same request", host_session_id="session")
+    second = await grok.start("/ouroboros same request", host_session_id="session")
+
+    assert first is not None and second is not None
+    assert first.host_name == "personal"
+    assert second.host_name == "grok_bot"
+    assert first.job_id != second.job_id
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_host_receipt_replace_failure_preserves_previous_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ouroboros.integrations.personal_agent_host as host_module
+
+    async def call_tool(_name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        return {
+            "meta": {
+                "job_id": "job-partial",
+                "auto_session_id": "auto-partial",
+                "runtime_backend": "host",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    receipt = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros partial write", host_session_id="partial"
+    )
+    assert receipt is not None
+
+    def fail_replace(_source: str, _destination: str) -> None:
+        raise OSError("simulated publish crash")
+
+    monkeypatch.setattr(host_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated publish crash"):
+        store.put(receipt.start_key, receipt)
+
+    assert store.get(receipt.start_key) == receipt
+    assert not tuple(store.directory.glob(".host-receipt-*.tmp"))
+
+
+def test_host_receipt_write_is_bounded(tmp_path: Path) -> None:
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    invocation = parse_explicit_invocation("/ouroboros bounded", host_session_id="session")
+    assert invocation is not None
+    receipt = HostExecutionReceipt(
+        host_name="personal",
+        invocation=invocation,
+        auto_session_id="auto",
+        job_id="job",
+        status="queued",
+        start_key="key",
+        state={"large": "x" * (2 * 1024 * 1024)},
+    )
+
+    with pytest.raises(HostAdapterError, match="resource ceiling"):
+        store.put("key", replace(receipt, start_key="key"))
 
 
 def test_explicit_goal_preserves_the_full_user_payload() -> None:
@@ -605,6 +686,36 @@ def test_json_store_rejects_an_oversized_receipt_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_json_host_receipt_store_rejects_a_symlinked_receipt_directory(
+    tmp_path: Path,
+) -> None:
+    async def call_tool(_name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        return {
+            "meta": {
+                "job_id": "job-parent-link",
+                "auto_session_id": "auto-parent-link",
+                "runtime_backend": "host",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "receipts")
+    receipt = await PersonalAgentHostAdapter(call_tool, receipt_store=store).start(
+        "/ouroboros parent link", host_session_id="parent-link"
+    )
+    assert receipt is not None
+    path = store._path(receipt.start_key)
+    original = tmp_path / "original-receipts"
+    outside = tmp_path / "outside-receipts"
+    outside.mkdir()
+    (outside / path.name).write_bytes(path.read_bytes())
+    store.directory.rename(original)
+    store.directory.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(HostAdapterError, match="corrupt host receipt"):
+        store.get(receipt.start_key)
+
+
+@pytest.mark.asyncio
 async def test_explicit_start_rejection_releases_the_reservation_for_retry(
     tmp_path: Path,
 ) -> None:
@@ -637,6 +748,37 @@ async def test_explicit_start_rejection_releases_the_reservation_for_retry(
 
     assert receipt is not None
     assert receipt.job_id == "job-retry"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_backend_negotiation_failure_releases_the_reservation_for_retry(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        return {
+            "meta": {
+                "job_id": f"job-{calls}",
+                "auto_session_id": f"auto-{calls}",
+                "runtime_backend": "vm" if calls == 1 else "host",
+                "status": "queued",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    with pytest.raises(HostAdapterError, match="expected host runtime"):
+        await adapter.start("/ouroboros backend retry", host_session_id="backend")
+
+    receipt = await adapter.start("/ouroboros backend retry", host_session_id="backend")
+
+    assert receipt is not None
+    assert receipt.job_id == "job-2"
     assert calls == 2
 
 
