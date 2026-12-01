@@ -120,6 +120,56 @@ async def test_progress_failure_retry_yields_to_concurrent_cancellation(tmp_path
         await store.close()
 
 
+@pytest.mark.asyncio
+async def test_terminal_append_cannot_cross_durable_cancellation_boundary(tmp_path: Path) -> None:
+    """A stale worker append loses atomically after another manager requests cancel."""
+    database_url = f"sqlite+aiosqlite:///{tmp_path / 'events.db'}"
+    owner_store = EventStore(database_url)
+    controller_store = EventStore(database_url)
+    owner = JobManager(owner_store)
+    controller = JobManager(controller_store)
+    job_id = "job_terminal_cancel_boundary"
+    try:
+        await owner_store.initialize()
+        await controller_store.initialize()
+        await owner_store.append(
+            BaseEvent(
+                type="mcp.job.created",
+                aggregate_type="job",
+                aggregate_id=job_id,
+                data={"job_type": "stress", "status": JobStatus.QUEUED.value},
+            )
+        )
+        await owner.update_status(job_id, JobStatus.RUNNING, "working")
+        await controller.update_status(job_id, JobStatus.CANCEL_REQUESTED, "cancel requested")
+
+        appended = await owner._append_execution_completed_event(
+            job_id,
+            "stale completion",
+            check_current=False,
+        )
+
+        assert appended is False
+        cancelled = await owner._append_event(
+            "mcp.job.cancelled",
+            job_id,
+            {"status": JobStatus.CANCELLED.value, "message": "Job cancelled"},
+        )
+        assert cancelled is True
+        snapshot = await owner.get_snapshot(job_id)
+        assert snapshot.status is JobStatus.CANCELLED
+        events, _ = await owner_store.get_events_after("job", job_id, last_row_id=0)
+        assert [event.type for event in events] == [
+            "mcp.job.created",
+            "mcp.job.updated",
+            "mcp.job.updated",
+            "mcp.job.cancelled",
+        ]
+    finally:
+        await owner_store.close()
+        await controller_store.close()
+
+
 @pytest.mark.performance
 @pytest.mark.asyncio
 async def test_high_concurrency_job_stress_has_tail_and_memory_ceiling(
@@ -198,7 +248,7 @@ def test_windows_worker_evidence_runs_after_previous_check_failure() -> None:
     ).read_text(encoding="utf-8")
     step = workflow.split("      - name: Run targeted Windows detached worker regressions", 1)[1]
     step = step.split("      - name: Report detached worker verification scope", 1)[0]
-    assert "if: always()" in step
+    assert "if: ${{ always() && !cancelled() }}" in step
     assert "--junitxml $junit" in step
     report = workflow.split("      - name: Report detached worker verification scope", 1)[1]
     report = report.split("      - name: Upload detached worker regression evidence", 1)[0]

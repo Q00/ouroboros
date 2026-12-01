@@ -148,6 +148,8 @@ def _optional_string(value: object) -> str | None:
 def detached_jobs_dir() -> Path:
     """Return the private request/status directory, creating it if needed."""
     path = Path.home() / ".ouroboros" / _STATE_DIR_NAME
+    if path.is_symlink():
+        raise RuntimeError("Detached job state directory must not be a symlink")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
         path.chmod(0o700)
@@ -364,25 +366,33 @@ def _preacceptance_rejection(
 def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
     env = build_child_env(base_env=os.environ, depth_error_factory=RuntimeError)
     env["OUROBOROS_DETACHED_JOB_WORKER"] = "1"
-    platform_kwargs: dict[str, Any] = {}
     if os.name == "posix":
-        platform_kwargs["start_new_session"] = True
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
+            [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+        )
     else:  # pragma: no cover - exercised on Windows CI/hosts only
         # A detached venv launcher lets its Python child allocate a console.
         # Use a windowless console without changing the configured interpreter.
-        platform_kwargs["creationflags"] = getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        ) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
-        [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        cwd=cwd,
-        env=env,
-        close_fds=True,
-        **platform_kwargs,
-    )
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        )
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
+            [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            close_fds=True,
+            creationflags=creationflags,
+        )
     # Reap the child if this MCP process remains alive.  If the MCP process
     # exits first, the detached worker is reparented and the OS reaps it.
     try:

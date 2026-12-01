@@ -263,6 +263,20 @@ def test_request_path_rejects_job_id_path_components(
         detached_jobs.request_path_for(job_id)
 
 
+def test_detached_jobs_dir_rejects_symlinked_state_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / ".ouroboros"
+    root.mkdir()
+    target = tmp_path / "redirected"
+    target.mkdir()
+    (root / "detached-jobs").symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+
+    with pytest.raises(RuntimeError, match="must not be a symlink"):
+        detached_jobs.detached_jobs_dir()
+
+
 def test_request_preserves_optional_project_dir_and_legacy_requests(tmp_path: Path) -> None:
     payload = {
         "job_id": "job_token_test",

@@ -178,7 +178,9 @@ async def run_worker(request_path: Path) -> int:
     event_store: EventStore | None = None
     server = None
     manager: JobManager | None = None
-    cleanup_artifacts = False
+    # The request contains untrusted launch input. Remove it on every exit,
+    # including parse/validation failures before ``request`` is available.
+    cleanup_artifacts = True
     try:
         request = _load_request(request_path)
         os.chdir(request.cwd)
@@ -284,7 +286,7 @@ async def run_worker(request_path: Path) -> int:
                 await event_store.close()
             except Exception:
                 pass
-        if request is not None and cleanup_artifacts:
+        if cleanup_artifacts:
             cleanup_worker_artifacts(request_path)
 
 

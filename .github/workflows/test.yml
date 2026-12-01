@@ -296,7 +296,7 @@ jobs:
 
       - name: Run targeted Windows detached worker regressions
         id: detached-worker-tests
-        if: always()
+        if: ${{ always() && !cancelled() }}
         shell: pwsh
         env:
           HOME: ${{ runner.temp }}/ooo-detached-worker/home
