@@ -494,63 +494,46 @@ def _check_patch_direction(workspace: Path, patch: bytes, *, reverse: bool) -> N
 
 def _validate_patch_payload(patch: bytes) -> None:
     """Reject patch operations that can escape the workspace trust boundary."""
-    path_metadata = (
-        b"diff --git ",
-        b"--- ",
-        b"+++ ",
-        b"rename from ",
-        b"rename to ",
-        b"copy from ",
-        b"copy to ",
-    )
-    for line in patch.splitlines():
-        if line.startswith(path_metadata):
-            metadata = line.split(b" ", 1)[1] if b" " in line else b""
-            for token in _patch_path_tokens(metadata):
-                path = _decode_patch_path(token)
-                if path.startswith(("a/", "b/")):
-                    path = path[2:]
-                if path in {"/dev/null", "nul", "NUL"}:
-                    continue
-                windows_path = PureWindowsPath(path)
-                if (
-                    Path(path).is_absolute()
-                    or Path(path).drive
-                    or windows_path.drive
-                    or windows_path.root
-                    or ".." in Path(path).parts
-                    or ".." in windows_path.parts
-                    or any(":" in part for part in windows_path.parts)
-                    or any(PureWindowsPath(part).is_reserved() for part in windows_path.parts)
-                ):
-                    raise ValueError("cloud patch contains an unsafe path")
-                if windows_path.parts and windows_path.parts[0].casefold() == ".ouroboros-cloud":
-                    raise ValueError(
-                        "cloud patch contains an unsafe path in the internal state directory"
-                    )
-        if line.startswith(
-            (b"old mode ", b"new mode ", b"new file mode ")
-        ) and line.rstrip().endswith(b"120000"):
-            raise ValueError("cloud patch cannot create or modify symbolic links")
+    for line in _patch_header_lines(patch):
+        if line.startswith((b"old mode ", b"new mode ", b"new file mode ")):
+            if line.rstrip().endswith(b"120000"):
+                raise ValueError("cloud patch cannot create or modify symbolic links")
+            continue
+        metadata = _patch_path_metadata(line)
+        if metadata is None:
+            continue
+        for token in _patch_path_tokens(metadata):
+            path = _decode_patch_path(token)
+            if path.startswith(("a/", "b/")):
+                path = path[2:]
+            if path in {"/dev/null", "nul", "NUL"}:
+                continue
+            windows_path = PureWindowsPath(path)
+            if (
+                Path(path).is_absolute()
+                or Path(path).drive
+                or windows_path.drive
+                or windows_path.root
+                or ".." in Path(path).parts
+                or ".." in windows_path.parts
+                or any(":" in part for part in windows_path.parts)
+                or any(PureWindowsPath(part).is_reserved() for part in windows_path.parts)
+            ):
+                raise ValueError("cloud patch contains an unsafe path")
+            if windows_path.parts and windows_path.parts[0].casefold() == ".ouroboros-cloud":
+                raise ValueError(
+                    "cloud patch contains an unsafe path in the internal state directory"
+                )
 
 
 def _patch_paths(patch: bytes) -> list[str]:
     """Return every workspace path that a validated patch may touch."""
     _validate_patch_payload(patch)
-    path_metadata = (
-        b"diff --git ",
-        b"--- ",
-        b"+++ ",
-        b"rename from ",
-        b"rename to ",
-        b"copy from ",
-        b"copy to ",
-    )
     paths: list[str] = []
-    for line in patch.splitlines():
-        if not line.startswith(path_metadata):
+    for line in _patch_header_lines(patch):
+        metadata = _patch_path_metadata(line)
+        if metadata is None:
             continue
-        metadata = line.split(b" ", 1)[1] if b" " in line else b""
         for token in _patch_path_tokens(metadata):
             path = _decode_patch_path(token)
             if path.startswith(("a/", "b/")):
@@ -559,6 +542,55 @@ def _patch_paths(patch: bytes) -> list[str]:
                 continue
             paths.append(path)
     return paths
+
+
+def _patch_header_lines(patch: bytes) -> tuple[bytes, ...]:
+    """Return patch header lines outside unified-diff hunks.
+
+    A hunk's added line has one leading ``+``. Consequently, a legitimate
+    source line beginning with ``++ `` is serialized as ``+++ `` and must not
+    be mistaken for a file header. Git's ``diff --git`` marker starts each
+    file section, so the hunk state can be reset without interpreting hunk
+    body text as metadata.
+    """
+    header_prefixes = (
+        b"diff --git ",
+        b"--- ",
+        b"+++ ",
+        b"rename from ",
+        b"rename to ",
+        b"copy from ",
+        b"copy to ",
+        b"old mode ",
+        b"new mode ",
+        b"new file mode ",
+    )
+    in_hunk = False
+    lines: list[bytes] = []
+    for line in patch.splitlines():
+        if line.startswith(b"diff --git "):
+            in_hunk = False
+        elif line.startswith(b"@@"):
+            in_hunk = True
+        if not in_hunk and line.startswith(header_prefixes):
+            lines.append(line)
+    return tuple(lines)
+
+
+def _patch_path_metadata(line: bytes) -> bytes | None:
+    """Return the path portion of a file-path header, if present."""
+    for prefix in (
+        b"diff --git ",
+        b"--- ",
+        b"+++ ",
+        b"rename from ",
+        b"rename to ",
+        b"copy from ",
+        b"copy to ",
+    ):
+        if line.startswith(prefix):
+            return line[len(prefix) :]
+    return None
 
 
 def _write_import_journal(workspace: Path, target: Path, patch: bytes) -> None:

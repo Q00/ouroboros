@@ -507,6 +507,21 @@ def test_patch_metadata_cannot_target_cloud_state_directory(metadata: bytes) -> 
         bundle_module._validate_patch_payload(metadata + b".ouroboros-cloud/state.json\n")
 
 
+def test_patch_hunk_line_resembling_file_header_is_ignored() -> None:
+    patch = b"""diff --git a/result.txt b/result.txt
+index df967b9..f2d5c8f 100644
+--- a/result.txt
++++ b/result.txt
+@@ -1 +1,2 @@
+ base
++++ /tmp/legal-source-text
+"""
+
+    bundle_module._validate_patch_payload(patch)
+
+    assert bundle_module._patch_paths(patch) == ["result.txt"]
+
+
 def test_bundle_import_keeps_checkpoint_when_patch_application_fails(
     tmp_path: Path, monkeypatch
 ) -> None:
