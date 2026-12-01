@@ -10,7 +10,7 @@ from typing import Annotated
 import typer
 
 from ouroboros.cloud.bundle import export_bundle, import_bundle
-from ouroboros.cloud.driver import CloudDriver, CloudRecoveryRequired
+from ouroboros.cloud.driver import CloudApprovalRequired, CloudDriver, CloudRecoveryRequired
 from ouroboros.cloud.environment import detect_environment
 from ouroboros.cloud.state import CloudStateLockTimeout
 
@@ -68,6 +68,9 @@ def next(workspace: Annotated[Path | None, typer.Option("--workspace")] = None) 
             )
         )
         raise typer.Exit(code=2) from exc
+    except CloudApprovalRequired as exc:
+        typer.echo(json.dumps({"error": "approval_required", "message": str(exc)}))
+        raise typer.Exit(code=2) from exc
     typer.echo("no pending step" if result is None else json.dumps(asdict(result), sort_keys=True))
 
 
@@ -76,11 +79,20 @@ def recover(
     returncode: int,
     stdout: str = "",
     stderr: str = "",
+    step: Annotated[int | None, typer.Option("--step")] = None,
     workspace: Annotated[Path | None, typer.Option("--workspace")] = None,
 ) -> None:
     """Acknowledge an interrupted step after inspecting its host-side effects."""
-    result = _driver(workspace).recover(returncode=returncode, stdout=stdout, stderr=stderr)
+    result = _driver(workspace).recover(
+        returncode=returncode, stdout=stdout, stderr=stderr, step=step
+    )
     typer.echo(json.dumps(asdict(result), sort_keys=True))
+
+
+@app.command()
+def approve(workspace: Annotated[Path | None, typer.Option("--workspace")] = None) -> None:
+    """Approve an imported plan for host execution."""
+    typer.echo(json.dumps(_driver(workspace).approve().to_dict(), sort_keys=True))
 
 
 @record_app.command("evidence")

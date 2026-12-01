@@ -29,10 +29,35 @@ from ouroboros.runtime.child_env import build_child_env
 _MAX_VERIFICATION_RECEIPTS = MAX_RECEIPTS
 _TIMEOUT_RETURN_CODE = 124
 _OUTPUT_LIMIT_RETURN_CODE = 125
+_CLOUD_ENV_ALLOWLIST = frozenset(
+    {
+        "CI",
+        "COLORTERM",
+        "COMSPEC",
+        "GIT_TERMINAL_PROMPT",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "NO_COLOR",
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "TERM",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "TZ",
+        "WINDIR",
+    }
+)
 
 
 class CloudRecoveryRequired(RuntimeError):
     """A host turn ended with a command whose outcome must be acknowledged."""
+
+
+class CloudApprovalRequired(RuntimeError):
+    """An imported plan must be explicitly approved before execution."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +124,7 @@ class CloudDriver:
                 )
             state.git_base_revision = None
             state.git_branch = None
+            state.git_untracked_paths.clear()
             self._record_git_baseline(state)
             state.plan = list(steps)
             state.next_step = 0
@@ -106,6 +132,15 @@ class CloudDriver:
             state.evidence.clear()
             state.in_flight = None
             state.verification_receipts.clear()
+            state.execution_approved = True
+            self.store.save(state)
+            return state
+
+    def approve(self) -> CloudState:
+        """Approve an imported plan for host execution."""
+        with self.store.lock():
+            state = self.store.load()
+            state.execution_approved = True
             self.store.save(state)
             return state
 
@@ -146,15 +181,26 @@ class CloudDriver:
             return
         state.git_base_revision = revision.stdout.strip() or None
         state.git_branch = branch.stdout.strip() or None
+        state.git_untracked_paths = _git_untracked_paths(self.store.workspace)
 
     def next(self, *, env: Mapping[str, str] | None = None) -> StepResult | None:
         with self.store.lock():
             state = self.store.load()
+            if not state.execution_approved:
+                raise CloudApprovalRequired(
+                    "cloud plan came from an imported bundle; approve it before execution"
+                )
             if state.in_flight is not None:
                 index = state.in_flight["index"]
                 raise CloudRecoveryRequired(
                     f"cloud step {index} has an unresolved execution; "
                     "inspect its external effects and call cloud recover"
+                )
+            checkpoint_errors = _checkpoint_errors(state)
+            if checkpoint_errors:
+                raise ValueError(
+                    "cloud state has invalid completed checkpoints: "
+                    + ", ".join(str(position) for position in checkpoint_errors)
                 )
             if state.next_step >= len(state.plan):
                 return None
@@ -166,7 +212,7 @@ class CloudDriver:
                 returncode, raw_stdout, raw_stderr, timed_out = _run_host_turn(
                     command,
                     cwd=self.store.workspace,
-                    env={**os.environ, **(env or {})},
+                    env=_cloud_child_env(self.store.workspace, env),
                     timeout=self.step_timeout,
                 )
                 returncode, stdout, stderr = _normalize_step_result(
@@ -197,7 +243,14 @@ class CloudDriver:
             self.store.save(state)
             return StepResult(index, command, returncode, stdout, stderr)
 
-    def recover(self, *, returncode: int, stdout: str = "", stderr: str = "") -> StepResult:
+    def recover(
+        self,
+        *,
+        returncode: int,
+        stdout: str = "",
+        stderr: str = "",
+        step: int | None = None,
+    ) -> StepResult:
         """Acknowledge an interrupted step without executing it again.
 
         The caller supplies the observed result after inspecting the host. This
@@ -208,27 +261,51 @@ class CloudDriver:
             raise ValueError("cloud recovery returncode must be an integer")
         if not isinstance(stdout, str) or not isinstance(stderr, str):
             raise ValueError("cloud recovery output must be strings")
+        if step is not None and (isinstance(step, bool) or not isinstance(step, int) or step < 0):
+            raise ValueError("cloud recovery step must be a non-negative integer")
         returncode, stdout, stderr = _normalize_step_result(returncode, stdout, stderr)
         with self.store.lock():
             state = self.store.load()
             if state.in_flight is None:
-                for checkpoint in reversed(state.checkpoints):
+                if state.checkpoints and step is None:
+                    raise ValueError(
+                        "cloud state has no interrupted step; recovery step identity is "
+                        "required after an earlier checkpoint"
+                    )
+                matches = [
+                    checkpoint
+                    for checkpoint in state.checkpoints
+                    if step is None or checkpoint.get("index") == step
                     if _checkpoint_matches_recovery(
                         checkpoint,
                         returncode=returncode,
                         stdout=stdout,
                         stderr=stderr,
-                    ):
-                        return StepResult(
-                            checkpoint["index"],
-                            checkpoint["command"],
-                            checkpoint["returncode"],
-                            checkpoint["stdout"],
-                            checkpoint["stderr"],
-                        )
+                    )
+                ]
+                if len(matches) > 1:
+                    raise ValueError(
+                        "cloud recovery replay is ambiguous; provide the step identity"
+                    )
+                if matches:
+                    checkpoint = matches[0]
+                    return StepResult(
+                        checkpoint["index"],
+                        checkpoint["command"],
+                        checkpoint["returncode"],
+                        checkpoint["stdout"],
+                        checkpoint["stderr"],
+                    )
                 raise ValueError("cloud state has no interrupted step to recover")
             index = state.in_flight["index"]
             command = state.in_flight["command"]
+            if step is not None and step != index:
+                raise ValueError(f"cloud recovery step does not match active step {index}")
+            if step is None and state.checkpoints:
+                raise ValueError(
+                    "cloud state has no interrupted step; recovery step identity is "
+                    "required after an earlier checkpoint"
+                )
             if len(state.checkpoints) != index:
                 raise ValueError(
                     "cloud state has invalid completed checkpoints: "
@@ -349,6 +426,41 @@ def _json_value(value: Any) -> Any:
 def _force_noninteractive_git(child_env: dict[str, str]) -> None:
     """Keep cloud host turns from prompting for unavailable Git credentials."""
     child_env["GIT_TERMINAL_PROMPT"] = "0"
+
+
+def _cloud_child_env(workspace: Path, overrides: Mapping[str, str] | None) -> dict[str, str]:
+    """Build a workspace-local environment for untrusted planned commands."""
+    child_env = {key: value for key, value in os.environ.items() if key in _CLOUD_ENV_ALLOWLIST}
+    if overrides:
+        child_env.update(
+            {key: value for key, value in overrides.items() if key in _CLOUD_ENV_ALLOWLIST}
+        )
+    state_root = workspace / ".ouroboros-cloud"
+    local_dirs = tuple(
+        state_root / name for name in ("home", "cache", "config", "data", "state", "tmp")
+    )
+    for directory in local_dirs:
+        directory.mkdir(exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise RuntimeError(f"cloud child directory must be a regular directory: {directory}")
+    child_env.update(
+        {
+            "HOME": str(state_root / "home"),
+            "XDG_CACHE_HOME": str(state_root / "cache"),
+            "XDG_CONFIG_HOME": str(state_root / "config"),
+            "XDG_DATA_HOME": str(state_root / "data"),
+            "XDG_STATE_HOME": str(state_root / "state"),
+            "TMPDIR": str(state_root / "tmp"),
+            "TEMP": str(state_root / "tmp"),
+            "TMP": str(state_root / "tmp"),
+        }
+    )
+    return build_child_env(
+        base_env=child_env,
+        max_depth=1_000_000,
+        depth_error_factory=RuntimeError,
+        post_build=_force_noninteractive_git,
+    )
 
 
 def _has_evidence(value: object) -> bool:
@@ -522,7 +634,21 @@ def _read_bounded_pipe(stream: Any, output: list[bytes], index: int) -> None:
 def _terminate_host_turn(process: subprocess.Popen[bytes]) -> None:
     try:
         if os.name == "nt":  # pragma: no cover - exercised by the Windows CI job
-            process.kill()
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                env=build_child_env(
+                    base_env={
+                        key: value
+                        for key, value in os.environ.items()
+                        if key in _CLOUD_ENV_ALLOWLIST
+                    },
+                    max_depth=1_000_000,
+                    depth_error_factory=RuntimeError,
+                    post_build=_force_noninteractive_git,
+                ),
+                check=False,
+            )
         else:
             os.killpg(process.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
@@ -532,13 +658,52 @@ def _terminate_host_turn(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _git_untracked_paths(workspace: Path) -> list[str]:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+                ":(exclude).ouroboros-cloud",
+                ":(exclude).ouroboros-cloud/**",
+            ],
+            cwd=workspace,
+            capture_output=True,
+            env=build_child_env(
+                base_env=os.environ,
+                max_depth=1_000_000,
+                depth_error_factory=RuntimeError,
+                post_build=_force_noninteractive_git,
+            ),
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"cannot record cloud untracked baseline: {exc}") from exc
+    if result.returncode != 0:
+        raise ValueError("cannot record cloud untracked baseline")
+    paths: list[str] = []
+    for raw_path in result.stdout.split(b"\0"):
+        if not raw_path:
+            continue
+        try:
+            paths.append(raw_path.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ValueError("cloud untracked paths must be UTF-8") from exc
+    return paths
+
+
 def _checkpoint_errors(state: CloudState) -> list[int]:
     """Reject forged, duplicated, skipped, or plan-mismatched checkpoints."""
     errors: list[int] = []
     if state.in_flight is not None:
         errors.append(state.in_flight["index"])
     if state.next_step != len(state.checkpoints):
-        errors.extend(range(len(state.checkpoints)))
+        errors.append(min(state.next_step, len(state.checkpoints)))
     for position, checkpoint in enumerate(state.checkpoints):
         index = checkpoint.get("index")
         command = checkpoint.get("command")

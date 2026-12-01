@@ -48,6 +48,40 @@ def test_checkpoint_command_obeys_plan_command_ceiling_on_load(tmp_path: Path) -
         driver.store.load()
 
 
+def test_next_rejects_checkpoint_cursor_mismatch_before_side_effect(
+    tmp_path: Path,
+) -> None:
+    driver = CloudDriver(tmp_path)
+    driver.plan(["printf x >> repeated.txt"])
+    state = driver.state
+    state.checkpoints = [
+        {
+            "index": 0,
+            "command": state.plan[0],
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "next_step": 1,
+        }
+    ]
+    state.next_step = 0
+    driver.store.save(state)
+
+    with pytest.raises(ValueError, match="invalid completed checkpoints"):
+        driver.next()
+
+    assert not (tmp_path / "repeated.txt").exists()
+
+
+def test_import_rejects_option_injected_git_base_revision(tmp_path: Path) -> None:
+    driver = CloudDriver(tmp_path)
+    payload = driver.init().to_dict()
+    payload["git_base_revision"] = "--output=/tmp/escaped.patch"
+
+    with pytest.raises(ValueError, match="full object ID"):
+        type(driver.state).from_dict(payload)
+
+
 def test_unicode_evidence_uses_utf8_state_size_math(tmp_path: Path) -> None:
     driver = CloudDriver(tmp_path)
     driver.plan(["true"])
@@ -59,7 +93,17 @@ def test_unicode_evidence_uses_utf8_state_size_math(tmp_path: Path) -> None:
     assert len(driver.store.path.read_bytes()) < 100_000
 
 
-@pytest.mark.parametrize("path", [b"..\\outside.txt", b"C:\\outside.txt", b"\\\\server\\share"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        b"..\\outside.txt",
+        b"C:\\outside.txt",
+        b"\\\\server\\share",
+        b".ouroboros-cloud\\state.json",
+        b"CON",
+        b"foo:bar",
+    ],
+)
 def test_patch_paths_reject_windows_escape_forms(path: bytes) -> None:
     with pytest.raises(ValueError, match="unsafe path"):
         bundle_module._validate_patch_payload(b"diff --git a/" + path + b" b/" + path + b"\n")

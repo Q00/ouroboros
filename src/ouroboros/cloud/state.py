@@ -14,6 +14,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -36,6 +37,7 @@ from ouroboros.cloud.limits import (
 from ouroboros.core.file_lock import file_lock
 
 _SUPPORTED_VERSION = 1
+_GIT_REVISION_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 
 
 class CloudStateLockTimeout(TimeoutError):
@@ -54,6 +56,7 @@ class CloudState:
     seed: str = ""
     git_base_revision: str | None = None
     git_branch: str | None = None
+    git_untracked_paths: list[str] = field(default_factory=list)
     plan: list[str] = field(default_factory=list)
     next_step: int = 0
     evidence: list[dict[str, Any]] = field(default_factory=list)
@@ -61,6 +64,7 @@ class CloudState:
     # A durable intent written before a host command starts. It prevents a
     # disconnect after the command's side effect from silently replaying it.
     active_step: dict[str, Any] | None = None
+    execution_approved: bool = True
     verification_receipts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -166,21 +170,36 @@ class CloudState:
                 raise ValueError("cloud active step and in-flight step must match next_step")
             if active_step.get("command") != plan[active_step_index]:
                 raise ValueError("cloud active step and in-flight command do not match the plan")
+        execution_approved = value.get("execution_approved", True)
+        if not isinstance(execution_approved, bool):
+            raise ValueError("cloud execution approval must be a boolean")
         receipts = _validate_records(
             value.get("verification_receipts", []), "verification receipts"
         )
         if len(receipts) > MAX_RECEIPTS:
             raise ValueError(f"cloud verification receipts must contain at most {MAX_RECEIPTS}")
+        git_base_revision = _optional_string(value.get("git_base_revision"), "git base revision")
+        if git_base_revision is not None and not _GIT_REVISION_RE.fullmatch(git_base_revision):
+            raise ValueError("cloud git base revision must be a full object ID")
+        git_untracked_paths = value.get("git_untracked_paths", [])
+        if not isinstance(git_untracked_paths, list) or not all(
+            isinstance(path, str) and path for path in git_untracked_paths
+        ):
+            raise ValueError("cloud untracked paths must be a list of non-empty strings")
+        for path in git_untracked_paths:
+            _check_text_size(path, MAX_COMMAND_BYTES, "cloud untracked path")
         return cls(
             version=version,
             seed=seed,
-            git_base_revision=_optional_string(value.get("git_base_revision"), "git base revision"),
+            git_base_revision=git_base_revision,
             git_branch=_optional_string(value.get("git_branch"), "git branch"),
+            git_untracked_paths=list(git_untracked_paths),
             plan=plan,
             next_step=next_step,
             evidence=evidence,
             checkpoints=checkpoints,
             active_step=dict(active_step) if active_step is not None else None,
+            execution_approved=execution_approved,
             verification_receipts=receipts,
         )
 
@@ -231,7 +250,7 @@ class CloudStateStore:
         self._ensure_root()
         deadline = None if self.lock_timeout is None else time.monotonic() + self.lock_timeout
         while True:
-            lock = file_lock(self.path, blocking=False)
+            lock = file_lock(self.path, blocking=False, stable_parent_authority=True)
             try:
                 lock.__enter__()
             except OSError as exc:

@@ -92,6 +92,8 @@ ouroboros cloud verify --workspace .
 For Git workspaces it also includes an execution patch tied to the recorded
 base revision. `cloud bundle import` verifies the manifest and refuses to
 apply that patch if local `HEAD` moved or the patch no longer applies.
+Imported plans require `ouroboros cloud approve --workspace <path>` before
+`cloud next` can execute their commands.
 
 ---
 

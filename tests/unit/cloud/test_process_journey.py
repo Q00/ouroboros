@@ -269,6 +269,8 @@ def test_cloud_process_crash_fails_closed_then_recovers_and_imports(
         str(sandbox),
     )
     assert result.returncode == 0, result.stderr
+    result = _run(sandbox, "cloud", "approve", "--workspace", str(sandbox))
+    assert result.returncode == 0, result.stderr
 
     crashed = subprocess.Popen(
         [sys.executable, "-m", "ouroboros", "cloud", "next", "--workspace", str(sandbox)],

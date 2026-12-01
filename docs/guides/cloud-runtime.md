@@ -25,6 +25,7 @@ ooo cloud record-evidence tests passed --workspace .
 ooo cloud verify --workspace .
 ooo cloud bundle-export portable.tar.gz --workspace .
 ooo cloud bundle-import portable.tar.gz --workspace ./restored
+ooo cloud approve --workspace ./restored
 ```
 
 Verification is fail-closed. A valid run has at least one planned step, one
@@ -50,8 +51,10 @@ revision recorded when the run was initialized. The patch includes safe,
 non-ignored regular files created during the cloud run. A sorted SHA-256
 manifest covers every payload, and tar/gzip metadata is normalized so repeated
 exports are byte-for-byte identical. Import validates every member, checksum,
-and the exact generated bootstrap payload before writing; a corrupted or
-tampered checkpoint cannot replace a good one.
+and the exact generated bootstrap payload before writing; a corrupted
+checkpoint cannot replace a good one. The manifest is a checksum rather than
+a cryptographic signature, so imported plans are marked unapproved and
+require `cloud approve` before execution.
 
 When a patch is present, import first checks that local `HEAD` still equals the
 cloud base revision and runs `git apply --check`. If local `main` advanced or

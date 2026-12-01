@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
 from hashlib import sha256
 import io
 import json
@@ -20,6 +22,7 @@ _MAX_MEMBER_SIZE = 2 * 1024 * 1024
 _STATE_NAME = ".ouroboros-cloud/state.json"
 _PATCH_NAME = ".ouroboros-cloud/execution.patch"
 _MANIFEST_NAME = ".ouroboros-cloud/manifest.json"
+_IMPORT_JOURNAL_NAME = ".ouroboros-cloud/import-recovery.json"
 _BOOTSTRAP_NAME = "bootstrap.sh"
 _MAX_MEMBER_COUNT = 4
 
@@ -63,7 +66,9 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
     cloud result to a local ``main`` that moved meanwhile.
     """
     destination = Path(workspace).expanduser().resolve()
+    destination_existed = destination.exists()
     target = destination / ".ouroboros-cloud"
+    target_existed = target.exists()
     if target.is_symlink():
         raise ValueError("cloud import directory must not be a symlink")
     # Decode and authenticate the archive before creating the destination's
@@ -76,57 +81,83 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
     if files[_BOOTSTRAP_NAME] != _bootstrap_payload():
         raise ValueError("cloud bundle bootstrap payload is not trusted")
     patch = files.get(_PATCH_NAME)
+    state.execution_approved = False
+    files[_STATE_NAME] = _json_bytes(state.to_dict())
 
     if destination.exists() and not destination.is_dir():
         raise ValueError("cloud import workspace must be a directory")
     if patch and not destination.exists():
         _check_patch_base(destination, state)
     store = CloudStateStore(destination)
-    with store.lock():
-        # Recheck after acquiring the workspace lock in case another process
-        # created or replaced the target between archive validation and lock.
-        if target.is_symlink():
-            raise ValueError("cloud import directory must not be a symlink")
-        patch_already_applied = False
-        if patch:
-            _check_patch_base(destination, state)
-            try:
-                _check_patch(destination, patch)
-            except ValueError as forward_error:
-                if _check_patch_applied(destination, patch):
-                    patch_already_applied = True
-                else:
-                    raise forward_error
-
-        _validate_import_targets(destination)
-        targets = {
-            target / "state.json": files[_STATE_NAME],
-            destination / "bootstrap.sh": files[_BOOTSTRAP_NAME],
-        }
-        previous = {path: _existing_file(path) for path in targets}
-        patch_applied = False
-        try:
-            if patch and not patch_already_applied:
-                _apply_patch(destination, patch)
-                patch_applied = True
-            target.mkdir(parents=True, exist_ok=True)
-            for path, payload in targets.items():
-                _write_regular_file(path, payload)
-        except BaseException as exc:
-            if patch_applied:
+    try:
+        with store.lock():
+            # Recheck after acquiring the workspace lock in case another process
+            # created or replaced the target between archive validation and lock.
+            if target.is_symlink():
+                raise ValueError("cloud import directory must not be a symlink")
+            _recover_import_journal(destination, target)
+            patch_already_applied = False
+            if patch:
+                _check_patch_base(destination, state)
                 try:
-                    _reverse_patch(destination, patch)
-                except BaseException as rollback_error:
-                    exc.add_note(f"cloud patch rollback failed: {rollback_error}")
+                    _check_patch(destination, patch)
+                except ValueError as forward_error:
+                    if _check_patch_applied(destination, patch):
+                        patch_already_applied = True
+                    else:
+                        raise forward_error
+
+            _validate_import_targets(destination)
+            targets = {
+                target / "state.json": files[_STATE_NAME],
+                destination / "bootstrap.sh": files[_BOOTSTRAP_NAME],
+            }
+            previous = {path: _existing_file(path) for path in targets}
+            patch_applied = False
+            journal_path = destination / _IMPORT_JOURNAL_NAME
             try:
-                for path, payload in previous.items():
-                    _restore_file(path, payload)
-            except BaseException as restore_error:
-                exc.add_note(f"cloud import target rollback failed: {restore_error}")
-            raise
-        # Re-read after the atomic state replacement as a final schema check.
-        store.load()
-        return target / "state.json"
+                if patch and not patch_already_applied:
+                    _write_import_journal(destination, target, patch)
+                    _apply_patch(destination, patch)
+                    patch_applied = True
+                target.mkdir(parents=True, exist_ok=True)
+                for path, payload in targets.items():
+                    _write_regular_file(path, payload)
+            except BaseException as exc:
+                if journal_path.is_file() or journal_path.is_symlink():
+                    try:
+                        _recover_import_journal(destination, target)
+                    except BaseException as rollback_error:
+                        exc.add_note(f"cloud import journal recovery failed: {rollback_error}")
+                elif patch:
+                    patch_needs_rollback = patch_already_applied or patch_applied
+                    if not patch_needs_rollback:
+                        patch_needs_rollback = _check_patch_applied(destination, patch)
+                    if patch_needs_rollback:
+                        try:
+                            _reverse_patch(destination, patch)
+                        except BaseException as rollback_error:
+                            exc.add_note(f"cloud patch rollback failed: {rollback_error}")
+                try:
+                    for path, payload in previous.items():
+                        _restore_file(path, payload)
+                except BaseException as restore_error:
+                    exc.add_note(f"cloud import target rollback failed: {restore_error}")
+                raise
+            # Re-read after the atomic state replacement as a final schema check.
+            store.load()
+            if journal_path.exists():
+                journal_path.unlink()
+                _fsync_directory(journal_path.parent)
+            return target / "state.json"
+    except BaseException:
+        _remove_import_scaffold(
+            destination,
+            target,
+            destination_existed=destination_existed,
+            target_existed=target_existed,
+        )
+        raise
 
 
 def _json_bytes(value: object) -> bytes:
@@ -162,6 +193,7 @@ def _git_patch(workspace: Path, state: CloudState) -> bytes:
                 "diff",
                 "--binary",
                 "--no-ext-diff",
+                "--end-of-options",
                 base,
                 "--",
                 ".",
@@ -181,11 +213,11 @@ def _git_patch(workspace: Path, state: CloudState) -> bytes:
         raise ValueError(f"cannot capture cloud execution patch: {exc}") from exc
     if result.returncode != 0:
         raise ValueError("cannot capture cloud execution patch")
-    untracked = _untracked_patch(workspace)
+    untracked = _untracked_patch(workspace, state.git_untracked_paths)
     return result.stdout + untracked
 
 
-def _untracked_patch(workspace: Path) -> bytes:
+def _untracked_patch(workspace: Path, baseline_paths: list[str]) -> bytes:
     """Encode safe, non-ignored files created by the cloud run as Git patches."""
     try:
         listed = subprocess.run(
@@ -216,11 +248,14 @@ def _untracked_patch(workspace: Path) -> bytes:
         raise ValueError("cannot enumerate cloud execution files")
 
     patches: list[bytes] = []
+    baseline = set(baseline_paths)
     paths = sorted(
         (os.fsdecode(raw) for raw in listed.stdout.split(b"\0") if raw),
         key=lambda path: os.fsencode(path),
     )
     for relative in paths:
+        if relative in baseline:
+            continue
         relative_path = Path(relative)
         if relative_path.is_absolute() or ".." in relative_path.parts:
             raise ValueError("cannot capture an unsafe untracked cloud path")
@@ -485,14 +520,165 @@ def _validate_patch_payload(patch: bytes) -> None:
                     or windows_path.root
                     or ".." in Path(path).parts
                     or ".." in windows_path.parts
+                    or any(":" in part for part in windows_path.parts)
+                    or any(PureWindowsPath(part).is_reserved() for part in windows_path.parts)
                 ):
                     raise ValueError("cloud patch contains an unsafe path")
-                if path == ".ouroboros-cloud" or path.startswith(".ouroboros-cloud/"):
-                    raise ValueError("cloud patch cannot modify its internal state directory")
+                if windows_path.parts and windows_path.parts[0].casefold() == ".ouroboros-cloud":
+                    raise ValueError(
+                        "cloud patch contains an unsafe path in the internal state directory"
+                    )
         if line.startswith(
             (b"old mode ", b"new mode ", b"new file mode ")
         ) and line.rstrip().endswith(b"120000"):
             raise ValueError("cloud patch cannot create or modify symbolic links")
+
+
+def _patch_paths(patch: bytes) -> list[str]:
+    """Return every workspace path that a validated patch may touch."""
+    _validate_patch_payload(patch)
+    path_metadata = (
+        b"diff --git ",
+        b"--- ",
+        b"+++ ",
+        b"rename from ",
+        b"rename to ",
+        b"copy from ",
+        b"copy to ",
+    )
+    paths: list[str] = []
+    for line in patch.splitlines():
+        if not line.startswith(path_metadata):
+            continue
+        metadata = line.split(b" ", 1)[1] if b" " in line else b""
+        for token in _patch_path_tokens(metadata):
+            path = _decode_patch_path(token)
+            if path.startswith(("a/", "b/")):
+                path = path[2:]
+            if path in {"/dev/null", "nul", "NUL"} or path in paths:
+                continue
+            paths.append(path)
+    return paths
+
+
+def _write_import_journal(workspace: Path, target: Path, patch: bytes) -> None:
+    """Persist patch pre-images before a multi-file Git apply begins."""
+    snapshots: list[dict[str, object]] = []
+    created_directories: set[str] = set()
+    for relative in _patch_paths(patch):
+        relative_path = Path(relative)
+        if (
+            relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or relative_path.parts[:1] == (".ouroboros-cloud",)
+        ):
+            raise ValueError("cloud patch contains an unsafe path")
+        candidate = workspace / relative_path
+        if candidate.is_symlink():
+            raise ValueError("cloud patch target must not be a symbolic link")
+        if not candidate.resolve(strict=False).is_relative_to(workspace):
+            raise ValueError("cloud patch target escapes the workspace")
+        if candidate.exists() and not candidate.is_file():
+            raise ValueError("cloud patch target must be a regular file")
+        if candidate.exists():
+            snapshots.append(
+                {
+                    "path": relative,
+                    "exists": True,
+                    "mode": stat.S_IMODE(candidate.stat().st_mode),
+                    "payload": base64.b64encode(candidate.read_bytes()).decode("ascii"),
+                }
+            )
+        else:
+            snapshots.append({"path": relative, "exists": False})
+        parent = candidate.parent
+        while parent != workspace and workspace in parent.parents:
+            if not parent.exists():
+                created_directories.add(str(parent.relative_to(workspace)))
+            parent = parent.parent
+    journal = {
+        "format": 1,
+        "paths": snapshots,
+        "created_directories": sorted(
+            created_directories, key=lambda value: (value.count(os.sep), value), reverse=True
+        ),
+    }
+    _write_regular_file(
+        target / Path(_IMPORT_JOURNAL_NAME).name,
+        _json_bytes(journal),
+        mode=0o600,
+    )
+
+
+def _recover_import_journal(workspace: Path, target: Path) -> None:
+    """Restore a patch pre-image left by an importer that lost its process."""
+    journal_path = target / Path(_IMPORT_JOURNAL_NAME).name
+    if not journal_path.exists() and not journal_path.is_symlink():
+        return
+    if journal_path.is_symlink() or not journal_path.is_file():
+        raise ValueError("cloud import recovery journal must be a regular file")
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("cloud import recovery journal is corrupted") from exc
+    if not isinstance(journal, dict) or journal.get("format") != 1:
+        raise ValueError("unsupported cloud import recovery journal")
+    paths = journal.get("paths")
+    directories = journal.get("created_directories", [])
+    if not isinstance(paths, list) or not isinstance(directories, list):
+        raise ValueError("cloud import recovery journal is corrupted")
+    for record in paths:
+        if not isinstance(record, dict):
+            raise ValueError("cloud import recovery journal is corrupted")
+        relative = record.get("path")
+        if not isinstance(relative, str):
+            raise ValueError("cloud import recovery journal is corrupted")
+        relative_path = Path(relative)
+        if (
+            relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or relative_path.parts[:1] == (".ouroboros-cloud",)
+        ):
+            raise ValueError("cloud import recovery journal contains an unsafe path")
+        path = workspace / relative_path
+        if record.get("exists") is True:
+            payload = record.get("payload")
+            mode = record.get("mode")
+            if not isinstance(payload, str) or not isinstance(mode, int):
+                raise ValueError("cloud import recovery journal is corrupted")
+            try:
+                restored = base64.b64decode(payload, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("cloud import recovery journal is corrupted") from exc
+            _write_regular_file(path, restored, mode=mode)
+        elif record.get("exists") is False:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.exists():
+                raise ValueError("cloud import recovery target is not a regular file")
+        else:
+            raise ValueError("cloud import recovery journal is corrupted")
+    for relative in directories:
+        if not isinstance(relative, str):
+            raise ValueError("cloud import recovery journal is corrupted")
+        relative_path = Path(relative)
+        if (
+            relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or relative_path.parts[:1] == (".ouroboros-cloud",)
+        ):
+            raise ValueError("cloud import recovery journal contains an unsafe path")
+        path = workspace / relative_path
+        if path.is_symlink():
+            raise ValueError("cloud import recovery directory must not be a symbolic link")
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            continue
+    journal_path.unlink()
+    _fsync_directory(journal_path.parent)
 
 
 def _patch_path_tokens(metadata: bytes) -> tuple[bytes, ...]:
@@ -608,6 +794,28 @@ def _restore_file(path: Path, snapshot: tuple[bytes, int] | None) -> None:
     else:
         payload, mode = snapshot
         _write_regular_file(path, payload, mode=mode)
+
+
+def _remove_import_scaffold(
+    destination: Path,
+    target: Path,
+    *,
+    destination_existed: bool,
+    target_existed: bool,
+) -> None:
+    """Remove only directories created by a failed import when they are empty."""
+    if target_existed:
+        return
+    try:
+        (target / "state.json.lock").unlink(missing_ok=True)
+        target.rmdir()
+    except OSError:
+        return
+    if not destination_existed:
+        try:
+            destination.rmdir()
+        except OSError:
+            pass
 
 
 def _validate_import_targets(destination: Path) -> None:
