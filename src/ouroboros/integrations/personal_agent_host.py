@@ -418,8 +418,11 @@ class JsonHostReceiptStore:
     """Atomic JSON store for host receipts that must survive process restarts."""
 
     def __init__(self, directory: str | Path) -> None:
-        self.directory = Path(directory).expanduser().resolve()
+        self.directory = Path(directory).expanduser().absolute()
         self.directory.mkdir(parents=True, exist_ok=True)
+        directory_stat = self.directory.lstat()
+        if stat.S_ISLNK(directory_stat.st_mode) or not stat.S_ISDIR(directory_stat.st_mode):
+            raise HostAdapterError("host receipt directory must be a real directory")
 
     def _path(self, key: str) -> Path:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()

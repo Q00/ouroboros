@@ -713,6 +713,7 @@ async def test_unique_dispatch_stress_releases_idle_lock_entries(tmp_path: Path)
         CommandVMTransport(RecordingCommand()),
         workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
         receipt_store=SinkReceiptStore(),
+        max_queue_size=512,
     )
 
     await asyncio.gather(

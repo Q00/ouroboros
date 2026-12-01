@@ -160,6 +160,7 @@ class VMWorkspaceMapper:
 
     host_root: Path
     vm_root: PurePosixPath
+    _host_identity: tuple[int, int]
 
     def __init__(self, host_root: str | Path, vm_root: str) -> None:
         host_text = _path_text(host_root, "host_root")
@@ -167,14 +168,18 @@ class VMWorkspaceMapper:
         try:
             host = Path(host_text).expanduser().resolve()
             vm = PurePosixPath(vm_text)
+            host_stat = host.stat()
         except (OSError, RuntimeError, ValueError) as exc:
             raise VMPathError("workspace paths must be valid paths") from exc
+        if not stat.S_ISDIR(host_stat.st_mode):
+            raise VMPathError("host_root must be a directory")
         if not vm.is_absolute():
             raise VMPathError("vm_root must be an absolute POSIX path")
         if ".." in vm.parts:
             raise VMPathError("vm_root must not contain parent traversal")
         object.__setattr__(self, "host_root", host)
         object.__setattr__(self, "vm_root", vm)
+        object.__setattr__(self, "_host_identity", (host_stat.st_dev, host_stat.st_ino))
 
     def map_host_path(self, path: str | Path) -> str:
         """Map an approved host path to its VM path, rejecting escapes."""
@@ -275,6 +280,12 @@ class VMWorkspaceMapper:
 
     def _relative_host_path(self, path: Path) -> Path:
         """Return a relative path while verifying case-folded roots by identity."""
+        try:
+            current_root = self.host_root.stat()
+        except OSError as exc:
+            raise ValueError from exc
+        if (current_root.st_dev, current_root.st_ino) != self._host_identity:
+            raise ValueError
         try:
             return path.relative_to(self.host_root)
         except ValueError:
@@ -586,8 +597,11 @@ class JsonVMReceiptStore:
     """Atomic JSON receipt store that survives host process restarts."""
 
     def __init__(self, directory: str | Path) -> None:
-        self.directory = Path(directory).expanduser().resolve()
+        self.directory = Path(directory).expanduser().absolute()
         self.directory.mkdir(parents=True, exist_ok=True)
+        directory_stat = self.directory.lstat()
+        if stat.S_ISLNK(directory_stat.st_mode) or not stat.S_ISDIR(directory_stat.st_mode):
+            raise VMRuntimeError("VM receipt directory must be a real directory")
         self._find_index_by_dispatch: dict[str, set[str]] | None = None
         self._find_index_by_pair: dict[tuple[str, str], set[str]] | None = None
         self._find_index_paths: dict[str, tuple[str, str]] | None = None
@@ -1077,6 +1091,8 @@ class VMPersonalAgentRuntime:
         receipt = self.receipt_store.find(dispatch_id, session_id)
         if receipt is None:
             raise VMRuntimeError(f"no persisted VM receipt for dispatch {dispatch_id}")
+        if len(receipt.artifact_paths) > self.max_artifact_paths:
+            raise VMRuntimeError("persisted VM receipt exceeds the configured artifact path limit")
         approved_host_workspace = self.workspace.map_vm_path(receipt.vm_workspace)
         persisted_request = VMExecutionRequest(
             dispatch_id=receipt.dispatch_id,
@@ -1291,7 +1307,7 @@ class VMPersonalAgentRuntime:
             return self._store_receipt(updated)
 
         try:
-            updated = self._receipt_from_response(receipt, request, raw)
+            updated = await self._receipt_from_response(receipt, request, raw)
         except Exception as exc:  # malformed response evidence belongs in the receipt
             updated = replace(
                 receipt,
@@ -1352,7 +1368,7 @@ class VMPersonalAgentRuntime:
             vm_artifact_paths=vm_artifact_paths,
         )
 
-    def _receipt_from_response(
+    async def _receipt_from_response(
         self,
         receipt: VMExecutionReceipt,
         request: VMExecutionRequest,
@@ -1386,7 +1402,7 @@ class VMPersonalAgentRuntime:
             max_paths=self.max_artifact_paths,
             workspace=self.workspace,
         )
-        artifacts = self.collect_artifacts(artifact_paths)
+        artifacts = await asyncio.to_thread(self.collect_artifacts, artifact_paths)
         stdout, stdout_truncated = _truncate_text(
             _optional_text(payload, "stdout") or _optional_text(payload, "output") or "",
             self.max_output_chars,
