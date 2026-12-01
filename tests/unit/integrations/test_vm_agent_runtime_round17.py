@@ -152,6 +152,20 @@ def test_workspace_mapping_accepts_apfs_normalized_case_variant(
     assert mapper.map_host_path(variant) == "/workspace/payload"
 
 
+def test_workspace_mapping_rejects_root_replacement_before_mapping(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    mapper = VMWorkspaceMapper(workspace, "/workspace")
+
+    original = tmp_path / "original-workspace"
+    workspace.rename(original)
+    workspace.mkdir()
+    (workspace / "result.txt").write_text("replacement", encoding="utf-8")
+
+    with pytest.raises(VMPathError, match="escapes"):
+        mapper.map_host_path(workspace / "result.txt")
+
+
 def test_artifact_hash_rejects_workspace_replacement_before_open(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -406,6 +420,84 @@ async def test_concurrent_runtimes_resume_one_remote_execution(tmp_path: Path) -
 
     assert {receipt.status for receipt in resumed} == {"completed"}
     assert transport.resume_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_execution_releases_admission_capacity(tmp_path: Path) -> None:
+    class BlockingTransport:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def execute(self, _request: Any) -> Any:
+            self.started.set()
+            await self.release.wait()
+            return {"status": "completed", "exit_code": 0}
+
+    transport = BlockingTransport()
+    runtime = VMPersonalAgentRuntime(
+        transport,
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        max_concurrent_executions=1,
+        max_queue_size=1,
+    )
+    first = asyncio.create_task(
+        runtime.execute_command("first", dispatch_id="first", session_id="session")
+    )
+    await transport.started.wait()
+    queued = asyncio.create_task(
+        runtime.execute_command("queued", dispatch_id="queued", session_id="session")
+    )
+    for _ in range(20):
+        if runtime.resource_snapshot.queued_executions == 1:
+            break
+        await asyncio.sleep(0)
+    queued.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+
+    transport.release.set()
+    assert (await first).status == "completed"
+    assert runtime.resource_snapshot.active_executions == 0
+    assert runtime.resource_snapshot.queued_executions == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_persisted_artifact_count_over_runtime_limit(tmp_path: Path) -> None:
+    class ResumeProbe:
+        resume_calls = 0
+
+        async def resume(self, _request: Any, _execution_id: str) -> Any:
+            self.resume_calls += 1
+            return {"status": "completed", "exit_code": 0}
+
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    store.put(
+        VMExecutionReceipt(
+            dispatch_id="artifact-limit",
+            session_id="session",
+            idempotency_key="session:artifact-limit",
+            status="running",
+            command="verify",
+            host_workspace=str(tmp_path),
+            vm_workspace="/workspace",
+            timeout_seconds=30.0,
+            execution_id="remote-artifact-limit",
+            artifact_paths=("one.txt", "two.txt"),
+            started_at="now",
+        )
+    )
+    transport = ResumeProbe()
+    runtime = VMPersonalAgentRuntime(
+        transport,
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+        receipt_store=store,
+        max_artifact_paths=1,
+    )
+
+    with pytest.raises(VMRuntimeError, match="artifact path limit"):
+        await runtime.resume_dispatch("artifact-limit", session_id="session")
+    assert transport.resume_calls == 0
 
 
 def test_host_rejects_non_string_session_identity() -> None:
