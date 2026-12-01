@@ -174,14 +174,39 @@ async def run_command(
     except ValueError as e:
         return CommandResult(return_code=-1, stdout="", stderr=str(e))
     try:
-        process = await asyncio.create_subprocess_exec(
-            *prepared_command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=working_dir,
-            env=env,
-            **_spawn_kwargs(),
+        # Shield process creation so cancellation cannot cancel the spawn after
+        # the OS has created the child but before this coroutine receives its
+        # Process handle. The cancellation path then collects and cleans up the
+        # handle instead of orphaning a child it cannot signal.
+        spawn_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *prepared_command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=working_dir,
+                env=env,
+                **_spawn_kwargs(),
+            )
         )
+        try:
+            process = await asyncio.shield(spawn_task)
+        except asyncio.CancelledError:
+            while not spawn_task.done():
+                try:
+                    await asyncio.shield(spawn_task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if not spawn_task.cancelled() and spawn_task.exception() is None:
+                process = spawn_task.result()
+                reap_task = asyncio.create_task(_kill_and_reap(process))
+                while not reap_task.done():
+                    try:
+                        await asyncio.shield(reap_task)
+                    except asyncio.CancelledError:
+                        continue
+            raise
 
         try:
             stdout, stderr = await asyncio.wait_for(
@@ -204,7 +229,12 @@ async def run_command(
                 executed_command=prepared_command,
             )
         except asyncio.CancelledError:
-            await _kill_and_reap(process)
+            reap_task = asyncio.create_task(_kill_and_reap(process))
+            while not reap_task.done():
+                try:
+                    await asyncio.shield(reap_task)
+                except asyncio.CancelledError:
+                    continue
             raise
     except FileNotFoundError as e:
         return CommandResult(
