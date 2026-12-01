@@ -88,6 +88,24 @@ async def test_append_batch_materializes_one_shot_iterables(
 
 
 @pytest.mark.asyncio
+async def test_append_batch_bounds_one_shot_iterables(event_store: EventStore) -> None:
+    """An unbounded producer cannot consume memory before batch validation."""
+
+    def endless_events():
+        while True:
+            yield BaseEvent(
+                type="runtime.batch.bound-tested",
+                aggregate_type="runtime_test",
+                aggregate_id="bounded-batch",
+            )
+
+    with pytest.raises(PersistenceError, match="at most 10000 events"):
+        await event_store.append_batch(endless_events())
+
+    assert await event_store.replay("runtime_test", "bounded-batch") == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "event",
     [
@@ -219,6 +237,32 @@ async def test_watchdog_cas_fails_closed_on_malformed_existing_row(
 
     stored = await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "corrupt-existing")
     assert [event.id for event in stored] == ["corrupt-watchdog-row"]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_cas_fails_closed_on_multiple_existing_rows(
+    event_store: EventStore,
+) -> None:
+    """A second durable winner cannot be hidden by first-row selection."""
+    first = _cancel_event("multiple-existing", marker="first")
+    second = _cancel_event("multiple-existing", marker="second").model_copy(
+        update={
+            "data": {
+                **_cancel_event("multiple-existing", marker="second").data,
+                "fired_at": "2026-05-22T10:01:30+00:00",
+                "elapsed_seconds": 90,
+            }
+        }
+    )
+    assert event_store._engine is not None
+    async with event_store._engine.begin() as conn:
+        await conn.execute(events_table.insert(), [first.to_db_dict(), second.to_db_dict()])
+
+    with pytest.raises(PersistenceError, match="multiple durable"):
+        await event_store.append_watchdog_cancel_if_absent(_cancel_event("multiple-existing"))
+
+    stored = await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "multiple-existing")
+    assert {event.id for event in stored} == {first.id, second.id}
 
 
 @pytest.mark.asyncio

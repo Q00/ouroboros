@@ -210,6 +210,44 @@ async def test_concurrent_checks_append_only_one_cancel_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_losing_owned_cas_check_does_not_claim_new_decision() -> None:
+    """Only the watchdog that wins the durable CAS reports a new decision."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+
+    class OwnedAppender(_CapturingAppender):
+        async def query_events(self, **kwargs):  # noqa: ANN003
+            return []
+
+        async def append_watchdog_cancel_if_absent_with_status(
+            self,
+            event: BaseEvent,
+        ) -> tuple[BaseEvent, bool]:
+            if self.events:
+                return self.events[0], False
+            self.events.append(event)
+            return event, True
+
+    appender = OwnedAppender()
+    first = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+    second = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=60)),
+    )
+
+    first_result = await first.check(session_id="owned-cas", session_started_at=started)
+    second_result = await second.check(session_id="owned-cas", session_started_at=started)
+
+    assert isinstance(first_result, WatchdogDecision)
+    assert second_result is None
+    assert len(appender.events) == 1
+
+
+@pytest.mark.asyncio
 async def test_checks_for_different_sessions_do_not_share_a_slow_lock() -> None:
     """A blocked durable write for one session leaves other sessions responsive."""
     started = datetime(2026, 5, 22, 10, 0, 0, tzinfo=UTC)
@@ -513,6 +551,118 @@ async def test_conflicting_valid_replay_winners_fail_closed() -> None:
 
     with pytest.raises(ValueError, match="conflicting durable cancellation decisions"):
         await watchdog.check(session_id="conflicting-session", session_started_at=started)
+
+
+@pytest.mark.asyncio
+async def test_replay_rejects_candidates_beyond_validation_bound() -> None:
+    """A conflicting row beyond the replay page cannot be hidden by truncation."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    appender = _CapturingAppender()
+    for _ in range(50):
+        appender.events.append(
+            BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="too-many-candidates",
+                data={
+                    "reason": "wall_clock_exceeded",
+                    "session_started_at": started.isoformat(),
+                    "fired_at": (started + timedelta(seconds=60)).isoformat(),
+                    "elapsed_seconds": 60,
+                    "configured_budget_seconds": 10,
+                },
+            )
+        )
+    appender.events.append(
+        BaseEvent(
+            type=WATCHDOG_CANCEL_EVENT_TYPE,
+            aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+            aggregate_id="too-many-candidates",
+            data={
+                "reason": "wall_clock_exceeded",
+                "session_started_at": started.isoformat(),
+                "fired_at": (started + timedelta(seconds=90)).isoformat(),
+                "elapsed_seconds": 90,
+                "configured_budget_seconds": 10,
+            },
+        )
+    )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=120)),
+    )
+
+    with pytest.raises(ValueError, match="validation bound"):
+        await watchdog.check(session_id="too-many-candidates", session_started_at=started)
+
+
+@pytest.mark.asyncio
+async def test_atomic_winner_can_be_ahead_of_contender_clock() -> None:
+    """A durable CAS winner remains authoritative across runner clock skew."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    fired_at = started + timedelta(seconds=60)
+
+    class WinnerAppender(_CapturingAppender):
+        async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+            return event.model_copy(
+                update={
+                    "data": {
+                        "reason": "wall_clock_exceeded",
+                        "session_started_at": started.isoformat(),
+                        "fired_at": fired_at.isoformat(),
+                        "elapsed_seconds": 60,
+                        "configured_budget_seconds": 10,
+                    }
+                }
+            )
+
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=WinnerAppender(),
+        now=_fixed_now(started + timedelta(seconds=30)),
+    )
+
+    decision = await watchdog.check(session_id="clock-skew-session", session_started_at=started)
+
+    assert decision is not None
+    assert decision.fired_at == fired_at
+    assert decision.elapsed_seconds == 60
+
+
+@pytest.mark.asyncio
+async def test_replay_normalizes_equivalent_timestamp_offsets() -> None:
+    """Equivalent UTC timestamps do not create a false replay conflict."""
+    started = datetime(2026, 5, 22, 10, 0, tzinfo=UTC)
+    appender = _CapturingAppender()
+    for session_started_at, fired_at in (
+        (started.isoformat(), "2026-05-22T10:01:00+00:00"),
+        ("2026-05-22T12:00:00+02:00", "2026-05-22T12:01:00+02:00"),
+    ):
+        appender.events.append(
+            BaseEvent(
+                type=WATCHDOG_CANCEL_EVENT_TYPE,
+                aggregate_type=WATCHDOG_AGGREGATE_TYPE,
+                aggregate_id="equivalent-offsets",
+                data={
+                    "reason": "wall_clock_exceeded",
+                    "session_started_at": session_started_at,
+                    "fired_at": fired_at,
+                    "elapsed_seconds": 60,
+                    "configured_budget_seconds": 10,
+                },
+            )
+        )
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=10),
+        event_appender=appender,
+        now=_fixed_now(started + timedelta(seconds=120)),
+    )
+
+    decision = await watchdog.check(session_id="equivalent-offsets", session_started_at=started)
+
+    assert decision is not None
+    assert decision.fired_at == started + timedelta(seconds=60)
 
 
 @pytest.mark.asyncio

@@ -127,6 +127,15 @@ def _validate_watchdog_event(event: object, *, operation: str) -> BaseEvent:
 
 async def append_watchdog_cancel_if_absent(store: Any, event: BaseEvent) -> BaseEvent:
     """Append one watchdog cancellation and return the durable winner."""
+    winner, _inserted = await append_watchdog_cancel_if_absent_with_status(store, event)
+    return winner
+
+
+async def append_watchdog_cancel_if_absent_with_status(
+    store: Any,
+    event: BaseEvent,
+) -> tuple[BaseEvent, bool]:
+    """Append one watchdog cancellation and report whether this call won."""
     event = _validate_watchdog_event(event, operation="append_watchdog_cancel_if_absent")
     return await _run_to_settlement(
         _append_unfenced(store, event),
@@ -136,7 +145,7 @@ async def append_watchdog_cancel_if_absent(store: Any, event: BaseEvent) -> Base
     )
 
 
-async def _append_unfenced(store: Any, event: BaseEvent) -> BaseEvent:
+async def _append_unfenced(store: Any, event: BaseEvent) -> tuple[BaseEvent, bool]:
     """Serialize the replay check and insert in one SQLite transaction."""
     if store._engine is None:
         raise PersistenceError(
@@ -156,25 +165,45 @@ async def _append_unfenced(store: Any, event: BaseEvent) -> BaseEvent:
                             events_table.c.event_type == event.type,
                         )
                         .order_by(events_table.c.timestamp.asc(), events_table.c.id.asc())
-                        .limit(1)
+                        # One row is the normal state. Fetch one extra row so
+                        # a corrupted database cannot hide a second winner
+                        # behind the deterministic first-row selection.
+                        .limit(2)
                     )
                     existing = await conn.execute(query)
-                    row = existing.mappings().first()
-                    if row is not None:
-                        winner = BaseEvent.from_db_row(dict(row))
-                        _validate_watchdog_event(
-                            winner,
-                            operation="append_watchdog_cancel_if_absent.replay",
-                        )
+                    rows = existing.mappings().all()
+                    if rows:
+                        winners = [BaseEvent.from_db_row(dict(row)) for row in rows]
+                        for winner in winners:
+                            _validate_watchdog_event(
+                                winner,
+                                operation="append_watchdog_cancel_if_absent.replay",
+                            )
+                        if len(winners) > 1:
+                            raise PersistenceError(
+                                "Conditional watchdog append found multiple durable "
+                                "cancellation events for one session.",
+                                operation="append_watchdog_cancel_if_absent.replay",
+                                details={"aggregate_id": event.aggregate_id},
+                            )
                         await conn.rollback()
-                        return winner
+                        return winners[0], False
 
                     await _insert_event(conn, event, store._picker_projection_ready)
                     await conn.commit()
-                    return event
+                    return event, True
                 except BaseException:
                     if conn.in_transaction():
-                        await conn.rollback()
+                        try:
+                            await conn.rollback()
+                        except BaseException as cleanup_error:
+                            # Preserve the operation or cancellation that
+                            # caused the rollback. The cleanup failure is
+                            # recorded for diagnosis without replacing it.
+                            logger.warning(
+                                "event_store.append_watchdog_cancel.rollback_failed",
+                                exc_info=cleanup_error,
+                            )
                     raise
         except PersistenceError:
             raise

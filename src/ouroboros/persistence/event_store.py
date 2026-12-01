@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from ouroboros.core.errors import PersistenceError
 from ouroboros.events.base import BaseEvent
+from ouroboros.persistence.append_batch_input import materialize_append_batch
 from ouroboros.persistence.backend_contract import require_sqlite_event_store_url
 from ouroboros.persistence.picker_projection_updates import (
     insert_event_with_picker_projection as _insert_event,
@@ -57,6 +58,7 @@ from ouroboros.persistence.sqlite_memory import (
 )
 from ouroboros.persistence.watchdog import (
     append_watchdog_cancel_if_absent,
+    append_watchdog_cancel_if_absent_with_status,
 )
 from ouroboros.persistence.write_lifecycle import run_with_write_lifecycle
 from ouroboros.persistence.write_settlement import (
@@ -116,7 +118,6 @@ _SESSION_TERMINAL_EVENT_TYPES = frozenset(
     }
 )
 _WATCHDOG_CANCEL_EVENT_TYPE = "runtime.watchdog.cancel"
-
 _AC_ACCEPTANCE_FINALIZED_EVENT_TYPE = "execution.ac.acceptance_finalized"
 _ACCEPTANCE_ROOT_INDICES_KEY = "acceptance_root_indices"
 _AC_ACCEPTANCE_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -840,6 +841,13 @@ class EventStore:
                 operation="append_watchdog_cancel_if_absent",
             )
         return await append_watchdog_cancel_if_absent(self, event)
+
+    async def append_watchdog_cancel_if_absent_with_status(
+        self, event: BaseEvent
+    ) -> tuple[BaseEvent, bool]:
+        if not isinstance(event, BaseEvent):
+            self._raise_invalid_append_input(event, operation="append_watchdog_cancel_if_absent")
+        return await append_watchdog_cancel_if_absent_with_status(self, event)
 
     async def append_durable(self, event: BaseEvent, *, timeout: float) -> None:
         """Append one ordinary event within a cancellation-atomic deadline.
@@ -1614,16 +1622,7 @@ class EventStore:
                 "append_batch requires an iterable of BaseEvent instances.",
                 operation="append_batch",
             )
-        try:
-            # Validate and insert the same snapshot.  Reusing a caller-provided
-            # one-shot iterable after validation would otherwise silently append
-            # zero events after the validation pass consumed it.
-            events = list(events)
-        except TypeError as exc:
-            raise PersistenceError(
-                "append_batch requires an iterable of BaseEvent instances.",
-                operation="append_batch",
-            ) from exc
+        events = materialize_append_batch(events)
 
         if not events:
             return  # Nothing to do

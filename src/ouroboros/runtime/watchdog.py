@@ -65,6 +65,7 @@ WATCHDOG_STOP_REASON_CODE: str = "watchdog_wall_clock_exceeded"
 cancel event is observed."""
 
 _SESSION_STARTED_EVENT_TYPE = "orchestrator.session.started"
+_MAX_REPLAY_CANDIDATES = 50
 
 
 @runtime_checkable
@@ -84,6 +85,16 @@ class _AtomicWatchdogEventAppender(Protocol):
     """Optional durable compare-and-set hook for watchdog cancellation."""
 
     async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent: ...
+
+
+@runtime_checkable
+class _OwnedAtomicWatchdogEventAppender(Protocol):
+    """Optional CAS hook that reports whether this caller inserted the row."""
+
+    async def append_watchdog_cancel_if_absent_with_status(
+        self,
+        event: BaseEvent,
+    ) -> tuple[BaseEvent, bool]: ...
 
 
 @runtime_checkable
@@ -269,13 +280,15 @@ class Watchdog:
                 "configured_budget_seconds": budget,
             },
         )
-        if isinstance(self._appender, _AtomicWatchdogEventAppender):
-            persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
+        if isinstance(self._appender, _OwnedAtomicWatchdogEventAppender):
+            (
+                persisted_event,
+                inserted,
+            ) = await self._appender.append_watchdog_cancel_if_absent_with_status(event)
             if not _is_valid_cancel_event(
                 persisted_event,
                 session_id=session_id,
                 session_started_at=session_started_at,
-                now=now,
             ):
                 raise ValueError("Watchdog atomic appender returned an invalid cancellation event")
             decision = self._decision_from_event(
@@ -285,6 +298,25 @@ class Watchdog:
                 elapsed_seconds_default=elapsed_seconds,
                 budget_default=budget,
             )
+            self._fired_sessions.add(session_id)
+            return decision if inserted else None
+        if isinstance(self._appender, _AtomicWatchdogEventAppender):
+            persisted_event = await self._appender.append_watchdog_cancel_if_absent(event)
+            if not _is_valid_cancel_event(
+                persisted_event,
+                session_id=session_id,
+                session_started_at=session_started_at,
+            ):
+                raise ValueError("Watchdog atomic appender returned an invalid cancellation event")
+            decision = self._decision_from_event(
+                persisted_event,
+                session_id=session_id,
+                fired_at_default=now,
+                elapsed_seconds_default=elapsed_seconds,
+                budget_default=budget,
+            )
+            self._fired_sessions.add(session_id)
+            return decision
         else:
             await self._appender.append(event)
         self._fired_sessions.add(session_id)
@@ -387,8 +419,13 @@ class Watchdog:
             existing = await self._appender.query_events(
                 aggregate_id=session_id,
                 event_type=WATCHDOG_CANCEL_EVENT_TYPE,
-                limit=50,
+                limit=_MAX_REPLAY_CANDIDATES + 1,
             )
+            if len(existing) > _MAX_REPLAY_CANDIDATES:
+                raise ValueError(
+                    "Watchdog replay returned more durable cancellation candidates "
+                    "than the validation bound"
+                )
             valid_events: list[BaseEvent] = []
             for event in existing:
                 if not _is_valid_cancel_event(
@@ -401,21 +438,9 @@ class Watchdog:
                 valid_events.append(event)
             if valid_events:
                 first = valid_events[0]
-                first_metadata = (
-                    first.data["session_started_at"],
-                    first.data["fired_at"],
-                    first.data["elapsed_seconds"],
-                    first.data["configured_budget_seconds"],
-                )
+                first_metadata = _cancel_event_metadata(first)
                 if any(
-                    (
-                        event.data["session_started_at"],
-                        event.data["fired_at"],
-                        event.data["elapsed_seconds"],
-                        event.data["configured_budget_seconds"],
-                    )
-                    != first_metadata
-                    for event in valid_events[1:]
+                    _cancel_event_metadata(event) != first_metadata for event in valid_events[1:]
                 ):
                     raise ValueError(
                         "Watchdog replay found conflicting durable cancellation decisions"
@@ -490,6 +515,24 @@ def _is_valid_cancel_event_data(data: object) -> bool:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return False
     return True
+
+
+def _cancel_event_metadata(event: BaseEvent) -> tuple[datetime, datetime, int, int]:
+    """Return canonical replay metadata after validation has succeeded."""
+    started_at = _coerce_datetime(event.data["session_started_at"])
+    fired_at = _coerce_datetime(event.data["fired_at"])
+    elapsed_seconds = event.data["elapsed_seconds"]
+    configured_budget = event.data["configured_budget_seconds"]
+    if (
+        started_at is None
+        or fired_at is None
+        or isinstance(elapsed_seconds, bool)
+        or not isinstance(elapsed_seconds, int)
+        or isinstance(configured_budget, bool)
+        or not isinstance(configured_budget, int)
+    ):
+        raise ValueError("Watchdog replay metadata became invalid after validation")
+    return started_at, fired_at, elapsed_seconds, configured_budget
 
 
 def _is_valid_cancel_event(
