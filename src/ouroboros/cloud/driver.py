@@ -599,14 +599,17 @@ def _run_host_turn(
         # exits. Kill the process group before waiting so a host turn cannot
         # outlive the command's own deadline while draining its output.
         _terminate_host_turn(process)
+    # A detached descendant can keep a pipe open after the process group has
+    # exited. Keep the normal drain window short so cleanup cannot outlive a
+    # host turn just because that descendant ignores the group termination.
     for reader in readers:
-        reader.join(timeout=1.0)
+        reader.join(timeout=0.05)
     if any(reader.is_alive() for reader in readers):
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 stream.close()
         for reader in readers:
-            reader.join(timeout=0.1)
+            reader.join(timeout=0.05)
     return process.returncode, output[0], output[1], timed_out
 
 
