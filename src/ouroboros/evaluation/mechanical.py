@@ -191,13 +191,21 @@ async def run_command(
         try:
             process = await asyncio.shield(spawn_task)
         except asyncio.CancelledError:
-            try:
-                process = await asyncio.shield(spawn_task)
-            except BaseException:
-                # Preserve caller cancellation when the shielded spawn itself
-                # fails while the cancellation is being delivered.
-                raise asyncio.CancelledError from None
-            await _kill_and_reap(process)
+            while not spawn_task.done():
+                try:
+                    await asyncio.shield(spawn_task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if not spawn_task.cancelled() and spawn_task.exception() is None:
+                process = spawn_task.result()
+                reap_task = asyncio.create_task(_kill_and_reap(process))
+                while not reap_task.done():
+                    try:
+                        await asyncio.shield(reap_task)
+                    except asyncio.CancelledError:
+                        continue
             raise
 
         try:
@@ -221,7 +229,12 @@ async def run_command(
                 executed_command=prepared_command,
             )
         except asyncio.CancelledError:
-            await _kill_and_reap(process)
+            reap_task = asyncio.create_task(_kill_and_reap(process))
+            while not reap_task.done():
+                try:
+                    await asyncio.shield(reap_task)
+                except asyncio.CancelledError:
+                    continue
             raise
     except FileNotFoundError as e:
         return CommandResult(

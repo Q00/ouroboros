@@ -1422,3 +1422,43 @@ async def test_json_transport_coverage_evidence(
     assert coverage.executed is approved
     if not approved:
         assert coverage.details["coverage_unparsed"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_command_repeated_cancellation_during_spawn_still_kills_and_reaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated cancellations while awaiting a shielded spawn must still reap the child."""
+    spawn_started = asyncio.Event()
+    release_spawn = asyncio.Event()
+    reaped: list[int] = []
+
+    class _FakeProcess:
+        pid = 424242
+        returncode: int | None = None
+
+    fake_proc = _FakeProcess()
+
+    async def _slow_spawn(*args: object, **kwargs: object) -> _FakeProcess:
+        spawn_started.set()
+        await release_spawn.wait()
+        return fake_proc
+
+    async def _fake_kill_and_reap(proc: _FakeProcess) -> None:
+        reaped.append(proc.pid)
+        proc.returncode = -9
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _slow_spawn)
+    monkeypatch.setattr("ouroboros.evaluation.mechanical._kill_and_reap", _fake_kill_and_reap)
+
+    task = asyncio.create_task(run_command(("echo", "hi"), 5))
+    await spawn_started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release_spawn.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert reaped == [424242]
