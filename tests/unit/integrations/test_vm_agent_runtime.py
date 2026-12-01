@@ -805,6 +805,58 @@ async def test_raw_receipt_budget_bounds_large_scalar_and_binary_values(tmp_path
     assert len(json.dumps(receipt.raw, ensure_ascii=False).encode("utf-8")) <= 256 * 1024
 
 
+@pytest.mark.asyncio
+async def test_raw_receipt_budget_handles_a_giant_provider_string(tmp_path: Path) -> None:
+    class GiantMetadataTransport:
+        async def execute(self, _request: Any) -> dict[str, Any]:
+            return {
+                "status": "completed",
+                "exit_code": 0,
+                "metadata": {"debug": "x" * (2 * 1024 * 1024)},
+            }
+
+    runtime = VMPersonalAgentRuntime(
+        GiantMetadataTransport(),
+        workspace=VMWorkspaceMapper(tmp_path, "/workspace"),
+    )
+
+    receipt = await runtime.execute_command("verify", dispatch_id="giant-raw", session_id="s")
+
+    metadata = receipt.raw["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["debug"].endswith("...[raw payload truncated]")
+    assert len(json.dumps(receipt.raw, ensure_ascii=False).encode("utf-8")) <= 256 * 1024
+
+
+def test_reloaded_receipt_raw_payload_is_bounded_before_exposure(tmp_path: Path) -> None:
+    store = JsonVMReceiptStore(tmp_path / "receipts")
+    receipt = VMExecutionReceipt(
+        dispatch_id="raw-reload",
+        session_id="session",
+        idempotency_key="session:raw-reload",
+        status="completed",
+        command="verify",
+        host_workspace=str(tmp_path),
+        vm_workspace="/workspace",
+        timeout_seconds=30.0,
+        started_at="now",
+        finished_at="later",
+    )
+    store.put(receipt)
+    path = store._path(receipt.idempotency_key)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["raw"] = {"metadata": {"debug": "x" * (512 * 1024)}}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    reloaded = store.get(receipt.idempotency_key)
+
+    assert reloaded is not None
+    metadata = reloaded.raw["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata["debug"].endswith("...[raw payload truncated]")
+    assert len(json.dumps(reloaded.raw).encode("utf-8")) <= 256 * 1024
+
+
 def test_json_receipt_store_rejects_an_oversized_receipt_file(tmp_path: Path) -> None:
     store = JsonVMReceiptStore(tmp_path / "receipts")
     store._path("oversized").write_bytes(b"{" + b"x" * (2 * 1024 * 1024) + b"}")

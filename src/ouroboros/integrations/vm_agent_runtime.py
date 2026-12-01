@@ -501,6 +501,9 @@ class VMExecutionReceipt:
         raw_payload = value.get("raw", {})
         if not isinstance(raw_payload, Mapping):
             raise ValueError("raw receipt payload must be an object")
+        bounded_raw = _bounded_json_value(raw_payload, _MAX_RAW_RECEIPT_CHARS)
+        if not isinstance(bounded_raw, Mapping):
+            bounded_raw = {"value": _RAW_PAYLOAD_TRUNCATION_MARKER}
         status = _receipt_text(value.get("status"), "status")
         if status not in _RECEIPT_STATUSES:
             raise ValueError(f"receipt status is unsupported: {status!r}")
@@ -535,7 +538,7 @@ class VMExecutionReceipt:
             ),
             started_at=_receipt_text(value.get("started_at", ""), "started_at", allow_empty=True),
             finished_at=_receipt_optional_text(value.get("finished_at"), "finished_at"),
-            raw=dict(raw_payload),
+            raw=dict(bounded_raw),
         )
 
 
@@ -1934,7 +1937,7 @@ def _bounded_json_value(
             return _RAW_PAYLOAD_TRUNCATION_MARKER
         return result
     if isinstance(value, str):
-        if _json_size(value) <= budget:
+        if len(value) <= budget and _json_size(value) <= budget:
             return value
         return _truncate_json_string(value, budget)
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > budget * 3:
@@ -1957,7 +1960,7 @@ def _truncate_json_string(value: str, budget: int) -> str:
     if _json_size(marker) > budget:
         return ""
     low = 0
-    high = len(value)
+    high = min(len(value), budget)
     while low < high:
         midpoint = (low + high + 1) // 2
         if _json_size(value[:midpoint] + marker) <= budget:
