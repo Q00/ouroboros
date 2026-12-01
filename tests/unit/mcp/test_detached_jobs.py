@@ -277,6 +277,29 @@ def test_detached_jobs_dir_rejects_symlinked_state_directory(
         detached_jobs.detached_jobs_dir()
 
 
+def test_detached_jobs_dir_rejects_symlinked_state_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    redirected = tmp_path / "redirected"
+    redirected.mkdir()
+    (home / ".ouroboros").symlink_to(redirected, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+    with pytest.raises(RuntimeError, match="state root must not be a symlink"):
+        detached_jobs.detached_jobs_dir()
+
+
+def test_read_status_ignores_symlinked_status_artifact(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text('{"state": "rejected"}', encoding="utf-8")
+    link = tmp_path / "job.status.json"
+    link.symlink_to(target)
+
+    assert detached_jobs.read_status(link) is None
+
+
 def test_request_preserves_optional_project_dir_and_legacy_requests(tmp_path: Path) -> None:
     payload = {
         "job_id": "job_token_test",

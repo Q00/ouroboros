@@ -39,6 +39,16 @@ from ouroboros.mcp import detached_worker
 from ouroboros.mcp.detached_jobs import status_path_for
 
 
+def test_load_request_rejects_symlink_without_reading_target(tmp_path: Path) -> None:
+    target = tmp_path / "secret.json"
+    target.write_text('{"job_id": "forged"}', encoding="utf-8")
+    link = tmp_path / "request.json"
+    link.symlink_to(target)
+
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        detached_worker._load_request(link)
+
+
 class TestFlushWiring:
     """main() must call _flush_telemetry_before_exit() on every exit path."""
 

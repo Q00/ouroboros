@@ -147,10 +147,14 @@ def _optional_string(value: object) -> str | None:
 
 def detached_jobs_dir() -> Path:
     """Return the private request/status directory, creating it if needed."""
-    path = Path.home() / ".ouroboros" / _STATE_DIR_NAME
+    root = Path.home() / ".ouroboros"
+    if root.is_symlink():
+        raise RuntimeError("Detached job state root must not be a symlink")
+    path = root / _STATE_DIR_NAME
     if path.is_symlink():
         raise RuntimeError("Detached job state directory must not be a symlink")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.mkdir(exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
         path.chmod(0o700)
     return path
@@ -226,6 +230,8 @@ def write_private_json(path: Path, payload: dict[str, Any], *, exclusive: bool) 
 
 
 def read_status(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink():
+        return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
