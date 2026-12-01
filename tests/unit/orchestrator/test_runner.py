@@ -704,6 +704,7 @@ class TestOrchestratorRunner:
         store.append = AsyncMock()
         store.replay = AsyncMock(return_value=[])
         store.query_execution_related_events = AsyncMock(return_value=[])
+        store.query_events = AsyncMock(return_value=[])
         return store
 
     @pytest.fixture
@@ -933,6 +934,17 @@ class TestOrchestratorRunner:
         """Test successful seed execution."""
 
         async def mock_execute(*args: Any, **kwargs: Any) -> AsyncIterator[AgentMessage]:
+            prompt = str(kwargs.get("prompt", args[0] if args else ""))
+            if "Whole Product Integration Contract" in prompt:
+                yield AgentMessage(
+                    type="result",
+                    content=(
+                        '{"review_summary":"cohesive","fixes_applied":[],'
+                        '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                    ),
+                    data={"subtype": "success"},
+                )
+                return
             yield AgentMessage(type="assistant", content="Working...")
             yield AgentMessage(type="tool", content="Reading", tool_name="Read")
             yield AgentMessage(
@@ -963,7 +975,7 @@ class TestOrchestratorRunner:
                 result = await runner.execute_seed(sample_seed)
 
         assert result.is_ok
-        assert result.value.success is True
+        assert result.value.success is True, repr(result.value)
         # Parallel executor: 3 ACs × 3 messages each = 9 total
         assert result.value.messages_processed == 9
 

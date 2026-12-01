@@ -5,9 +5,13 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from ouroboros.core.seed import Seed
 from ouroboros.core.seed_contract import SeedContract
+
+if TYPE_CHECKING:
+    from ouroboros.orchestrator.recoverable_failure import UsageLimitPauseConsequence
 
 _MAX_CONTRACT_CHARS = 32_000
 _MAX_ITEM_CHARS = 4_000
@@ -58,16 +62,22 @@ class IntegrationOwnershipResult:
     issues: tuple[str, ...] = ()
     repairs: tuple[str, ...] = ()
     error: str | None = None
+    recoverable_quota_pause: UsageLimitPauseConsequence | None = None
+    recoverable_coordinator_pause: object | None = None
 
     @property
     def passed(self) -> bool:
         """Whether the whole-product boundary accepted the assembled run."""
 
-        return self.status in {
-            IntegrationOwnershipStatus.BYPASSED,
-            IntegrationOwnershipStatus.COHESIVE,
-            IntegrationOwnershipStatus.REPAIRED,
-        }
+        return (
+            self.status
+            in {
+                IntegrationOwnershipStatus.BYPASSED,
+                IntegrationOwnershipStatus.COHESIVE,
+                IntegrationOwnershipStatus.REPAIRED,
+            }
+            and self.recoverable_coordinator_pause is None
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +88,7 @@ class IntegrationReview:
     issues: tuple[str, ...] = ()
     repairs: tuple[str, ...] = ()
     error: str | None = None
+    recoverable_quota_pause: UsageLimitPauseConsequence | None = None
 
 
 IntegrationReviewRunner = Callable[
@@ -142,6 +153,7 @@ async def run_integration_ownership_pass(
             issues=tuple(_bounded_items(reviewed.issues)),
             repairs=tuple(_bounded_items(reviewed.repairs)),
             error=_truncate(reviewed.error or "integration review failed", _MAX_ITEM_CHARS),
+            recoverable_quota_pause=reviewed.recoverable_quota_pause,
         )
     return IntegrationOwnershipResult(
         status=reviewed.status,
@@ -149,6 +161,7 @@ async def run_integration_ownership_pass(
         issues=tuple(_bounded_items(reviewed.issues)),
         repairs=tuple(_bounded_items(reviewed.repairs)),
         error=reviewed.error,
+        recoverable_quota_pause=reviewed.recoverable_quota_pause,
     )
 
 

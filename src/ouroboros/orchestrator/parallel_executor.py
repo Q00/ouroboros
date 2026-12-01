@@ -4947,31 +4947,37 @@ class ParallelACExecutor:
                         error=str(exc),
                     )
 
-        all_results = await self._settle_verify_gate_results(
-            seed=seed,
-            results=all_results,
-            session_id=session_id,
-            execution_id=execution_id,
-        )
-        settled_by_index = {result.ac_index: result for result in all_results}
-        stage_results = [
-            replace(
-                stage,
-                results=tuple(
-                    settled_by_index.get(result.ac_index, result) for result in stage.results
-                ),
-            )
-            for stage in stage_results
-        ]
-
         sorted_results = sorted(all_results, key=lambda r: r.ac_index)
-        from ouroboros.execution.integration_review import run_parallel_integration_ownership_pass
+        from ouroboros.execution import integration_review
 
         guard = lambda: _invoke_execution_authority_guard(self)  # noqa: E731
         paused = bool(recoverable_route_pause or recoverable_coordinator_pause)
-        integration_ownership = await run_parallel_integration_ownership_pass(
-            self, seed, sorted_results, execution_id, stage_results, guard, paused=paused
+        integration_ownership = await integration_review.run_parallel_integration_ownership_pass(
+            self,
+            seed,
+            sorted_results,
+            execution_id,
+            stage_results,
+            guard,
+            paused=paused,
+            session_id=session_id,
+            existing_coordinator_pause=recoverable_coordinator_pause,
+            resettle_after_repair=False,
         )
+        if integration_ownership is not None:
+            integration_pause = integration_ownership.recoverable_coordinator_pause
+            if isinstance(integration_pause, CoordinatorQuotaPause):
+                recoverable_coordinator_pause = integration_pause
+
+        all_results, stage_results = await integration_review.resettle_after_integration_repair(
+            self,
+            seed=seed,
+            results=sorted_results,
+            stage_results=stage_results,
+            session_id=session_id,
+            execution_id=execution_id,
+        )
+        sorted_results = sorted(all_results, key=lambda r: r.ac_index)
         total_duration = (datetime.now(UTC) - start_time).total_seconds()
         success_count = sum(
             1

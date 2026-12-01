@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections import defaultdict
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
+import json
 import os
+import re
 from typing import Any
 
 import anyio
 
 from ouroboros.execution.integration_ownership import (
     IntegrationContract,
+    IntegrationOwnershipResult,
     IntegrationOwnershipStatus,
     IntegrationReview,
     run_integration_ownership_pass,
@@ -18,10 +24,17 @@ from ouroboros.execution.integration_ownership import (
 from ouroboros.orchestrator import adaptive_concurrency, provider_effect_scope
 from ouroboros.orchestrator.coordinator import CoordinatorReview, FileConflict
 from ouroboros.orchestrator.level_context import extract_level_context
-from ouroboros.orchestrator.parallel_executor_models import ACExecutionResult
+from ouroboros.orchestrator.parallel_executor_models import (
+    ACExecutionResult,
+    CoordinatorQuotaPause,
+    ParallelExecutionStageResult,
+)
 
 CoordinatorReviewRunner = Callable[..., Awaitable[CoordinatorReview]]
 AuthorityGuard = Callable[[], None]
+_REQUIRED_REVIEW_FIELDS = frozenset(
+    {"review_summary", "fixes_applied", "warnings_for_next_level", "conflicts_resolved"}
+)
 
 
 async def run_parallel_integration_ownership_pass(
@@ -29,28 +42,235 @@ async def run_parallel_integration_ownership_pass(
     seed: object,
     results: list[ACExecutionResult],
     execution_id: str,
-    stage_results: list[object],
+    stage_results: list[ParallelExecutionStageResult],
     authority_guard: AuthorityGuard,
     *,
     paused: bool = False,
-) -> object:
+    session_id: str = "",
+    existing_coordinator_pause: object | None = None,
+    resettle_after_repair: bool = True,
+) -> IntegrationOwnershipResult | None:
     """Run the execution-owned integration pass with coordinator context."""
 
     if paused or not getattr(executor, "_enable_integration_ownership", False):
         return None
-    return await run_integration_ownership_pass(
+
+    if existing_coordinator_pause is not None:
+        return IntegrationOwnershipResult(
+            status=IntegrationOwnershipStatus.FAILED,
+            slice_count=len(results),
+            error="integration review deferred until the coordinator pause is consumed",
+            recoverable_coordinator_pause=existing_coordinator_pause,
+        )
+    conflicts = _detect_unreviewed_integration_conflicts(results, stage_results)
+    integration_level = len(stage_results) + 1
+    review_conflicts = conflicts or (
+        FileConflict(
+            file_path="(assembled product)",
+            ac_indices=tuple(result.ac_index for result in results),
+        ),
+    )
+    replayed = False
+
+    async def coordinator_review(**kwargs: object) -> CoordinatorReview:
+        nonlocal replayed
+        restored = await executor._restore_completed_coordinator_review(
+            execution_id=execution_id,
+            session_id=session_id,
+            level=integration_level,
+            conflicts=list(review_conflicts),
+        )
+        if restored is not None:
+            replayed = True
+            return restored
+
+        await executor._emit_coordinator_started(
+            execution_id,
+            session_id,
+            integration_level,
+            list(review_conflicts),
+        )
+        review = await executor._authority_coordinator_review(**kwargs)
+        review = review.with_recoverable_quota_state(
+            now=datetime.now(UTC),
+            default_pause_seconds=executor._usage_limit_pause_seconds,
+        )
+        await executor._emit_coordinator_runtime_events(execution_id, session_id, review)
+        await executor._emit_coordinator_completed(execution_id, session_id, review)
+        return review
+
+    ownership = await run_integration_ownership_pass(
         seed=seed,
         results=results,
         review=partial(
             review_integration_contract,
             execution_id=execution_id,
-            level_number=len(stage_results),
+            level_number=integration_level,
             workspace_root=executor._task_cwd or executor._adapter.working_directory,
             adaptive_controller=executor._adaptive_concurrency,
-            coordinator_review=executor._authority_coordinator_review,
+            coordinator_review=coordinator_review,
             authority_guard=authority_guard,
+            conflicts=review_conflicts,
         ),
     )
+    if ownership.recoverable_quota_pause is not None:
+        ownership = replace(
+            ownership,
+            recoverable_coordinator_pause=CoordinatorQuotaPause(
+                execution_id=execution_id,
+                session_id=session_id,
+                level_number=integration_level,
+                coordinator_aggregate_id=executor._coordinator_aggregate_id(
+                    execution_id, integration_level
+                ),
+                consequence=ownership.recoverable_quota_pause,
+            ),
+        )
+    if resettle_after_repair and (
+        ownership.status is IntegrationOwnershipStatus.REPAIRED
+        or ownership.recoverable_quota_pause is not None
+        or replayed
+    ):
+        try:
+            settled_results, settled_stages = await resettle_after_integration_repair(
+                executor,
+                seed=seed,
+                results=results,
+                stage_results=stage_results,
+                session_id=session_id,
+                execution_id=execution_id,
+            )
+        except Exception as exc:
+            return replace(
+                ownership,
+                status=IntegrationOwnershipStatus.FAILED,
+                error=f"integration repair verification failed: {exc}",
+            )
+        results[:] = settled_results
+        stage_results[:] = settled_stages
+        if any(not result.success for result in settled_results):
+            ownership = replace(
+                ownership,
+                status=IntegrationOwnershipStatus.FAILED,
+                error="integration repair failed final verification",
+            )
+    return ownership
+
+
+def _detect_unreviewed_integration_conflicts(
+    results: list[ACExecutionResult],
+    stage_results: list[ParallelExecutionStageResult],
+) -> tuple[FileConflict, ...]:
+    """Find cross-slice conflicts that have not already received a stage review."""
+
+    reviewed_conflicts = {
+        (conflict.file_path, conflict.ac_indices)
+        for stage in stage_results
+        if stage.coordinator_review is not None
+        for conflict in stage.coordinator_review.conflicts_detected
+        if conflict.resolved
+    }
+    file_to_acs: dict[str, set[int]] = defaultdict(set)
+
+    def visit(result: ACExecutionResult, root_ac_index: int) -> None:
+        if result.conflict_files is not None:
+            for file_path in result.conflict_files:
+                file_to_acs[file_path].add(root_ac_index)
+        else:
+            for message in result.messages:
+                if message.tool_name not in {"Write", "Edit"}:
+                    continue
+                tool_input = message.data.get("tool_input", {})
+                if not isinstance(tool_input, Mapping):
+                    continue
+                file_path = tool_input.get("file_path")
+                if isinstance(file_path, str) and file_path:
+                    file_to_acs[file_path].add(root_ac_index)
+        for sub_result in result.sub_results:
+            visit(sub_result, root_ac_index)
+
+    for result in results:
+        visit(result, result.ac_index)
+    return tuple(
+        FileConflict(file_path=file_path, ac_indices=tuple(sorted(ac_indices)))
+        for file_path, ac_indices in sorted(file_to_acs.items())
+        if len(ac_indices) >= 2 and (file_path, tuple(sorted(ac_indices))) not in reviewed_conflicts
+    )
+
+
+def _structured_review_verdict(review: CoordinatorReview) -> Mapping[str, object] | None:
+    """Return the provider's parsed verdict when the review artifact is valid."""
+
+    response = review.final_output[:256_000]
+    json_match = re.search(r"```json\s*\n(.*?)\n```", response, re.DOTALL)
+    values: list[object] = []
+    if json_match:
+        try:
+            values.append(json.loads(json_match.group(1)))
+        except json.JSONDecodeError:
+            pass
+    else:
+        decoder = json.JSONDecoder()
+        start = response.find("{")
+        while start >= 0:
+            try:
+                value, _ = decoder.raw_decode(response[start:])
+                values.append(value)
+            except json.JSONDecodeError:
+                pass
+            start = response.find("{", start + 1)
+    for value in values:
+        if not isinstance(value, dict) or set(value) < _REQUIRED_REVIEW_FIELDS:
+            continue
+        if type(value.get("review_summary")) is not str or not value["review_summary"].strip():
+            continue
+        if any(
+            type(value.get(field)) is not list
+            or any(type(item) is not str for item in value[field])
+            for field in ("fixes_applied", "warnings_for_next_level", "conflicts_resolved")
+        ):
+            continue
+        return value
+    return None
+
+
+async def resettle_after_integration_repair(
+    executor: Any,
+    *,
+    seed: object,
+    results: list[ACExecutionResult],
+    stage_results: list[ParallelExecutionStageResult],
+    session_id: str,
+    execution_id: str,
+) -> tuple[list[ACExecutionResult], list[ParallelExecutionStageResult]]:
+    """Refresh verify evidence after the coordinator writes a repair."""
+
+    original_indices = [result.ac_index for result in results]
+    if len(set(original_indices)) != len(original_indices):
+        raise ValueError("integration repair verification input has duplicate AC results")
+
+    settled_results = await executor._settle_verify_gate_results(
+        seed=seed,
+        results=results,
+        session_id=session_id,
+        execution_id=execution_id,
+    )
+    settled_indices = [result.ac_index for result in settled_results]
+    if len(set(settled_indices)) != len(settled_indices) or set(settled_indices) != set(
+        original_indices
+    ):
+        raise ValueError("integration repair verification returned incomplete AC results")
+    settled_by_index = {result.ac_index: result for result in settled_results}
+    stage_results = [
+        replace(
+            stage,
+            results=tuple(
+                settled_by_index.get(result.ac_index, result) for result in stage.results
+            ),
+        )
+        for stage in stage_results
+    ]
+    return settled_results, stage_results
 
 
 async def review_integration_contract(
@@ -63,6 +283,7 @@ async def review_integration_contract(
     adaptive_controller: adaptive_concurrency.AdaptiveConcurrencyController,
     coordinator_review: CoordinatorReviewRunner,
     authority_guard: AuthorityGuard,
+    conflicts: tuple[FileConflict, ...] | None = None,
 ) -> IntegrationReview:
     """Give the coordinator ownership of the assembled multi-slice product."""
 
@@ -82,12 +303,12 @@ async def review_integration_contract(
         level_number,
         workspace_root=resolved_workspace_root,
     )
-    conflicts = [
+    review_conflicts = tuple(conflicts or ()) or (
         FileConflict(
             file_path="(assembled product)",
             ac_indices=tuple(result.ac_index for result in slices),
-        )
-    ]
+        ),
+    )
     authority_guard()
     review: CoordinatorReview | None = None
     async with adaptive_controller.slot() as permit_epoch:
@@ -96,7 +317,7 @@ async def review_integration_contract(
         try:
             review = await coordinator_review(
                 execution_id=execution_id,
-                conflicts=conflicts,
+                conflicts=list(review_conflicts),
                 level_context=level_context,
                 level_number=level_number,
                 integration_context=contract.to_prompt_text(),
@@ -123,15 +344,32 @@ async def review_integration_contract(
         return IntegrationReview(
             status=IntegrationOwnershipStatus.FAILED,
             error=review.review_summary,
+            recoverable_quota_pause=review.recoverable_quota_pause,
+        )
+    if _structured_review_verdict(review) is None:
+        return IntegrationReview(
+            status=IntegrationOwnershipStatus.FAILED,
+            error="Coordinator review failed: unusable review output",
+            recoverable_quota_pause=review.recoverable_quota_pause,
         )
     repairs = tuple(review.fixes_applied)
+    if not repairs and any(
+        getattr(message, "tool_name", None) in {"Write", "Edit", "Bash"}
+        for message in review.messages
+    ):
+        repairs = ("Coordinator modified the assembled workspace",)
     return IntegrationReview(
         status=(
             IntegrationOwnershipStatus.REPAIRED if repairs else IntegrationOwnershipStatus.COHESIVE
         ),
         issues=tuple(review.warnings_for_next_level),
         repairs=repairs,
+        recoverable_quota_pause=review.recoverable_quota_pause,
     )
 
 
-__all__ = ["review_integration_contract", "run_parallel_integration_ownership_pass"]
+__all__ = [
+    "resettle_after_integration_repair",
+    "review_integration_contract",
+    "run_parallel_integration_ownership_pass",
+]

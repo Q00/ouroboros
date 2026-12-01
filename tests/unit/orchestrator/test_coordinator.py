@@ -943,11 +943,11 @@ class TestParseReviewResponse:
     def test_invalid_json_fallback(self):
         response = "I couldn't parse anything, but here's my review."
         review = _parse_review_response(response, [], 1, 2.0, None)
-        assert review.review_summary == response
+        assert review.review_summary == "Coordinator review failed: unusable review output"
 
     def test_empty_response_fallback(self):
         review = _parse_review_response("", [], 1, 0.5, None)
-        assert review.review_summary == "No review output"
+        assert review.review_summary == "Coordinator review failed: unusable review output"
 
     def test_unresolved_conflicts_stay_unresolved(self):
         response = '```json\n{"review_summary": "x", "fixes_applied": [], "warnings_for_next_level": [], "conflicts_resolved": ["a.py"]}\n```'
