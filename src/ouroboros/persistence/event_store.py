@@ -15,7 +15,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote
 
 from sqlalchemy import and_, case, event, func, literal_column, or_, select, text
@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from ouroboros.core.errors import PersistenceError
 from ouroboros.events.base import BaseEvent
+from ouroboros.persistence.append_batch_input import materialize_append_batch
 from ouroboros.persistence.backend_contract import require_sqlite_event_store_url
 from ouroboros.persistence.picker_projection_updates import (
     insert_event_with_picker_projection as _insert_event,
@@ -54,6 +55,10 @@ from ouroboros.persistence.sqlite_memory import (
     validate_canonical_named_memdb_sqlite_url,
     validate_external_named_memory_sqlite_url,
     validate_standard_shared_memory_sqlite_url,
+)
+from ouroboros.persistence.watchdog import (
+    append_watchdog_cancel_if_absent,
+    append_watchdog_cancel_if_absent_with_status,
 )
 from ouroboros.persistence.write_lifecycle import run_with_write_lifecycle
 from ouroboros.persistence.write_settlement import (
@@ -112,7 +117,7 @@ _SESSION_TERMINAL_EVENT_TYPES = frozenset(
         "orchestrator.session.cancelled",
     }
 )
-
+_WATCHDOG_CANCEL_EVENT_TYPE = "runtime.watchdog.cancel"
 _AC_ACCEPTANCE_FINALIZED_EVENT_TYPE = "execution.ac.acceptance_finalized"
 _ACCEPTANCE_ROOT_INDICES_KEY = "acceptance_root_indices"
 _AC_ACCEPTANCE_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -672,7 +677,7 @@ class EventStore:
         *,
         operation: str,
         index: int | None = None,
-    ) -> None:
+    ) -> NoReturn:
         """Raise a persistence error for invalid append inputs."""
         details = {"received_type": type(event).__name__}
         if index is not None:
@@ -805,8 +810,13 @@ class EventStore:
         Raises:
             PersistenceError: If the append operation fails.
         """
+        if not isinstance(event, BaseEvent):
+            self._raise_invalid_append_input(event, operation="append")
         if _is_session_start_event(event):
             await self.append_session_start_if_absent(event)
+            return None
+        if event.type == _WATCHDOG_CANCEL_EVENT_TYPE:
+            await self.append_watchdog_cancel_if_absent(event)
             return None
         # Terminal session lifecycle is a one-winner transition, not a generic
         # append-only observation.  Keep this guard at the public EventStore
@@ -823,6 +833,21 @@ class EventStore:
             )
         await self.append_with_rowid(event, _skip_workflow_ir_guard=_skip_workflow_ir_guard)
         return None
+
+    async def append_watchdog_cancel_if_absent(self, event: BaseEvent) -> BaseEvent:
+        if not isinstance(event, BaseEvent):
+            self._raise_invalid_append_input(
+                event,
+                operation="append_watchdog_cancel_if_absent",
+            )
+        return await append_watchdog_cancel_if_absent(self, event)
+
+    async def append_watchdog_cancel_if_absent_with_status(
+        self, event: BaseEvent
+    ) -> tuple[BaseEvent, bool]:
+        if not isinstance(event, BaseEvent):
+            self._raise_invalid_append_input(event, operation="append_watchdog_cancel_if_absent")
+        return await append_watchdog_cancel_if_absent_with_status(self, event)
 
     async def append_durable(self, event: BaseEvent, *, timeout: float) -> None:
         """Append one ordinary event within a cancellation-atomic deadline.
@@ -849,6 +874,7 @@ class EventStore:
             _is_session_start_event(event)
             or _is_session_terminal_event(event)
             or _is_ac_acceptance_finalized_type(event)
+            or event.type == _WATCHDOG_CANCEL_EVENT_TYPE
             or event.aggregate_type == "workflow_ir"
         ):
             raise PersistenceError(
@@ -1476,6 +1502,13 @@ class EventStore:
                 operation="append_with_rowid",
                 details={"event_type": event.type, "aggregate_id": event.aggregate_id},
             )
+        if event.type == _WATCHDOG_CANCEL_EVENT_TYPE:
+            raise PersistenceError(
+                "Watchdog cancellation events must be persisted via append() "
+                "or append_watchdog_cancel_if_absent() to preserve the one-winner guard.",
+                operation="append_with_rowid",
+                details={"event_type": event.type, "aggregate_id": event.aggregate_id},
+            )
 
         # Guard the workflow IR lifecycle family from direct raw appends:
         # ``WorkflowLifecycleEvent`` enforces the replay-unsafe key blocklist
@@ -1584,6 +1617,13 @@ class EventStore:
                 operation="append_batch",
             )
 
+        if events is None or isinstance(events, (str, bytes, bytearray, Mapping)):
+            raise PersistenceError(
+                "append_batch requires an iterable of BaseEvent instances.",
+                operation="append_batch",
+            )
+        events = materialize_append_batch(events)
+
         if not events:
             return  # Nothing to do
         invalid_events = [
@@ -1646,6 +1686,15 @@ class EventStore:
                 "inside a terminal session plan.",
                 operation="append_batch",
                 details={"count": len(acceptance_events)},
+            )
+
+        watchdog_events = [event for event in events if event.type == _WATCHDOG_CANCEL_EVENT_TYPE]
+        if watchdog_events:
+            raise PersistenceError(
+                "Watchdog cancellation events cannot be appended in a batch; use append() "
+                "to preserve the one-winner guard.",
+                operation="append_batch",
+                details={"count": len(watchdog_events)},
             )
 
         engine = self._engine
