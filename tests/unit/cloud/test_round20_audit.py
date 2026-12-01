@@ -107,3 +107,22 @@ def test_unicode_evidence_uses_utf8_state_size_math(tmp_path: Path) -> None:
 def test_patch_paths_reject_windows_escape_forms(path: bytes) -> None:
     with pytest.raises(ValueError, match="unsafe path"):
         bundle_module._validate_patch_payload(b"diff --git a/" + path + b" b/" + path + b"\n")
+
+
+def test_windows_worker_evidence_runs_after_cancellation_and_fails_closed() -> None:
+    workflow = (Path(__file__).resolve().parents[3] / ".github/workflows/test.yml").read_text(
+        encoding="utf-8"
+    )
+
+    worker_step = workflow.split(
+        "      - name: Run targeted Windows detached worker regressions", 1
+    )[1]
+    worker_step, report_step = worker_step.split(
+        "      - name: Report detached worker verification scope", 1
+    )
+
+    assert "if: ${{ always() }}" in worker_step
+    assert "!cancelled()" not in worker_step
+    assert "OOO_WORKER_TEST_OUTCOME: ${{ steps.detached-worker-tests.outcome }}" in report_step
+    assert 'os.environ["OOO_WORKER_TEST_OUTCOME"] != "success"' in report_step
+    assert "NOT VERIFIED: no JUnit report was produced." in report_step

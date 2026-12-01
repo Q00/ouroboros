@@ -296,10 +296,10 @@ jobs:
 
       - name: Run targeted Windows detached worker regressions
         id: detached-worker-tests
-        # Continue after an earlier Windows step fails so this evidence step
-        # still produces its JUnit report and the scope reporter can identify
-        # the worker regression precisely.
-        if: ${{ always() && !cancelled() }}
+        # Always run after an earlier Windows step fails or the job is
+        # cancelled, so the report can distinguish a skipped test from missing
+        # evidence.
+        if: ${{ always() }}
         shell: pwsh
         env:
           HOME: ${{ runner.temp }}/ooo-detached-worker/home
