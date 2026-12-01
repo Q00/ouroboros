@@ -636,6 +636,33 @@ def test_bundle_import_recovers_a_stale_patch_journal_before_replay(
     assert not (local / ".ouroboros-cloud" / "import-recovery.json").exists()
 
 
+def test_import_recovery_rejects_symlinked_parent_before_external_delete(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    target = workspace / ".ouroboros-cloud"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    target.mkdir()
+    outside.mkdir()
+    outside_file = outside / "result.txt"
+    outside_file.write_text("preserve\n", encoding="utf-8")
+    (workspace / "nested").symlink_to(outside, target_is_directory=True)
+
+    journal = {
+        "format": 1,
+        "paths": [{"path": "nested/result.txt", "exists": False}],
+        "created_directories": [],
+    }
+    (target / "import-recovery.json").write_bytes(bundle_module._json_bytes(journal))
+
+    with pytest.raises(ValueError, match="unsafe path"):
+        bundle_module._recover_import_journal(workspace, target)
+
+    assert outside_file.read_text(encoding="utf-8") == "preserve\n"
+    assert (target / "import-recovery.json").exists()
+
+
 def test_bundle_import_removes_new_workspace_after_target_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -665,14 +665,7 @@ def _recover_import_journal(workspace: Path, target: Path) -> None:
         relative = record.get("path")
         if not isinstance(relative, str):
             raise ValueError("cloud import recovery journal is corrupted")
-        relative_path = Path(relative)
-        if (
-            relative_path.is_absolute()
-            or ".." in relative_path.parts
-            or relative_path.parts[:1] == (".ouroboros-cloud",)
-        ):
-            raise ValueError("cloud import recovery journal contains an unsafe path")
-        path = workspace / relative_path
+        path = _recovery_path(workspace, relative)
         if record.get("exists") is True:
             payload = record.get("payload")
             mode = record.get("mode")
@@ -693,14 +686,7 @@ def _recover_import_journal(workspace: Path, target: Path) -> None:
     for relative in directories:
         if not isinstance(relative, str):
             raise ValueError("cloud import recovery journal is corrupted")
-        relative_path = Path(relative)
-        if (
-            relative_path.is_absolute()
-            or ".." in relative_path.parts
-            or relative_path.parts[:1] == (".ouroboros-cloud",)
-        ):
-            raise ValueError("cloud import recovery journal contains an unsafe path")
-        path = workspace / relative_path
+        path = _recovery_path(workspace, relative)
         if path.is_symlink():
             raise ValueError("cloud import recovery directory must not be a symbolic link")
         try:
@@ -711,6 +697,25 @@ def _recover_import_journal(workspace: Path, target: Path) -> None:
             continue
     journal_path.unlink()
     _fsync_directory(journal_path.parent)
+
+
+def _recovery_path(workspace: Path, relative: str) -> Path:
+    """Resolve a recovery path without following outside-workspace parents."""
+    relative_path = Path(relative)
+    if (
+        relative_path.is_absolute()
+        or ".." in relative_path.parts
+        or relative_path.parts[:1] == (".ouroboros-cloud",)
+    ):
+        raise ValueError("cloud import recovery journal contains an unsafe path")
+    path = workspace / relative_path
+    try:
+        inside_workspace = path.resolve(strict=False).is_relative_to(workspace)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("cloud import recovery journal contains an unsafe path") from exc
+    if not inside_workspace:
+        raise ValueError("cloud import recovery journal contains an unsafe path")
+    return path
 
 
 def _patch_path_tokens(metadata: bytes) -> tuple[bytes, ...]:
