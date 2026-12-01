@@ -655,6 +655,7 @@ class JobManager:
                 snapshot = await self.get_snapshot(job_id)
                 if snapshot.is_terminal:
                     return
+                cancel_context = snapshot.status is JobStatus.CANCEL_REQUESTED
                 failed_data = {
                     "status": JobStatus.FAILED.value,
                     "message": f"Job failed: {exc}",
@@ -829,15 +830,14 @@ class JobManager:
             if intended_terminal is not None:
                 event_type, data = intended_terminal
                 try:
-                    await self._append_event(event_type, job_id, data)
+                    if await self._append_event(event_type, job_id, data):
+                        return
                 except Exception:
                     logger.warning(
                         "mcp.job.backstop_intended_terminal_append_failed",
                         extra={"job_id": job_id, "event_type": event_type},
                         exc_info=True,
                     )
-                else:
-                    return
                 if await self._job_has_persisted_terminal_event(job_id):
                     return
             guard_status = await self._terminal_guard_status(job_id, cancel_context=cancel_context)
