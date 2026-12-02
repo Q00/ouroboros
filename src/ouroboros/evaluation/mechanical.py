@@ -188,25 +188,43 @@ async def run_command(
                 **_spawn_kwargs(),
             )
         )
-        try:
-            process = await asyncio.shield(spawn_task)
-        except asyncio.CancelledError:
-            while not spawn_task.done():
+        cancellation: asyncio.CancelledError | None = None
+        spawn_error: BaseException | None = None
+        while not spawn_task.done():
+            try:
+                await asyncio.shield(spawn_task)
+            except asyncio.CancelledError as error:
+                # A caller may cancel us repeatedly while the OS spawn is in
+                # flight. Keep waiting for the outcome so a created process
+                # can never lose its owner.
+                cancellation = error
+                continue
+            except BaseException as error:
+                # The task may finish with a spawn error between the loop
+                # condition and this await. Read its outcome below, while
+                # preserving a caller cancellation if one was already seen.
+                spawn_error = error
+                break
+
+        if spawn_error is None:
+            try:
+                process = spawn_task.result()
+            except BaseException as error:
+                spawn_error = error
+
+        if spawn_error is not None:
+            if cancellation is not None:
+                raise cancellation from spawn_error
+            raise spawn_error
+
+        if cancellation is not None:
+            reap_task = asyncio.create_task(_kill_and_reap(process))
+            while not reap_task.done():
                 try:
-                    await asyncio.shield(spawn_task)
+                    await asyncio.shield(reap_task)
                 except asyncio.CancelledError:
                     continue
-                except BaseException:
-                    break
-            if not spawn_task.cancelled() and spawn_task.exception() is None:
-                process = spawn_task.result()
-                reap_task = asyncio.create_task(_kill_and_reap(process))
-                while not reap_task.done():
-                    try:
-                        await asyncio.shield(reap_task)
-                    except asyncio.CancelledError:
-                        continue
-            raise
+            raise cancellation
 
         try:
             stdout, stderr = await asyncio.wait_for(

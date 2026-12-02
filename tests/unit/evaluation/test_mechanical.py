@@ -228,6 +228,7 @@ class TestRunCommand:
             assert spawned is not None
             child_pid = spawned.pid
             task.cancel()
+            task.cancel()
             release_event.set()
 
             with pytest.raises(asyncio.CancelledError):
@@ -236,6 +237,7 @@ class TestRunCommand:
             assert await _wait_until_gone(child_pid, seconds=1), (
                 "cancellation during process creation orphaned the spawned child"
             )
+            assert spawned.returncode is not None, "spawned child was not reaped"
         finally:
             release_event.set()
             if not task.done():
