@@ -1037,10 +1037,13 @@ class PersonalAgentHostAdapter:
                 try:
                     response = await self._call(START_AUTO_TOOL, arguments)
                 except HostAdapterError as exc:
-                    if exc.response is not None:
-                        abort = getattr(self.receipt_store, "abort_start", None)
-                        if callable(abort):
-                            abort(key)
+                    # A failed start call cannot be finalized into a durable
+                    # receipt.  Release the reservation even when the
+                    # transport produced no response, so a retry is not
+                    # stranded behind an incomplete start.
+                    abort = getattr(self.receipt_store, "abort_start", None)
+                    if callable(abort):
+                        abort(key)
                     raise
                 payload = response.payload
                 runtime_backend = payload.get("runtime_backend")

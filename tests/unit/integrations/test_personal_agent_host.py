@@ -752,6 +752,41 @@ async def test_explicit_start_rejection_releases_the_reservation_for_retry(
 
 
 @pytest.mark.asyncio
+async def test_transport_start_failure_releases_the_reservation_for_retry(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def call_tool(name: str, _arguments: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        assert name == "ouroboros_start_auto"
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("host disconnected before start_auto completed")
+        return {
+            "meta": {
+                "job_id": "job-transport-retry",
+                "auto_session_id": "auto-transport-retry",
+                "runtime_backend": "host",
+                "status": "queued",
+            }
+        }
+
+    store = JsonHostReceiptStore(tmp_path / "host-receipts")
+    adapter = PersonalAgentHostAdapter(call_tool, receipt_store=store)
+    with pytest.raises(HostAdapterError, match="host tool call failed"):
+        await adapter.start("/ouroboros retry after transport failure", host_session_id="transport")
+
+    receipt = await adapter.start(
+        "/ouroboros retry after transport failure", host_session_id="transport"
+    )
+
+    assert receipt is not None
+    assert receipt.job_id == "job-transport-retry"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
 async def test_backend_negotiation_failure_releases_the_reservation_for_retry(
     tmp_path: Path,
 ) -> None:
