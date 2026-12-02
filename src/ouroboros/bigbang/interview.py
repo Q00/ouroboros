@@ -47,6 +47,7 @@ from ouroboros.interview_adapters.first_question import (
     first_question_instruction,
     validate_stored_selection,
 )
+from ouroboros.interview_adapters.inline_materials import InlineMaterial
 from ouroboros.interview_adapters.opening_interpretations import (
     OpeningDecisionEvent,
     ProposedOpening,
@@ -293,6 +294,7 @@ class InterviewState(BaseModel):
 
     interview_id: str
     persistence_revision: str = ""
+    inline_material: InlineMaterial | None = None
     batch_confirmed_digest: str | None = None
     proposed_opening: ProposedOpening | None = None
     opening_decisions: tuple[OpeningDecisionEvent, ...] = ()
@@ -1421,7 +1423,25 @@ class InterviewEngine:
             )
 
             return Result.ok(file_path)
-        except (OSError, ValueError) as e:
+        except ValueError as e:
+            # Validation exceptions can embed the entire untrusted state input.
+            reason = (
+                str(e)
+                if str(e)
+                in (
+                    "interview state changed; reload before retrying",
+                    "interview state removed; reload before retrying",
+                )
+                else "invalid state"
+            )
+            log.error("interview.state_save_failed", interview_id=state.interview_id)
+            return Result.err(
+                ValidationError(
+                    f"Failed to save interview state: {reason}",
+                    details={"interview_id": state.interview_id},
+                )
+            )
+        except OSError as e:
             log.exception(
                 "interview.state_save_failed",
                 interview_id=state.interview_id,
@@ -1477,7 +1497,18 @@ class InterviewEngine:
             )
 
             return Result.ok(state)
-        except (OSError, ValueError) as e:
+        except ValueError:
+            # Do not log the exception or traceback: Pydantic may include input.
+            log.error("interview.state_load_failed", interview_id=interview_id)
+            return Result.err(
+                ValidationError(
+                    "Failed to load interview state: invalid state",
+                    field="interview_id",
+                    value=interview_id,
+                    details={"file_path": str(file_path)},
+                )
+            )
+        except OSError as e:
             log.exception(
                 "interview.state_load_failed",
                 interview_id=interview_id,
@@ -1982,7 +2013,10 @@ class InterviewEngine:
                         "updated_at": state.updated_at,
                     }
                 )
-            except (OSError, ValueError) as e:
+            except ValueError:
+                log.warning("interview.list_failed_for_file", file_path=str(file_path))
+                continue
+            except OSError as e:
                 log.warning(
                     "interview.list_failed_for_file",
                     file_path=str(file_path),

@@ -82,6 +82,7 @@ from ouroboros.mcp.tools.interview_calibration import (
     handle_interview_calibration_turn,
     interview_calibration_parameters,
 )
+from ouroboros.mcp.tools.interview_opening import opening_followup_parameters
 from ouroboros.mcp.tools.interview_owned_lifecycle import run_owned_interview_call
 from ouroboros.mcp.tools.interview_reasoning import _interview_reasoning_meta
 from ouroboros.mcp.tools.interview_transcript import (
@@ -876,7 +877,18 @@ async def _plugin_save_state(state_dir: Path, state: InterviewState) -> Result[P
                 file_path=str(file_path),
             )
         return Result.ok(file_path)
-    except (OSError, ValueError) as e:
+    except ValueError as e:
+        reason = (
+            str(e)
+            if str(e)
+            in (
+                "interview state changed; reload before retrying",
+                "interview state removed; reload before retrying",
+            )
+            else "invalid state"
+        )
+        return Result.err(f"Failed to save interview state: {reason}")
+    except OSError as e:
         return Result.err(f"Failed to save interview state: {e}")
 
 
@@ -900,7 +912,9 @@ async def _plugin_load_state(state_dir: Path, interview_id: str) -> Result[Inter
         state._loaded_revision = state.persistence_revision
         state.discard_stale_requirement_distillation()
         return Result.ok(state)
-    except (OSError, ValueError) as e:
+    except ValueError:
+        return Result.err("Failed to load interview state: invalid state")
+    except OSError as e:
         return Result.err(f"Failed to load interview state: {e}")
 
 
@@ -1901,6 +1915,7 @@ class InterviewHandler:
                     items={"type": "object"},
                 ),
                 *interview_calibration_parameters(),
+                *opening_followup_parameters(),
             ),
         )
 
@@ -1963,7 +1978,9 @@ class InterviewHandler:
         from ouroboros.mcp.tools.interview_opening import validate_opening_args
 
         opening_error = validate_opening_args(
-            arguments, should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode)
+            arguments,
+            should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode),
+            completion_check=_is_interview_completion_signal,
         )
         if opening_error:
             return Result.err(MCPToolError(opening_error, tool_name="ouroboros_interview"))
@@ -2001,6 +2018,16 @@ class InterviewHandler:
         batch_result = await dispatch_batch_if_requested(self, arguments)
         if batch_result is not None:
             return batch_result
+
+        if any(
+            arguments.get(key) is not None
+            for key in ("inline_material_text", "inline_material_consent", "inline_material_retry")
+        ):
+            return Result.err(
+                MCPToolError(
+                    "Optional material requires a batch answer", tool_name="ouroboros_interview"
+                )
+            )
 
         # --- Argument validation (before any dispatch) ---
         # Determine action from arguments
@@ -2195,15 +2222,17 @@ class InterviewHandler:
                     MCPToolError(str(load_result.error), tool_name="ouroboros_interview")
                 )
             state = load_result.value
-            from ouroboros.mcp.tools.interview_batch import pending_batch
-
-            if pending_batch(state):
+            if state.inline_material is not None:
                 return Result.err(
                     MCPToolError(
-                        "Pending batches require in-process handling",
+                        "Interviews with optional material require in-process handling",
                         tool_name="ouroboros_interview",
                     )
                 )
+            from ouroboros.mcp.tools.interview_opening import plugin_interview_blocker
+
+            if blocker := plugin_interview_blocker(state):
+                return Result.err(MCPToolError(blocker, tool_name="ouroboros_interview"))
             plugin_state = state
             plugin_state_changed = state.merge_turn_context(turn_context)
             # Record answer into persisted state.
@@ -2767,6 +2796,32 @@ class InterviewHandler:
                         "Answer the pending batch by question ID", tool_name="ouroboros_interview"
                     )
                 )
+            if (
+                state.inline_material is not None
+                and last_question is not None
+                and state.rounds
+                and state.rounds[-1].user_response is None
+            ):
+                from ouroboros.interview_adapters import normalized_question_key
+
+                issued = (
+                    state.rounds[-1].question
+                    if state.rounds and state.rounds[-1].user_response is None
+                    else None
+                )
+                if (
+                    not isinstance(last_question, str)
+                    or issued is None
+                    or normalized_question_key(last_question) != normalized_question_key(issued)
+                ):
+                    return Result.err(
+                        MCPToolError(
+                            "The displayed material is not a question. Resume and answer the stored question.",
+                            tool_name="ouroboros_interview",
+                        )
+                    )
+                # Never persist the host's echo after material has been exposed.
+                last_question = issued
             selection = arguments.get("selected_first_choice")
             selections = arguments.get("selected_first_choices")
             if selection is not None or selections is not None:
@@ -2784,15 +2839,6 @@ class InterviewHandler:
                     )
                 except ValueError as exc:
                     return Result.err(MCPToolError(str(exc), tool_name="ouroboros_interview"))
-            if state.merge_turn_context(_normalized_turn_context(arguments)):
-                merge_save_result = await engine.save_state(state)
-                if merge_save_result.is_err:
-                    return Result.err(
-                        MCPToolError(
-                            str(merge_save_result.error),
-                            tool_name="ouroboros_interview",
-                        )
-                    )
             _interview_id = session_id
 
             lateral_review_meta: dict[str, Any] | None = None
@@ -2800,6 +2846,7 @@ class InterviewHandler:
 
             # If answer provided, record it first
             if selection is None and selections is None and _is_interview_completion_signal(answer):
+                state.merge_turn_context(_normalized_turn_context(arguments))
                 is_safe_default_synthesis = _is_safe_default_synthesis_completion(answer)
                 # Remember whether a round is awaiting an answer so we
                 # can pop it only on the branches that actually end
@@ -2842,12 +2889,12 @@ class InterviewHandler:
                 # that score can lag behind the ledger and would leave a trailing unanswered
                 # question in the persisted transcript.
                 if is_safe_default_synthesis:
+                    from ouroboros.mcp.tools.interview_opening import safe_synthesis_question
+
+                    synthesis_question = safe_synthesis_question(state, last_question)
                     if has_pending_round:
                         state.rounds.pop()
-                    synthesis_round = state.record_answer(
-                        last_question or "[driver safe-default finalization]",
-                        answer,
-                    )
+                    synthesis_round = state.record_answer(synthesis_question, answer)
                     declare_provenance(synthesis_round, arguments)
                     state.clear_stored_ambiguity()
                     state.mark_updated()
@@ -3001,7 +3048,7 @@ class InterviewHandler:
                     is_brownfield=state.is_brownfield,
                 )
 
-            if not state.rounds and last_question:
+            if not state.rounds and last_question and state.proposed_opening is None:
                 pending_question = last_question
             elif not state.rounds:
                 return Result.err(
@@ -3042,14 +3089,21 @@ class InterviewHandler:
             if not state.rounds:
                 pass
             elif state.rounds[-1].user_response is None:
-                # An echo repairs a question damaged by partial persistence
-                # (79ef2cf5); one carrying our directive is not a repair, and
-                # the stored question of an unanswered round is what we asked.
                 issued = state.rounds[-1].question
                 presentation = state.rounds[-1].first_question_presentation
+                if state.proposed_opening is not None and (
+                    arguments.get("opening_user_followup_question") is not None
+                    or (last_question is not None and last_question != issued)
+                ):
+                    return Result.err(
+                        MCPToolError(
+                            "Pending question differs; resume and answer the server question without last_question",
+                            tool_name="ouroboros_interview",
+                        )
+                    )
                 pending_question = (
                     issued
-                    if presentation
+                    if presentation or state.proposed_opening is not None
                     else (
                         issued
                         if echo_carries_dispatch(last_question)
@@ -3057,18 +3111,17 @@ class InterviewHandler:
                     )
                 )
             else:
-                if not last_question:
-                    return Result.err(
-                        MCPToolError(
-                            "Cannot record answer - the previous round is "
-                            "already answered and no follow-up question was "
-                            "provided. When reopening a completed interview "
-                            "(Seed-ready challenge), pass the new probe "
-                            "question as 'last_question' alongside 'answer'.",
-                            tool_name="ouroboros_interview",
-                        )
-                    )
-                pending_question = last_question
+                from ouroboros.mcp.tools.interview_opening import validate_reopen_question
+
+                explicit_question = arguments.get("opening_user_followup_question")
+                error = validate_reopen_question(state, last_question, explicit_question)
+                if error:
+                    return Result.err(MCPToolError(error, tool_name="ouroboros_interview"))
+                pending_question = (
+                    explicit_question
+                    if state.proposed_opening or state.inline_material
+                    else last_question
+                )
 
             intent_guard_report = _guard_interview_answer(
                 state=state,
@@ -3082,6 +3135,7 @@ class InterviewHandler:
                         tool_name="ouroboros_interview",
                     )
                 )
+            state.merge_turn_context(_normalized_turn_context(arguments))
             if (
                 state.rounds
                 and state.rounds[-1].user_response is None
@@ -3340,6 +3394,8 @@ class InterviewHandler:
                         question=pending_question,
                     ),
                 }
+                if state.inline_material is not None:
+                    resume_meta["inline_material_status"] = state.inline_material.status
                 if presentation is not None:
                     resume_meta["first_question_presentation"] = presentation.model_dump(
                         mode="json"
@@ -3398,6 +3454,8 @@ class InterviewHandler:
                         advisory_build_duration_ms=advisory_build_duration_ms,
                     )
                 )
+                from ouroboros.mcp.tools.interview_materials import material_content
+
                 return Result.ok(
                     MCPToolResult(
                         content=(
@@ -3405,7 +3463,8 @@ class InterviewHandler:
                                 type=ContentType.TEXT,
                                 text=resume_response_text,
                             ),
-                        ),
+                        )
+                        + material_content(state),
                         is_error=False,
                         meta=resume_meta,
                     )
@@ -3628,6 +3687,8 @@ class InterviewHandler:
                 question=question,
             ),
         }
+        if state.inline_material is not None:
+            answer_meta["inline_material_status"] = state.inline_material.status
         if intent_guard_report is not None:
             answer_meta["intent_guard"] = intent_guard_report.to_dict()
         if answer_is_length_guard:
@@ -3706,6 +3767,8 @@ class InterviewHandler:
                 advisory_build_duration_ms=advisory_build_duration_ms,
             )
         )
+        from ouroboros.mcp.tools.interview_materials import material_content
+
         return Result.ok(
             MCPToolResult(
                 content=(
@@ -3713,7 +3776,8 @@ class InterviewHandler:
                         type=ContentType.TEXT,
                         text=answer_response_text,
                     ),
-                ),
+                )
+                + material_content(state),
                 is_error=False,
                 meta=answer_meta,
             )
