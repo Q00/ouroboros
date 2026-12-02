@@ -550,9 +550,16 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     ): "implicit inherit; spawns `$SHELL -l -c` to dump the login environment. SHELL and ZDOTDIR are denied from the untrusted .env (PR #2404), so argv[0] and the zsh startup file come from the real environment.",
     (
         "src/ouroboros/cli/commands/mcp_doctor.py",
+        "check_litellm_import",
+        "subprocess.run",
+        542,
+        29,
+    ): "Isolated Python import probe, minimal temporary-home environment, network audit guard and 15s timeout.",
+    (
+        "src/ouroboros/cli/commands/mcp_doctor.py",
         "_pid_is_alive",
         "subprocess.run",
-        697,
+        736,
         25,
     ): "implicit inherit; Windows `tasklist /FI` liveness probe.",
     (

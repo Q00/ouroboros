@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import subprocess
 import sys
 import tempfile
 from typing import Annotated, Literal
@@ -519,10 +520,48 @@ def check_claude_agent_sdk_import() -> CheckResult:
         )
 
 
-def check_litellm_import() -> CheckResult:
+def check_litellm_import(*, offline: bool = False) -> CheckResult:
     """Check that litellm is installed (warn if missing, not fail)."""
     try:
-        import litellm  # noqa: F401
+        if offline:
+            # Keep LiteLLM's import-time settings out of this process. Its
+            # default import fetches a remote model-cost map; the opt-in local
+            # probe uses the bundled map and forbids socket operations.
+            probe = (
+                "import sys\n"
+                "def audit(event, args):\n"
+                "    if event.startswith('socket.'):\n"
+                "        raise RuntimeError('network disabled for doctor')\n"
+                "sys.addaudithook(audit)\n"
+                "import litellm\n"
+            )
+            try:
+                with tempfile.TemporaryDirectory(prefix="ouroboros-doctor-import-") as tmp:
+                    environment = _local_stdio_probe_environment(Path(tmp))
+                    environment["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", probe],
+                        env=environment,
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    )
+            except (OSError, subprocess.TimeoutExpired):
+                return CheckResult(
+                    name="litellm_import",
+                    status="warn",
+                    message="Could not complete the offline litellm import check",
+                    remediation="Check the Python executable and retry the doctor.",
+                )
+            if result.returncode:
+                return CheckResult(
+                    name="litellm_import",
+                    status="warn",
+                    message="litellm import failed or was blocked in the offline probe",
+                    remediation="Check the isolated LiteLLM installation and its dependencies.",
+                )
+        else:
+            import litellm  # noqa: F401
 
         try:
             version = importlib.metadata.version("litellm")
@@ -870,7 +909,12 @@ def register_doctor_command(app: typer.Typer) -> None:
 
             snapshot = collect_machine_snapshot()
         console = Console()
-        results: list[CheckResult] = [fn() for fn in _ALL_CHECKS]
+        results: list[CheckResult] = [
+            check_litellm_import(offline=True)
+            if probe_local_stdio and fn is check_litellm_import
+            else fn()
+            for fn in _ALL_CHECKS
+        ]
         if probe_local_stdio:
             results.extend(asyncio.run(_probe_local_stdio()))
 
