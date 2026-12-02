@@ -89,6 +89,17 @@ class _CodexRuntime:
             cwd=self.working_directory,
             metadata={},
         )
+        if "Whole Product Integration Contract" in prompt:
+            yield AgentMessage(
+                type="result",
+                content=(
+                    '{"review_summary":"cohesive","fixes_applied":[],'
+                    '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                ),
+                data={"subtype": "success"},
+                resume_handle=handle,
+            )
+            return
         yield AgentMessage(
             type="system",
             content=f"Session initialized: {CODEX_THREAD}",

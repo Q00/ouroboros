@@ -113,6 +113,23 @@ class _GalaxyRuntime:
     ) -> Any:
         del tools, system_prompt, resume_handle, resume_session_id
         self.prompts.append(prompt)
+        if "Whole Product Integration Contract" in prompt:
+            yield AgentMessage(
+                type="result",
+                content=(
+                    '{"review_summary":"cohesive","fixes_applied":[],'
+                    '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                ),
+                data={"subtype": "success"},
+                resume_handle=RuntimeHandle(
+                    backend="opencode",
+                    kind="implementation_session",
+                    native_session_id=f"integration-{len(self.prompts)}",
+                    cwd=self.working_directory,
+                    metadata={},
+                ),
+            )
+            return
         workspace = Path(self.working_directory)
         (workspace / "index.html").write_text("<canvas id='galaxy'></canvas>\n", encoding="utf-8")
         written = ["index.html"]
@@ -244,8 +261,11 @@ async def test_the_shared_attempt_prompt_names_every_criterion_and_its_artifacts
     runtime = _GalaxyRuntime(str(tmp_path), writes_rotation_test=True)
     _, result = await _run(runtime, _seed(), gated=gated)
 
-    assert len(runtime.prompts) == 1
-    prompt = runtime.prompts[0]
+    worker_prompts = [
+        prompt for prompt in runtime.prompts if "Whole Product Integration Contract" not in prompt
+    ]
+    assert len(worker_prompts) == 1
+    prompt = worker_prompts[0]
     assert USER_REQUEST in prompt
     assert _build_covered_criteria_block(_seed().acceptance_criteria) in prompt
     assert f"1. {RENDER_CRITERION}" in prompt
@@ -321,9 +341,14 @@ async def test_per_criterion_prompts_without_a_shared_attempt_are_unchanged(tmp_
         )
         await _run(runtime, seed, plan)
 
-        assert len(runtime.prompts) == 2
-        render_prompt, rotation_prompt = runtime.prompts
-        for prompt in runtime.prompts:
+        worker_prompts = [
+            prompt
+            for prompt in runtime.prompts
+            if "Whole Product Integration Contract" not in prompt
+        ]
+        assert len(worker_prompts) == 2
+        render_prompt, rotation_prompt = worker_prompts
+        for prompt in worker_prompts:
             assert COVERED_HEADING not in prompt
         # Each AC carries its own contract only, exactly as the single-AC block renders it.
         assert rotation_block in rotation_prompt
