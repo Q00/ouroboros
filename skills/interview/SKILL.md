@@ -113,6 +113,7 @@ and the interview runs in-process, opt in on start. Present both returned propos
 their model-cited unverified evidence and uncertainty, and the neither path before the open question. They
 are model hypotheses, not user decisions: neither a recommendation, silence, nor
 a bulk approval confirms an item. The server does not verify that the two ideas genuinely
+<<<<<<< ours
 compete or that the cited evidence supports them. If the person explicitly confirms an
 individual exact item, call `ouroboros_interview` with `session_id`, that item's
 `opening_confirm_item_id`, `opening_user_confirmed: true` and the current
@@ -130,6 +131,21 @@ each decision use the returned revision; if stale, resume and show the current i
 before asking again. An edited interpretation is not confirmed: ask the person to
 state their actual requirements in their own words and pass those words unchanged
 as the answer. On resume show the persisted proposals without changing them.
+=======
+compete or that the cited evidence supports them. This path has no item-confirmation operation; ask
+the person to state their actual requirements in their own words and pass those words
+unchanged as the answer. Never turn an interpretation label into a user decision.
+On resume show the persisted proposals, without inventing or changing them. When
+answering a pending question in an opening session, omit `last_question`: the server
+keeps the question it issued. If a different question was actually shown, do not
+attach the answer to the stored question; clarify the mismatch with the person.
+To reopen after there is no pending question, ask the person for their exact new
+question and confirm the wording with them. Send it as
+`opening_user_followup_question` with the answer and omit `last_question`. Never
+send a proposal, model-generated question, or host-rewritten text in this field.
+The server relies on the host's statement that this is the person's own question;
+text matching cannot establish its origin or detect every paraphrase.
+>>>>>>> theirs
 
 **Optional first-question batch:** Only if the person explicitly asks for several
 questions at once, and the tool schema offers `structured_first_batch`, start in
