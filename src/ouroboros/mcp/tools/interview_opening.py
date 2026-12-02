@@ -123,12 +123,18 @@ def opening_followup_parameters() -> tuple[Any, ...]:
 def validate_reopen_question(
     state: "InterviewState", last_question: Any, explicit_question: Any
 ) -> str | None:
-    if state.proposed_opening is not None:
+    if state.proposed_opening is not None or state.inline_material is not None:
         proposed_texts = (
             value.casefold()
-            for item in state.proposed_opening.interpretations
+            for item in (state.proposed_opening.interpretations if state.proposed_opening else ())
             for value in (item.interpretation, item.evidence, item.uncertainty)
         )
+        material_values = ()
+        if state.inline_material is not None and state.inline_material.draft is not None:
+            material_values = (
+                *state.inline_material.draft.source_quotes,
+                *state.inline_material.draft.inferred_assumptions,
+            )
         if (
             last_question is not None
             or not isinstance(explicit_question, str)
@@ -139,13 +145,19 @@ def validate_reopen_question(
                 or (len(value) >= 8 and value in explicit_question.casefold())
                 for value in proposed_texts
             )
+            or any(
+                len(value) >= 8 and value.casefold() in explicit_question.casefold()
+                for value in material_values
+            )
         ):
             return (
                 "To reopen this session, supply only the person's exact new question as "
                 "opening_user_followup_question; do not use a model proposal."
             )
     elif explicit_question is not None:
-        return "opening_user_followup_question requires an opening-interpretation session"
+        return (
+            "opening_user_followup_question requires an opening-interpretation or material session"
+        )
     elif not last_question:
         return (
             "Cannot record answer - the previous round is already answered and no follow-up "
