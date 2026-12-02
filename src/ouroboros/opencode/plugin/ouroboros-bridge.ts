@@ -781,10 +781,53 @@ async function dispatch(
 
 export const OuroborosBridge: Plugin = async (ctx) => {
   log(`INIT dir=${ctx.directory ?? "?"} timeout=${CHILD_TIMEOUT_MS}ms`)
+  // A nonstandard server name must be explicitly nominated by the operator.
+  // A matching suffix alone cannot identify the server behind an MCP tool.
+  let bridgeConfig: unknown
+  const customNamespaces = (): Set<string> => {
+    const next = new Set<string>()
+    const mcp = (bridgeConfig && typeof bridgeConfig === "object")
+      ? (bridgeConfig as { mcp?: unknown }).mcp : undefined
+    if (mcp && typeof mcp === "object" && !Array.isArray(mcp)) {
+      const servers = mcp as Record<string, unknown>
+      const keys = Object.keys(mcp)
+      const sanitize = (key: string) => key.replace(/[^a-zA-Z0-9_-]/g, "_")
+      for (const name of keys) {
+        if (!name) continue
+        const entry = servers[name]
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
+        const server = entry as { type?: unknown; enabled?: unknown; command?: unknown; environment?: unknown }
+        if (server.type !== "local" || (server.enabled !== undefined && server.enabled !== true)
+          || !Array.isArray(server.command) || server.command.length === 0
+          || typeof server.command[0] !== "string" || !server.command[0]
+          || !server.command.every((arg: unknown) => typeof arg === "string")
+          || !server.environment
+          || typeof server.environment !== "object" || Array.isArray(server.environment)
+          || !Object.hasOwn(server.environment, "OUROBOROS_OPENCODE_BRIDGE")
+          || (server.environment as Record<string, unknown>).OUROBOROS_OPENCODE_BRIDGE !== "1") continue
+        const namespace = sanitize(name)
+        // OpenCode flattens server and tool names into one string. Equal or
+        // prefix-related namespaces cannot be attributed from that string.
+        const ambiguous = keys.some((key) => {
+          if (key === name) return false
+          const other = sanitize(key)
+          return other === namespace || other.startsWith(`${namespace}_`) || namespace.startsWith(`${other}_`)
+        })
+        if (!ambiguous) next.add(namespace)
+      }
+    }
+    return next
+  }
   return {
+    config: async (config: unknown) => {
+      // OpenCode passes one shared merged config through its hooks. Read it at
+      // dispatch time as a later plugin may still add a colliding server key.
+      bridgeConfig = config
+    },
     "tool.execute.before": async (input: { readonly tool: string; readonly sessionID: string }) => {
       if (isRalphOwnedSession(input.sessionID)
-        && (input.tool === "ouroboros_ouroboros_ralph" || input.tool === "ouroboros_ouroboros_start_ralph")) {
+        && ["ouroboros", ...customNamespaces()].some((namespace) =>
+          input.tool === `${namespace}_ouroboros_ralph` || input.tool === `${namespace}_ouroboros_start_ralph`)) {
         throw new NestedRalphError(input.sessionID, input.tool)
       }
     },
@@ -795,7 +838,8 @@ export const OuroborosBridge: Plugin = async (ctx) => {
       let rescue: { out: Output; prefix?: string; shape: string; label: string } | null = null
       try {
         if (!input || typeof input !== "object") return
-        if (typeof input.tool !== "string" || !input.tool.startsWith("ouroboros_")) return
+        if (typeof input.tool !== "string" || (!input.tool.startsWith("ouroboros_")
+          && ![...customNamespaces()].some((namespace) => input.tool.startsWith(`${namespace}_ouroboros_`)))) return
         if (!output || typeof output !== "object") return
 
         const out = output as Output

@@ -229,6 +229,45 @@ path to `opencode.json`:
 }
 ```
 
+### Custom local MCP server name
+
+The default MCP server key is `ouroboros`. If you deliberately register the
+same local server under a different key, opt that entry into this bridge by
+adding `OUROBOROS_OPENCODE_BRIDGE` to **that server's** environment:
+
+```json
+{
+  "mcp": {
+    "my-ouroboros": {
+      "type": "local",
+      "command": ["ouroboros", "mcp", "serve"],
+      "environment": {"OUROBOROS_OPENCODE_BRIDGE": "1"}
+    }
+  }
+}
+```
+
+Keep the command and any existing environment settings appropriate to your
+installation; the example shows only the relevant fields. Restart OpenCode
+after changing its configuration. The marker is an operator selection, not
+verification of a server's executable or identity: add it only to an Ouroboros
+server you trust. It is supported for enabled local entries, not remote servers.
+
+OpenCode normalizes characters outside letters, digits, `_`, and `-` to `_`
+in tool namespaces, then flattens the server and tool names into one string.
+If another configured MCP key normalizes to the same namespace or to an
+underscore-delimited prefix of it (in either direction), the bridge ignores
+the marked custom key rather than attribute another server's tool calls to it.
+Rename the conflicting key to use the custom registration. The standard
+`ouroboros` entry retains its existing behavior. The hook receives only a
+flattened tool name, not its source, so also ensure that no non-MCP plugin or
+built-in tool uses the same flattened name as a marked server's Ouroboros tool.
+
+For a marked custom key, the bridge dispatches envelopes and applies the live
+registered-child nested Ralph guard before the MCP call. The guard does not
+establish child provenance for other runtimes, host-native descendants, or a
+bridge process that has restarted and lost its in-memory child registry.
+
 ## Verifying the plugin
 
 In an OpenCode session with Ouroboros MCP tools available:

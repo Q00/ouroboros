@@ -150,9 +150,11 @@ ouroboros_lateral_think persona="all"
 > `OUROBOROS_CHILD_TIMEOUT_MS` is the only environment knob the bridge reads
 > (`opencode/plugin/ouroboros-bridge.ts:38`). Retry counts are compile-time
 > constants there — `PATCH_RETRIES = 3` and `RESOLVE_RETRIES = 5` (`:40-41`) —
-> and neither is overridable.
+> and neither is overridable. The custom-server marker below is read from the
+> OpenCode MCP configuration, not from the bridge process environment.
 
-See the full plugin guide: **[OpenCode Subagent Bridge](../guides/opencode-subagent-bridge.md)**.
+For an explicitly selected custom local MCP server key, see the setup and
+scope of the nested Ralph guard in the **[OpenCode Subagent Bridge guide](../guides/opencode-subagent-bridge.md#custom-local-mcp-server-name)**.
 
 ## Path 2 — Subprocess Runtime (fallback)
 

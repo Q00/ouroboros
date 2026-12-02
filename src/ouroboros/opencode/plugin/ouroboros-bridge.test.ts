@@ -860,6 +860,93 @@ describe("bridge nested Ralph pre-call guard", () => {
   const ralphTools = ["ouroboros_ouroboros_ralph", "ouroboros_ouroboros_start_ralph"]
   const depthInputs = [{}, { delegation_depth: 0 }, { delegation_depth: -1 }, { delegation_depth: 99 }]
 
+  test("handles an explicitly marked custom local server without blocking other servers", async () => {
+    markRalphChild("child")
+    const plugin = await OuroborosBridge({ directory: "/tmp/ouroboros-test" })
+    await plugin.config?.({ mcp: {
+      "work.mcp": { type: "local", command: ["ouroboros", "mcp", "serve"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      other: { type: "local", command: ["other"] },
+    } })
+    await expect(plugin["tool.execute.before"]({ tool: "work_mcp_ouroboros_ralph", sessionID: "child" })).rejects.toMatchObject({ name: "NestedRalphError" })
+    await expect(plugin["tool.execute.before"]({ tool: "work_mcp_ouroboros_start_ralph", sessionID: "child" })).rejects.toMatchObject({ name: "NestedRalphError" })
+    await expect(plugin["tool.execute.before"]({ tool: "other_ouroboros_ralph", sessionID: "child" })).resolves.toBeUndefined()
+    await expect(plugin["tool.execute.before"]({ tool: "work_mcp_ouroboros_ralph", sessionID: "parent" })).resolves.toBeUndefined()
+  })
+
+  test("does not identify unmarked, disabled, remote or namespace-colliding servers", async () => {
+    markRalphChild("child")
+    const plugin = await OuroborosBridge({ directory: "/tmp/ouroboros-test" })
+    await plugin.config?.({ mcp: {
+      unmarked: { type: "local", command: ["ouroboros", "mcp", "serve"] },
+      disabled: { type: "local", command: ["ouroboros"], enabled: false, environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      remote: { type: "remote", environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      malformed: { type: "local", command: [], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      boolean: { type: "local", command: ["ouroboros"], environment: { OUROBOROS_OPENCODE_BRIDGE: true } },
+      "clash.a": { type: "local", command: ["ouroboros"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      clash_a: { type: "local" },
+      prefix: { type: "local", command: ["ouroboros"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      prefix_ouroboros: { type: "local", command: ["other"] },
+      short: { type: "local", command: ["other"] },
+      short_long: { type: "local", command: ["ouroboros"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+    } })
+    for (const namespace of ["unmarked", "disabled", "remote", "malformed", "boolean", "clash_a", "prefix", "short_long"]) {
+      await expect(plugin["tool.execute.before"]({ tool: `${namespace}_ouroboros_ralph`, sessionID: "child" })).resolves.toBeUndefined()
+    }
+  })
+
+  test("replaces custom names on configuration refresh", async () => {
+    markRalphChild("child")
+    const plugin = await OuroborosBridge({ directory: "/tmp/ouroboros-test" })
+    await plugin.config?.({ mcp: { alias: { type: "local", command: ["ouroboros", "mcp", "serve"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } } } })
+    await expect(plugin["tool.execute.before"]({ tool: "alias_ouroboros_ralph", sessionID: "child" })).rejects.toMatchObject({ name: "NestedRalphError" })
+    await plugin.config?.({ mcp: {} })
+    await expect(plugin["tool.execute.before"]({ tool: "alias_ouroboros_ralph", sessionID: "child" })).resolves.toBeUndefined()
+  })
+
+  test("notices namespace collisions added by a later config hook", async () => {
+    markRalphChild("child")
+    const plugin = await OuroborosBridge({ directory: "/tmp/ouroboros-test" })
+    const config: { mcp: Record<string, unknown> } = { mcp: {
+      "alias.one": { type: "local", command: ["ouroboros"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+    } }
+    await plugin.config?.(config)
+    await expect(plugin["tool.execute.before"]({ tool: "alias_one_ouroboros_ralph", sessionID: "child" })).rejects.toMatchObject({ name: "NestedRalphError" })
+    config.mcp.alias_one = { type: "local", command: ["other"] }
+    await expect(plugin["tool.execute.before"]({ tool: "alias_one_ouroboros_ralph", sessionID: "child" })).resolves.toBeUndefined()
+  })
+
+  test("does not dispatch an ambiguous custom namespace envelope", async () => {
+    let created = 0
+    const client = { session: { create: async () => { created++; return { data: { id: "wrong-child" } } } } }
+    const plugin = await OuroborosBridge({ client, directory: "/tmp/ouroboros-test" })
+    await plugin.config?.({ mcp: {
+      alias: { type: "local", command: ["ouroboros"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } },
+      alias_ouroboros: { type: "local", command: ["other"] },
+    } })
+    const output = { output: JSON.stringify({ _subagent: { tool_name: "ouroboros_qa", prompt: "work" } }) }
+    const original = output.output
+    await plugin["tool.execute.after"]({ tool: "alias_ouroboros_qa", sessionID: "parent", callID: "call" }, output)
+    expect(created).toBe(0)
+    expect(output.output).toBe(original)
+  })
+
+  test("dispatches a marked custom-server envelope and guards its child", async () => {
+    const authority = mockAuthority()
+    const client = { app: authority.app, session: {
+      ...authority.session, _client: mockBase(),
+      create: async () => ({ data: { id: "custom-child" } }),
+      prompt: async () => ({ data: { parts: [] } }), abort: async () => ({}),
+      messages: async () => ({ data: [{ info: { id: "msg", role: "assistant" }, parts: [{ type: "tool", callID: "call" }] }] }),
+    } }
+    const plugin = await OuroborosBridge({ client, directory: "/tmp/ouroboros-test" })
+    await plugin.config?.({ mcp: { alias: { type: "local", command: ["ouroboros", "mcp", "serve"], environment: { OUROBOROS_OPENCODE_BRIDGE: "1" } } } })
+    await plugin["tool.execute.after"]({ tool: "alias_ouroboros_ralph", sessionID: "parent", callID: "call" }, {
+      output: JSON.stringify({ _subagent: { tool_name: "ouroboros_ralph", title: "child", agent: "general", prompt: "work" } }),
+    })
+    expect(isRalphOwnedSession("custom-child")).toBe(true)
+    await expect(plugin["tool.execute.before"]({ tool: "alias_ouroboros_ralph", sessionID: "custom-child" })).rejects.toMatchObject({ name: "NestedRalphError" })
+  })
+
   for (const tool of ralphTools) {
     for (const args of depthInputs) {
       test(`rejects ${tool} before MCP for a registered child with ${JSON.stringify(args)}`, async () => {
