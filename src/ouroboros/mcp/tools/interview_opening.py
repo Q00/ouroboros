@@ -52,6 +52,42 @@ def validate_opening_args(arguments: dict[str, Any], plugin: bool) -> str | None
     return None
 
 
+def plugin_interview_blocker(state: "InterviewState") -> str | None:
+    """Reject incompatible sessions before plugin state or dispatch changes."""
+    from ouroboros.mcp.tools.interview_batch import pending_batch
+
+    if pending_batch(state):
+        return "Pending batches require in-process handling"
+    if state.proposed_opening is not None:
+        return "Opening interpretations require in-process handling"
+    return None
+
+
+def safe_synthesis_question(state: "InterviewState", last_question: Any) -> str:
+    """Keep model-proposed opening text out of synthesis provenance."""
+    if state.proposed_opening is not None:
+        if state.rounds and state.rounds[-1].user_response is None:
+            return state.rounds[-1].question
+        return "[driver safe-default finalization]"
+    return last_question or "[driver safe-default finalization]"
+
+
+def validate_reopen_question(state: "InterviewState", last_question: Any) -> str | None:
+    """Do not admit caller-authored questions in an opening-proposal session."""
+    if state.proposed_opening is not None:
+        return (
+            "Cannot record a caller-supplied follow-up question in a session with opening "
+            "interpretations; start a new interview to continue."
+        )
+    if not last_question:
+        return (
+            "Cannot record answer - the previous round is already answered and no follow-up "
+            "question was provided. When reopening a completed interview (Seed-ready challenge), "
+            "pass the new probe question as 'last_question' alongside 'answer'."
+        )
+    return None
+
+
 async def opening_question(
     engine: "InterviewEngine", state: "InterviewState", calibration: "InterviewCalibration | None"
 ) -> Result[str, ProviderError | ValidationError]:
