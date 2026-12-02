@@ -3001,7 +3001,7 @@ class InterviewHandler:
                     is_brownfield=state.is_brownfield,
                 )
 
-            if not state.rounds and last_question:
+            if not state.rounds and last_question and state.proposed_opening is None:
                 pending_question = last_question
             elif not state.rounds:
                 return Result.err(
@@ -3049,7 +3049,7 @@ class InterviewHandler:
                 presentation = state.rounds[-1].first_question_presentation
                 pending_question = (
                     issued
-                    if presentation
+                    if presentation or state.proposed_opening is not None
                     else (
                         issued
                         if echo_carries_dispatch(last_question)
@@ -3057,17 +3057,11 @@ class InterviewHandler:
                     )
                 )
             else:
-                if not last_question:
-                    return Result.err(
-                        MCPToolError(
-                            "Cannot record answer - the previous round is "
-                            "already answered and no follow-up question was "
-                            "provided. When reopening a completed interview "
-                            "(Seed-ready challenge), pass the new probe "
-                            "question as 'last_question' alongside 'answer'.",
-                            tool_name="ouroboros_interview",
-                        )
-                    )
+                from ouroboros.mcp.tools.interview_opening import validate_reopen_question
+
+                error = validate_reopen_question(state, last_question)
+                if error:
+                    return Result.err(MCPToolError(error, tool_name="ouroboros_interview"))
                 pending_question = last_question
 
             intent_guard_report = _guard_interview_answer(

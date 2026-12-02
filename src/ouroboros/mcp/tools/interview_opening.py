@@ -52,6 +52,22 @@ def validate_opening_args(arguments: dict[str, Any], plugin: bool) -> str | None
     return None
 
 
+def validate_reopen_question(state: "InterviewState", last_question: Any) -> str | None:
+    """Do not admit caller-authored questions in an opening-proposal session."""
+    if state.proposed_opening is not None:
+        return (
+            "Cannot record a caller-supplied follow-up question in a session with opening "
+            "interpretations; start a new interview to continue."
+        )
+    if not last_question:
+        return (
+            "Cannot record answer - the previous round is already answered and no follow-up "
+            "question was provided. When reopening a completed interview (Seed-ready challenge), "
+            "pass the new probe question as 'last_question' alongside 'answer'."
+        )
+    return None
+
+
 async def opening_question(
     engine: "InterviewEngine", state: "InterviewState", calibration: "InterviewCalibration | None"
 ) -> Result[str, ProviderError | ValidationError]:

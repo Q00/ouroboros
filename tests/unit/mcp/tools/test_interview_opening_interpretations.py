@@ -237,3 +237,67 @@ async def test_failed_proposal_save_does_not_report_or_persist_it(tmp_path):
     saved = list(tmp_path.glob("interview_*.json"))
     assert len(saved) == 1
     assert "SENTINEL_ALPHA" not in saved[0].read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_sdk_echo_of_opening_cannot_promote_proposals(tmp_path):
+    from mcp import Client
+    from mcp.server import MCPServer
+
+    from ouroboros.mcp.server.adapter import MCPServerAdapter
+
+    llm = SimpleNamespace(
+        complete=AsyncMock(
+            side_effect=[
+                Result.ok(SimpleNamespace(content=_proposal())),
+                Result.ok(SimpleNamespace(content="What else?")),
+                Result.ok(SimpleNamespace(content="Anything more?")),
+            ]
+        )
+    )
+    engine = InterviewEngine(llm_adapter=llm, state_dir=tmp_path, model="synthetic")
+    handler = InterviewHandler(interview_engine=engine, llm_adapter=llm, data_dir=tmp_path)
+    handler._create_interview_engine = lambda: (engine, llm)
+    server = MCPServerAdapter(name="opening-echo-test")
+    server.register_tool(handler)
+    with patch.object(MCPServer, "run_stdio_async", new=AsyncMock()):
+        await server.serve(transport="stdio")
+    async with Client(server._mcp_server, mode="auto") as client:
+        started = await client.call_tool(
+            "ouroboros_interview",
+            {"initial_context": "Build a tool", "propose_opening_interpretations": True},
+        )
+        sid = started.meta["session_id"]
+        display = (await engine.load_state(sid)).value.proposed_opening.render()
+        assert display in started.content[0].text
+        assert "SENTINEL_ALPHA" in display
+        answered = await client.call_tool(
+            "ouroboros_interview",
+            {
+                "session_id": sid,
+                "answer": "Neither; I want a simple personal tool.",
+                "last_question": display,
+            },
+        )
+        assert not answered.is_error
+        later = await client.call_tool(
+            "ouroboros_interview",
+            {"session_id": sid, "answer": "It is for me.", "last_question": display},
+        )
+        assert not later.is_error
+        completed = (await engine.load_state(sid)).value
+        completed.rounds.pop()  # No server-issued question is pending on reopen.
+        assert (await engine.save_state(completed)).is_ok
+        reopened = await client.call_tool(
+            "ouroboros_interview",
+            {"session_id": sid, "answer": "yes", "last_question": display},
+        )
+        assert reopened.is_error
+    state = (await engine.load_state(sid)).value
+    assert state.rounds[1].question == "What else?"
+    assert "SENTINEL_ALPHA" not in state.rounds[0].question
+    assert "SENTINEL_BETA" not in state.rounds[0].question
+    context = SeedGenerator._build_interview_context(object.__new__(SeedGenerator), state)
+    assert "SENTINEL_ALPHA" not in context
+    assert "SENTINEL_BETA" not in context
+    assert "personal tool" in context
