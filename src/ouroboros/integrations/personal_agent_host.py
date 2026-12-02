@@ -1,0 +1,920 @@
+"""Explicit personal-agent host contract for Ouroboros.
+
+This module is a deliberately small adapter at the edge of the system.  It
+does not implement an agent loop, a provider client, or a platform-specific
+callback API.  A personal-agent host supplies a callable MCP tool transport;
+the adapter then translates one *explicit* invocation into Ouroboros's
+existing ``start_auto``/job lifecycle and host-driven dispatch contract.
+
+The Grok Build CLI runtime is intentionally not used here.  That runtime owns
+a local ``grok`` subprocess.  This adapter instead assumes that the calling
+host can reach the public Ouroboros MCP tools and, when the selected runtime is
+``host``, can execute the worker described by ``pending_host_dispatches``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+import shlex
+from typing import Any, Protocol
+from uuid import uuid4
+
+HOST_ADAPTER_PROTOCOL = "ouroboros.personal-agent-host/v1"
+GROK_BOT_HOST_NAME = "grok_bot"
+
+START_AUTO_TOOL = "ouroboros_start_auto"
+JOB_WAIT_TOOL = "ouroboros_job_wait"
+JOB_RESULT_TOOL = "ouroboros_job_result"
+CANCEL_JOB_TOOL = "ouroboros_cancel_job"
+SUBMIT_FANOUT_TOOL = "ouroboros_submit_fanout_results"
+
+REQUIRED_HOST_TOOLS: tuple[str, ...] = (
+    START_AUTO_TOOL,
+    JOB_WAIT_TOOL,
+    JOB_RESULT_TOOL,
+    SUBMIT_FANOUT_TOOL,
+)
+
+_DEFAULT_INVOCATION_PREFIXES: tuple[str, ...] = ("/ouroboros", "ooo auto")
+_RESUME_WORDS = frozenset({"resume", "--resume"})
+
+
+class HostToolTransport(Protocol):
+    """Minimal public seam a host integration must provide.
+
+    The returned value may be an Ouroboros ``MCPToolResult``, an MCP SDK
+    result, or a JSON-like wire mapping.  Normalization happens at this
+    boundary so host adapters do not depend on a particular MCP SDK version.
+    """
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Call one public Ouroboros MCP tool."""
+
+
+class HostAdapterError(RuntimeError):
+    """A host invocation or Ouroboros lifecycle response failed closed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool_name: str | None = None,
+        response: HostToolResponse | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.tool_name = tool_name
+        self.response = response
+
+
+class HostSubmissionError(HostAdapterError):
+    """A host dispatch result was rejected or became stale."""
+
+
+@dataclass(frozen=True, slots=True)
+class HostToolResponse:
+    """SDK-neutral snapshot of one MCP tool response."""
+
+    tool_name: str
+    is_error: bool = False
+    text: str = ""
+    meta: Mapping[str, Any] = field(default_factory=dict)
+    structured_content: Any = None
+    raw: Any = field(default=None, repr=False, compare=False)
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        """Return the machine-readable response payload.
+
+        MCP ``meta`` is the compatibility surface used by Ouroboros's older
+        clients; ``structuredContent`` is authoritative when both carry the
+        same key.  Keeping both in the merge preserves the current server
+        contract while allowing newer hosts to use structured content.
+        """
+        payload = dict(self.meta)
+        if isinstance(self.structured_content, Mapping):
+            payload.update(self.structured_content)
+        elif self.structured_content is not None:
+            payload.setdefault("structured_content", self.structured_content)
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class HostInvocation:
+    """A parsed, explicitly authorized host request."""
+
+    request_id: str
+    host_session_id: str | None
+    raw_message: str
+    command_prefix: str
+    goal: str | None = None
+    resume_auto_session_id: str | None = None
+    explicit: bool = True
+
+    @property
+    def is_resume(self) -> bool:
+        """Whether this invocation resumes a persisted auto session."""
+        return self.resume_auto_session_id is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe request record suitable for host logs."""
+        return {
+            "request_id": self.request_id,
+            "host_session_id": self.host_session_id,
+            "raw_message": self.raw_message,
+            "command_prefix": self.command_prefix,
+            "goal": self.goal,
+            "resume_auto_session_id": self.resume_auto_session_id,
+            "explicit": self.explicit,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PendingHostDispatch:
+    """A single actionable worker request emitted by ``job_wait``."""
+
+    dispatch_id: str
+    fanout_id: str
+    session_id: str
+    result_correlation_key: str
+    submit_tool: str
+    prompt: str
+    working_directory: str | None
+    actionable: bool
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the exact host work handoff plus normalized convenience fields."""
+        return {
+            "dispatch_id": self.dispatch_id,
+            "fanout_id": self.fanout_id,
+            "session_id": self.session_id,
+            "result_correlation_key": self.result_correlation_key,
+            "submit_tool": self.submit_tool,
+            "prompt": self.prompt,
+            "working_directory": self.working_directory,
+            "actionable": self.actionable,
+            "raw": _json_copy(self.raw),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HostCapabilityNegotiation:
+    """Result of checking whether a host can consume this adapter contract."""
+
+    protocol: str
+    checked: bool
+    supported: bool
+    required_tools: tuple[str, ...]
+    missing_tools: tuple[str, ...]
+    explicit_invocation_only: bool = True
+    runtime_backend: str = "host"
+    resume_supported: bool = True
+    host_dispatch_supported: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a wire-safe negotiation result."""
+        return {
+            "protocol": self.protocol,
+            "checked": self.checked,
+            "supported": self.supported,
+            "required_tools": list(self.required_tools),
+            "missing_tools": list(self.missing_tools),
+            "explicit_invocation_only": self.explicit_invocation_only,
+            "runtime_backend": self.runtime_backend,
+            "resume_supported": self.resume_supported,
+            "host_dispatch_supported": self.host_dispatch_supported,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HostExecutionReceipt:
+    """Correlated lifecycle state returned to a personal-agent host.
+
+    The evidence fields are intentionally additive views over the raw MCP
+    payload.  Unknown fields are retained in ``state`` so a newer Ouroboros
+    server can add evaluation or verification evidence without breaking an
+    older host adapter.
+    """
+
+    host_name: str
+    invocation: HostInvocation
+    auto_session_id: str
+    job_id: str
+    status: str
+    cursor: int = 0
+    is_terminal: bool = False
+    result_available: bool = False
+    links: Mapping[str, Any] = field(default_factory=dict)
+    pending_host_dispatches: tuple[PendingHostDispatch, ...] = ()
+    seed: Mapping[str, Any] = field(default_factory=dict)
+    execution: Mapping[str, Any] = field(default_factory=dict)
+    evaluation: Mapping[str, Any] = field(default_factory=dict)
+    verification: Mapping[str, Any] = field(default_factory=dict)
+    failure: Mapping[str, Any] = field(default_factory=dict)
+    recovery: Mapping[str, Any] = field(default_factory=dict)
+    state: Mapping[str, Any] = field(default_factory=dict)
+    last_submission: Mapping[str, Any] = field(default_factory=dict)
+    start_response: HostToolResponse | None = field(default=None, repr=False, compare=False)
+    last_response: HostToolResponse | None = field(default=None, repr=False, compare=False)
+    result_response: HostToolResponse | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def resume_arguments(self) -> dict[str, str]:
+        """Return the exact arguments needed to resume this auto session."""
+        return {"resume": self.auto_session_id}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a complete host-facing, JSON-safe receipt."""
+        return {
+            "protocol": HOST_ADAPTER_PROTOCOL,
+            "host": self.host_name,
+            "request": self.invocation.to_dict(),
+            "auto_session_id": self.auto_session_id,
+            "job_id": self.job_id,
+            "status": self.status,
+            "cursor": self.cursor,
+            "is_terminal": self.is_terminal,
+            "result_available": self.result_available,
+            "links": _json_copy(self.links),
+            "pending_host_dispatches": [
+                dispatch.to_dict() for dispatch in self.pending_host_dispatches
+            ],
+            "seed": _json_copy(self.seed),
+            "execution": _json_copy(self.execution),
+            "evaluation": _json_copy(self.evaluation),
+            "verification": _json_copy(self.verification),
+            "failure": _json_copy(self.failure),
+            "recovery": _json_copy(self.recovery),
+            "state": _json_copy(self.state),
+            "last_submission": _json_copy(self.last_submission),
+            "resume": {
+                "tool": START_AUTO_TOOL,
+                "arguments": self.resume_arguments,
+            },
+        }
+
+
+@dataclass(slots=True)
+class MCPToolTransport:
+    """Adapt an MCP server/client object or callable to ``HostToolTransport``."""
+
+    target: Any
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Call ``target.call_tool`` without importing an optional MCP SDK."""
+        caller = getattr(self.target, "call_tool", self.target)
+        if not callable(caller):
+            raise TypeError("MCPToolTransport target must expose callable call_tool")
+        return await caller(name, arguments)
+
+
+def _json_copy(value: Any) -> Any:
+    """Detach a JSON-like value without requiring every host to use a model class."""
+    if isinstance(value, Mapping):
+        return {str(key): _json_copy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_copy(item) for item in value]
+    return value
+
+
+def _model_mapping(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, Mapping):
+        return dict(value)
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump(by_alias=True, mode="json", exclude_none=False)
+        except TypeError:
+            dumped = model_dump()
+        return dict(dumped) if isinstance(dumped, Mapping) else None
+    return None
+
+
+def _unwrap_result(value: Any) -> Any:
+    """Unwrap Ouroboros's ``Result`` without importing the core type."""
+    if hasattr(value, "is_err") and hasattr(value, "value"):
+        if bool(value.is_err):
+            error = getattr(value, "error", "MCP tool call failed")
+            raise HostAdapterError(str(error))
+        return value.value
+    return value
+
+
+def normalize_tool_response(tool_name: str, value: Any) -> HostToolResponse:
+    """Normalize common MCP SDK, Ouroboros, and wire response shapes."""
+    value = _unwrap_result(value)
+    if isinstance(value, HostToolResponse):
+        return value
+
+    # Avoid importing the optional MCP package; the internal result exposes
+    # the same attributes as the SDK mapping boundary.
+    meta = _model_mapping(getattr(value, "meta", None)) or {}
+    structured = getattr(value, "structured_content", None)
+    if structured is None:
+        structured = getattr(value, "structuredContent", None)
+    is_error = bool(getattr(value, "is_error", getattr(value, "isError", False)))
+    content = getattr(value, "content", None)
+    raw_mapping = _model_mapping(value)
+    if raw_mapping is not None:
+        meta = _model_mapping(raw_mapping.get("meta")) or meta
+        if structured is None:
+            structured = raw_mapping.get("structuredContent", raw_mapping.get("structured_content"))
+        is_error = bool(raw_mapping.get("isError", raw_mapping.get("is_error", is_error)))
+        content = raw_mapping.get("content", content)
+        envelope_keys = {
+            "content",
+            "isError",
+            "is_error",
+            "meta",
+            "structuredContent",
+            "structured_content",
+        }
+        direct_payload = {
+            key: item for key, item in raw_mapping.items() if key not in envelope_keys
+        }
+        if not meta and structured is None and content is None and direct_payload:
+            # A tiny fake or a host-side shim may return the structured payload
+            # directly.  Accept that shape at the edge, while all production
+            # MCP calls still use the standard envelope.
+            structured = direct_payload
+
+    text = _content_text(content)
+    if not text and isinstance(value, str):
+        text = value
+    return HostToolResponse(
+        tool_name=tool_name,
+        is_error=is_error,
+        text=text,
+        meta=meta,
+        structured_content=structured,
+        raw=value,
+    )
+
+
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, Sequence) or isinstance(content, (str, bytes, bytearray)):
+        return ""
+    values: list[str] = []
+    for item in content:
+        mapping = _model_mapping(item)
+        if mapping is None:
+            continue
+        text = mapping.get("text")
+        if isinstance(text, str) and text:
+            values.append(text)
+    return "\n".join(values)
+
+
+def _new_request_id() -> str:
+    return f"hostreq_{uuid4().hex}"
+
+
+def _normalized_session_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
+def parse_explicit_invocation(
+    message: str,
+    *,
+    host_session_id: str | None = None,
+    prefixes: Iterable[str] = _DEFAULT_INVOCATION_PREFIXES,
+    request_id: str | None = None,
+) -> HostInvocation | None:
+    """Parse a command only when it starts with an exact supported prefix.
+
+    Ordinary messages return ``None`` and are never sent to an Ouroboros
+    tool.  Supported forms are ``/ouroboros <goal>`` and ``ooo auto <goal>``;
+    resume forms are ``/ouroboros resume <auto_session_id>`` and
+    ``ooo auto --resume <auto_session_id>``.  Prefix matching is
+    case-insensitive, while the goal is preserved verbatim.
+    """
+    if not isinstance(message, str):
+        raise HostAdapterError("host message must be a string")
+    stripped = message.strip()
+    if not stripped:
+        return None
+
+    normalized_prefixes = tuple(
+        prefix.strip() for prefix in prefixes if isinstance(prefix, str) and prefix.strip()
+    )
+    for prefix in sorted(normalized_prefixes, key=len, reverse=True):
+        prefix_folded = prefix.casefold()
+        stripped_folded = stripped.casefold()
+        if (
+            stripped_folded != prefix_folded
+            and not stripped_folded.startswith(f"{prefix_folded} ")
+            and not (
+                len(stripped) > len(prefix)
+                and stripped_folded.startswith(prefix_folded)
+                and stripped[len(prefix)].isspace()
+            )
+        ):
+            continue
+
+        remainder = stripped[len(prefix) :].strip()
+        if not remainder:
+            raise HostAdapterError(f"{prefix} requires a goal or an auto session id to resume")
+        resume_id = _parse_resume_id(remainder)
+        if resume_id is not None:
+            return HostInvocation(
+                request_id=request_id or _new_request_id(),
+                host_session_id=_normalized_session_id(host_session_id),
+                raw_message=message,
+                command_prefix=prefix,
+                resume_auto_session_id=resume_id,
+            )
+        return HostInvocation(
+            request_id=request_id or _new_request_id(),
+            host_session_id=_normalized_session_id(host_session_id),
+            raw_message=message,
+            command_prefix=prefix,
+            goal=remainder,
+        )
+    return None
+
+
+def _parse_resume_id(remainder: str) -> str | None:
+    try:
+        tokens = shlex.split(remainder)
+    except ValueError as exc:
+        raise HostAdapterError(f"invalid explicit Ouroboros invocation: {exc}") from exc
+    if not tokens:
+        return None
+    first = tokens[0].casefold()
+    if first not in _RESUME_WORDS and not first.startswith("--resume="):
+        return None
+    if first.startswith("--resume="):
+        if len(tokens) != 1:
+            raise HostAdapterError("resume accepts exactly one auto_session_id")
+        candidate = tokens[0].split("=", 1)[1].strip()
+    else:
+        if len(tokens) != 2:
+            raise HostAdapterError("resume accepts exactly one auto_session_id")
+        candidate = tokens[1].strip()
+    if not candidate:
+        raise HostAdapterError("resume requires a non-empty auto_session_id")
+    return candidate
+
+
+class PersonalAgentHostAdapter:
+    """Translate explicit personal-agent requests into existing MCP calls."""
+
+    def __init__(
+        self,
+        transport: HostToolTransport | Callable[[str, dict[str, Any]], Awaitable[Any]],
+        *,
+        host_name: str = "personal_agent",
+        invocation_prefixes: Iterable[str] = _DEFAULT_INVOCATION_PREFIXES,
+        expected_runtime_backend: str | None = "host",
+    ) -> None:
+        self.transport = transport
+        self.host_name = host_name
+        self.invocation_prefixes = tuple(invocation_prefixes)
+        self.expected_runtime_backend = expected_runtime_backend
+
+    @property
+    def required_tools(self) -> tuple[str, ...]:
+        """Return the minimum public MCP surface for this adapter."""
+        return REQUIRED_HOST_TOOLS
+
+    def negotiate(
+        self,
+        advertised_tools: Iterable[str] | None,
+    ) -> HostCapabilityNegotiation:
+        """Check a host's negotiated tool list without making a tool call."""
+        if advertised_tools is None:
+            return HostCapabilityNegotiation(
+                protocol=HOST_ADAPTER_PROTOCOL,
+                checked=False,
+                supported=False,
+                required_tools=REQUIRED_HOST_TOOLS,
+                missing_tools=(),
+            )
+        available = {str(name) for name in advertised_tools}
+        missing = tuple(name for name in REQUIRED_HOST_TOOLS if name not in available)
+        return HostCapabilityNegotiation(
+            protocol=HOST_ADAPTER_PROTOCOL,
+            checked=True,
+            supported=not missing,
+            required_tools=REQUIRED_HOST_TOOLS,
+            missing_tools=missing,
+        )
+
+    def parse(self, message: str, *, host_session_id: str | None = None) -> HostInvocation | None:
+        """Parse a host message without invoking Ouroboros."""
+        return parse_explicit_invocation(
+            message,
+            host_session_id=host_session_id,
+            prefixes=self.invocation_prefixes,
+        )
+
+    async def start(
+        self,
+        message: str,
+        *,
+        host_session_id: str | None = None,
+        cwd: str | None = None,
+    ) -> HostExecutionReceipt | None:
+        """Start a request, returning ``None`` for ordinary host messages."""
+        invocation = self.parse(message, host_session_id=host_session_id)
+        if invocation is None:
+            return None
+        arguments: dict[str, Any]
+        if invocation.is_resume:
+            arguments = {"resume": invocation.resume_auto_session_id}
+        else:
+            arguments = {"goal": invocation.goal}
+        if cwd is not None:
+            normalized_cwd = cwd.strip()
+            if not normalized_cwd:
+                raise HostAdapterError("cwd must not be empty")
+            arguments["cwd"] = normalized_cwd
+
+        response = await self._call(START_AUTO_TOOL, arguments)
+        payload = response.payload
+        runtime_backend = payload.get("runtime_backend")
+        if (
+            self.expected_runtime_backend is not None
+            and runtime_backend != self.expected_runtime_backend
+        ):
+            raise HostAdapterError(
+                "Ouroboros start_auto did not negotiate the expected host runtime "
+                f"(expected={self.expected_runtime_backend!r}, received={runtime_backend!r})",
+                tool_name=START_AUTO_TOOL,
+                response=response,
+            )
+        auto_session_id = _required_text(payload, "auto_session_id", START_AUTO_TOOL)
+        job_id = _required_text(payload, "job_id", START_AUTO_TOOL)
+        return _receipt_from_payload(
+            host_name=self.host_name,
+            invocation=invocation,
+            auto_session_id=auto_session_id,
+            job_id=job_id,
+            payload=payload,
+            response=response,
+            start_response=response,
+        )
+
+    async def wait(
+        self,
+        receipt: HostExecutionReceipt,
+        *,
+        timeout_seconds: int = 5,
+        wait_for: str = "attention_or_ac_change",
+    ) -> HostExecutionReceipt:
+        """Poll a job and expose actionable host dispatches exactly as issued.
+
+        The server caps this long-poll at five seconds.  Using that cap by
+        default keeps a host loop from busy-spinning while still allowing a
+        caller to request an immediate snapshot with ``timeout_seconds=0``.
+        """
+        if timeout_seconds < 0:
+            raise HostAdapterError("timeout_seconds must be non-negative")
+        response = await self._call(
+            JOB_WAIT_TOOL,
+            {
+                "job_id": receipt.job_id,
+                "cursor": receipt.cursor,
+                "timeout_seconds": timeout_seconds,
+                "view": "summary",
+                "stream": "linked",
+                "wait_for": wait_for,
+            },
+        )
+        payload = response.payload
+        pending = _pending_dispatches(payload.get("pending_host_dispatches"), JOB_WAIT_TOOL)
+        return _updated_receipt(receipt, payload, response, pending=pending)
+
+    async def submit_dispatch(
+        self,
+        receipt: HostExecutionReceipt,
+        dispatch: PendingHostDispatch,
+        content: str | Mapping[str, Any] | None = None,
+        *,
+        undispatched: bool = False,
+    ) -> HostExecutionReceipt:
+        """Submit one host worker result through Ouroboros's fail-closed seam."""
+        if not any(
+            item.dispatch_id == dispatch.dispatch_id for item in receipt.pending_host_dispatches
+        ):
+            raise HostSubmissionError(
+                f"dispatch {dispatch.dispatch_id} is not pending for job {receipt.job_id}"
+            )
+        if not dispatch.actionable:
+            raise HostSubmissionError(f"dispatch {dispatch.dispatch_id} is informational only")
+        if not dispatch.session_id:
+            raise HostSubmissionError("host dispatch has no session binding")
+        if dispatch.submit_tool != SUBMIT_FANOUT_TOOL:
+            raise HostSubmissionError(
+                f"host dispatch advertised an unsupported submission tool {dispatch.submit_tool!r}"
+            )
+        if undispatched:
+            result_entry: dict[str, Any] = {"key": "result", "undispatched": True}
+        else:
+            _validate_host_content(content)
+            result_entry = {"key": "result", "content": _json_copy(content)}
+        response = await self._call(
+            dispatch.submit_tool or SUBMIT_FANOUT_TOOL,
+            {
+                "fanout_id": dispatch.fanout_id,
+                "session_id": dispatch.session_id,
+                "correlation_key": dispatch.result_correlation_key,
+                "results": [result_entry],
+            },
+        )
+        payload = response.payload
+        if payload.get("status") != "complete":
+            raise HostSubmissionError(
+                f"Ouroboros rejected host dispatch {dispatch.dispatch_id}: "
+                f"{payload.get('status', 'unknown')}",
+                tool_name=dispatch.submit_tool,
+                response=response,
+            )
+        remaining = tuple(
+            item
+            for item in receipt.pending_host_dispatches
+            if item.dispatch_id != dispatch.dispatch_id
+        )
+        return replace(receipt, pending_host_dispatches=remaining, last_submission=payload)
+
+    async def result(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        """Fetch and preserve terminal Seed/execution/evaluation evidence."""
+        response = await self._call(JOB_RESULT_TOOL, {"job_id": receipt.job_id})
+        payload = response.payload
+        pending = _pending_dispatches(payload.get("pending_host_dispatches"), JOB_RESULT_TOOL)
+        return _updated_receipt(
+            receipt,
+            payload,
+            response,
+            pending=pending,
+            result_response=response,
+        )
+
+    async def cancel(self, receipt: HostExecutionReceipt) -> HostExecutionReceipt:
+        """Request cancellation while retaining the correlated receipt."""
+        response = await self._call(CANCEL_JOB_TOOL, {"job_id": receipt.job_id})
+        return _updated_receipt(receipt, response.payload, response, pending=())
+
+    async def _call(self, tool_name: str, arguments: dict[str, Any]) -> HostToolResponse:
+        caller = getattr(self.transport, "call_tool", self.transport)
+        if not callable(caller):
+            raise HostAdapterError("host transport must expose callable call_tool")
+        try:
+            raw = await caller(tool_name, arguments)
+            response = normalize_tool_response(tool_name, raw)
+        except HostAdapterError as exc:
+            if exc.tool_name is None:
+                exc.tool_name = tool_name
+            raise
+        except Exception as exc:
+            raise HostAdapterError(f"host tool call failed: {exc}", tool_name=tool_name) from exc
+        if response.is_error:
+            detail = response.text or response.payload.get("error") or "tool returned an error"
+            raise HostAdapterError(str(detail), tool_name=tool_name, response=response)
+        return response
+
+
+class GrokBotHostAdapter(PersonalAgentHostAdapter):
+    """Explicit-command profile for a Grok Bot MCP host.
+
+    This class only names the host and fixes the invocation vocabulary.  It
+    does not claim a private xAI Bot API, install a local ``grok`` binary, or
+    bypass the public MCP connector/security boundary.
+    """
+
+    def __init__(
+        self,
+        transport: HostToolTransport | Callable[[str, dict[str, Any]], Awaitable[Any]],
+        *,
+        invocation_prefixes: Iterable[str] = _DEFAULT_INVOCATION_PREFIXES,
+    ) -> None:
+        super().__init__(
+            transport,
+            host_name=GROK_BOT_HOST_NAME,
+            invocation_prefixes=invocation_prefixes,
+            expected_runtime_backend="host",
+        )
+
+
+def _required_text(payload: Mapping[str, Any], key: str, tool_name: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise HostAdapterError(
+            f"{tool_name} response is missing required {key}",
+            tool_name=tool_name,
+        )
+    return value.strip()
+
+
+def _pending_dispatches(value: Any, tool_name: str) -> tuple[PendingHostDispatch, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise HostAdapterError(
+            "pending_host_dispatches must be a list",
+            tool_name=tool_name,
+        )
+    parsed: list[PendingHostDispatch] = []
+    for raw_value in value:
+        raw = _model_mapping(raw_value)
+        if raw is None:
+            raise HostAdapterError("pending host dispatch must be an object", tool_name=tool_name)
+        worker_values = raw.get("subagents")
+        if (
+            not isinstance(worker_values, Sequence)
+            or isinstance(worker_values, (str, bytes, bytearray))
+            or not worker_values
+        ):
+            raise HostAdapterError(
+                "pending host dispatch is missing subagents[0]",
+                tool_name=tool_name,
+            )
+        worker = _model_mapping(worker_values[0])
+        if worker is None:
+            raise HostAdapterError("pending host worker must be an object", tool_name=tool_name)
+        context = _model_mapping(worker.get("context")) or {}
+        parsed.append(
+            PendingHostDispatch(
+                dispatch_id=_required_text(raw, "dispatch_id", tool_name),
+                fanout_id=_required_text(raw, "fanout_id", tool_name),
+                session_id=_required_text(raw, "session_id", tool_name),
+                result_correlation_key=_required_text(raw, "result_correlation_key", tool_name),
+                submit_tool=_required_text(raw, "submit_tool", tool_name),
+                prompt=_required_text(worker, "prompt", tool_name),
+                working_directory=(
+                    str(context["working_directory"])
+                    if context.get("working_directory") is not None
+                    else None
+                ),
+                actionable=raw.get("actionable") is True,
+                raw=raw,
+            )
+        )
+    return tuple(parsed)
+
+
+def _receipt_from_payload(
+    *,
+    host_name: str,
+    invocation: HostInvocation,
+    auto_session_id: str,
+    job_id: str,
+    payload: Mapping[str, Any],
+    response: HostToolResponse,
+    start_response: HostToolResponse,
+) -> HostExecutionReceipt:
+    state = dict(payload)
+    return HostExecutionReceipt(
+        host_name=host_name,
+        invocation=invocation,
+        auto_session_id=auto_session_id,
+        job_id=job_id,
+        status=str(payload.get("status") or "queued"),
+        cursor=_non_negative_cursor(payload.get("cursor")),
+        is_terminal=bool(payload.get("is_terminal", False)),
+        result_available=bool(payload.get("result_available", False)),
+        links=_mapping_value(payload.get("links")),
+        seed=_named_evidence(state, "seed", "seed_state", "seed_result"),
+        execution=_named_evidence(state, "execution", "execution_state", "execution_result"),
+        evaluation=_named_evidence(
+            state, "evaluation", "evaluation_state", "evaluation_result", "qa"
+        ),
+        verification=_named_evidence(
+            state, "verification", "verification_state", "verification_result", "verdict"
+        ),
+        failure=_named_evidence(state, "failure", "failure_state", "error"),
+        recovery=_named_evidence(state, "recovery", "recovery_action", "next_step"),
+        state=state,
+        start_response=start_response,
+        last_response=response,
+    )
+
+
+def _updated_receipt(
+    receipt: HostExecutionReceipt,
+    payload: Mapping[str, Any],
+    response: HostToolResponse,
+    *,
+    pending: tuple[PendingHostDispatch, ...],
+    result_response: HostToolResponse | None = None,
+) -> HostExecutionReceipt:
+    state = dict(payload)
+    return replace(
+        receipt,
+        status=str(payload.get("status") or receipt.status),
+        cursor=_non_negative_cursor(payload.get("cursor", receipt.cursor)),
+        is_terminal=bool(
+            payload.get(
+                "is_terminal",
+                receipt.is_terminal
+                or str(payload.get("status", "")).lower()
+                in {"completed", "complete", "failed", "cancelled", "canceled", "interrupted"},
+            )
+        ),
+        result_available=bool(payload.get("result_available", receipt.result_available)),
+        links=_mapping_value(payload.get("links")) or receipt.links,
+        pending_host_dispatches=pending,
+        seed=_named_evidence(state, "seed", "seed_state", "seed_result") or receipt.seed,
+        execution=_named_evidence(state, "execution", "execution_state", "execution_result")
+        or receipt.execution,
+        evaluation=_named_evidence(
+            state, "evaluation", "evaluation_state", "evaluation_result", "qa"
+        )
+        or receipt.evaluation,
+        verification=_named_evidence(
+            state, "verification", "verification_state", "verification_result", "verdict"
+        )
+        or receipt.verification,
+        failure=_named_evidence(state, "failure", "failure_state", "error") or receipt.failure,
+        recovery=_named_evidence(state, "recovery", "recovery_action", "next_step")
+        or receipt.recovery,
+        state=state,
+        last_response=response,
+        result_response=result_response or receipt.result_response,
+    )
+
+
+def _mapping_value(value: Any) -> Mapping[str, Any]:
+    return _model_mapping(value) or {}
+
+
+def _non_negative_cursor(value: Any) -> int:
+    try:
+        cursor = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(cursor, 0)
+
+
+def _named_evidence(payload: Mapping[str, Any], *names: str) -> Mapping[str, Any]:
+    """Find a named evidence object in the current response without flattening it."""
+    wanted = set(names)
+    queue: list[tuple[Any, int]] = [(payload, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        if depth > 3 or not isinstance(current, Mapping):
+            continue
+        for key, value in current.items():
+            if key in wanted:
+                mapped = _model_mapping(value)
+                if mapped is not None:
+                    return mapped
+                if value is not None:
+                    return {"value": _json_copy(value)}
+            if isinstance(value, Mapping):
+                queue.append((value, depth + 1))
+    return {}
+
+
+def _validate_host_content(content: Any) -> None:
+    if isinstance(content, str):
+        if content.strip():
+            return
+        raise HostSubmissionError("host execution content must not be empty")
+    if not isinstance(content, Mapping) or not content:
+        raise HostSubmissionError("host execution content must be a non-empty string or object")
+    success = content.get("success")
+    if "success" in content and not isinstance(success, bool):
+        raise HostSubmissionError("host execution content.success must be a boolean")
+    if success is False:
+        return
+    substantive = any(
+        key != "success"
+        and value is not None
+        and (not isinstance(value, str) or bool(value.strip()))
+        and (not isinstance(value, (Mapping, list, tuple)) or bool(value))
+        for key, value in content.items()
+    )
+    if not substantive:
+        raise HostSubmissionError("successful host execution content needs substantive output")
+
+
+__all__ = [
+    "CANCEL_JOB_TOOL",
+    "GROK_BOT_HOST_NAME",
+    "HOST_ADAPTER_PROTOCOL",
+    "JOB_RESULT_TOOL",
+    "JOB_WAIT_TOOL",
+    "HostAdapterError",
+    "HostCapabilityNegotiation",
+    "HostExecutionReceipt",
+    "HostInvocation",
+    "HostSubmissionError",
+    "HostToolResponse",
+    "HostToolTransport",
+    "MCPToolTransport",
+    "PendingHostDispatch",
+    "PersonalAgentHostAdapter",
+    "GrokBotHostAdapter",
+    "REQUIRED_HOST_TOOLS",
+    "START_AUTO_TOOL",
+    "SUBMIT_FANOUT_TOOL",
+    "normalize_tool_response",
+    "parse_explicit_invocation",
+]

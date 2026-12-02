@@ -1,5 +1,10 @@
 # Host-driven execution runtime
 
+For a personal-agent host (including the currently unverified Grok Bot public
+MCP surface), see the reusable [personal-agent host adapter](personal-agent-host.md)
+and its [Grok Bot evidence](grok-bot.md). This guide remains the lower-level
+generic `host` runtime contract.
+
 The `host` agent runtime delegates execution to the calling MCP host instead
 of spawning an external CLI. It is intended for hosts such as DeepSeek Harness
 that can spawn their own subagents but do not expose an installable execution

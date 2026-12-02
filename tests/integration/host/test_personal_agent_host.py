@@ -1,0 +1,278 @@
+"""Fake-host integration for the explicit personal-agent MCP contract."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+import pytest
+
+from ouroboros.integrations.personal_agent_host import (
+    GrokBotHostAdapter,
+    HostSubmissionError,
+)
+
+
+def _response(meta: dict[str, Any], *, text: str = "ok") -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": False,
+        "meta": deepcopy(meta),
+    }
+
+
+def _pending() -> dict[str, Any]:
+    return {
+        "dispatch_id": "fanout_dispatch_1",
+        "fanout_id": "fanout_dispatch_1",
+        "host_action": "spawn_subagents",
+        "dispatch_mode": "host_driven",
+        "result_correlation_key": "result",
+        "submit_tool": "ouroboros_submit_fanout_results",
+        "session_id": "auto_session_1",
+        "actionable": True,
+        "subagents": [
+            {
+                "prompt": "WORKING DIRECTORY (mandatory): do the Seed work",
+                "context": {
+                    "kind": "host_execution",
+                    "working_directory": "/grok/cloud/workspace",
+                    "session_id": "auto_session_1",
+                },
+            }
+        ],
+    }
+
+
+class FakeHostTransport:
+    """Deterministic stand-in for a host's MCP client and worker loop."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.submitted = False
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((name, deepcopy(arguments)))
+        if name == "ouroboros_start_auto":
+            return _response(
+                {
+                    "job_id": "job_1",
+                    "auto_session_id": "auto_session_1",
+                    "session_id": "auto_session_1",
+                    "status": "queued",
+                    "runtime_backend": "host",
+                    "cursor": 0,
+                    "is_terminal": False,
+                    "result_available": False,
+                },
+                text="Started background auto session.",
+            )
+        if name == "ouroboros_job_wait":
+            if not self.submitted:
+                return _response(
+                    {
+                        "job_id": "job_1",
+                        "status": "running",
+                        "cursor": 1,
+                        "is_terminal": False,
+                        "result_available": False,
+                        "links": {"session_id": "auto_session_1"},
+                        "pending_host_dispatches": [_pending()],
+                    },
+                    text="A host worker is required.",
+                )
+            return _response(
+                {
+                    "job_id": "job_1",
+                    "status": "completed",
+                    "cursor": 2,
+                    "is_terminal": True,
+                    "result_available": True,
+                    "links": {
+                        "session_id": "auto_session_1",
+                        "execution_id": "execution_1",
+                    },
+                    "seed": {"id": "seed_1", "path": ".ouroboros/seeds/seed_1.yaml"},
+                    "execution": {"id": "execution_1", "status": "completed"},
+                    "evaluation": {"status": "passed", "criteria": 3},
+                    "verification": {"status": "passed", "evidence": ["pytest"]},
+                },
+                text="Verified.",
+            )
+        if name == "ouroboros_submit_fanout_results":
+            assert arguments["fanout_id"] == "fanout_dispatch_1"
+            assert arguments["session_id"] == "auto_session_1"
+            assert arguments["correlation_key"] == "result"
+            assert arguments["results"] == [
+                {"key": "result", "content": {"final_message": "worker finished"}}
+            ]
+            self.submitted = True
+            return _response(
+                {
+                    "status": "complete",
+                    "fanout_id": "fanout_dispatch_1",
+                    "kind": "host_execution",
+                },
+                text="Result delivered.",
+            )
+        if name == "ouroboros_job_result":
+            return _response(
+                {
+                    "job_id": "job_1",
+                    "status": "completed",
+                    "cursor": 2,
+                    "is_terminal": True,
+                    "result_available": True,
+                    "links": {
+                        "session_id": "auto_session_1",
+                        "execution_id": "execution_1",
+                    },
+                    "result_payload": {
+                        "seed": {"id": "seed_1"},
+                        "execution": {"id": "execution_1", "status": "completed"},
+                        "evaluation": {"status": "passed"},
+                        "verification": {"status": "passed", "commands": ["pytest"]},
+                    },
+                },
+                text="Final verified result.",
+            )
+        raise AssertionError(f"unexpected tool call: {name}")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_grok_profile_round_trips_explicit_request_and_verification() -> None:
+    fake_host = FakeHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+
+    # The host must not let ordinary conversation reach the mutating tool.
+    assert await adapter.start("Can you search my notes?", host_session_id="grok-1") is None
+    assert fake_host.calls == []
+
+    receipt = await adapter.start(
+        "/ouroboros build the requested feature and verify every acceptance criterion",
+        host_session_id="grok-1",
+        cwd="/grok/cloud/workspace",
+    )
+    assert receipt is not None
+    assert receipt.host_name == "grok_bot"
+    assert receipt.invocation.explicit is True
+    assert receipt.invocation.host_session_id == "grok-1"
+    assert receipt.to_dict()["request"]["request_id"].startswith("hostreq_")
+    assert receipt.auto_session_id == "auto_session_1"
+    assert receipt.job_id == "job_1"
+    assert fake_host.calls[0] == (
+        "ouroboros_start_auto",
+        {
+            "goal": "build the requested feature and verify every acceptance criterion",
+            "cwd": "/grok/cloud/workspace",
+        },
+    )
+
+    waiting = await adapter.wait(receipt)
+    assert fake_host.calls[1][1]["timeout_seconds"] == 5
+    assert len(waiting.pending_host_dispatches) == 1
+    dispatch = waiting.pending_host_dispatches[0]
+    assert dispatch.prompt.startswith("WORKING DIRECTORY")
+    assert dispatch.working_directory == "/grok/cloud/workspace"
+
+    submitted = await adapter.submit_dispatch(
+        waiting,
+        dispatch,
+        {"final_message": "worker finished"},
+    )
+    assert submitted.last_submission["status"] == "complete"
+
+    completed = await adapter.wait(submitted)
+    assert completed.is_terminal is True
+    assert completed.verification["status"] == "passed"
+
+    final = await adapter.result(completed)
+    assert final.result_response is not None
+    assert final.seed["id"] == "seed_1"
+    assert final.execution["status"] == "completed"
+    assert final.evaluation["status"] == "passed"
+    assert final.verification["commands"] == ["pytest"]
+    assert final.to_dict()["resume"] == {
+        "tool": "ouroboros_start_auto",
+        "arguments": {"resume": "auto_session_1"},
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_resume_uses_the_persisted_auto_session_without_new_goal() -> None:
+    fake_host = FakeHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+
+    receipt = await adapter.start("/ouroboros resume auto_session_1", host_session_id="grok-2")
+
+    assert receipt is not None
+    assert receipt.invocation.is_resume
+    assert fake_host.calls[0] == (
+        "ouroboros_start_auto",
+        {"resume": "auto_session_1"},
+    )
+
+
+class FailureHostTransport(FakeHostTransport):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "ouroboros_job_wait" and self.submitted:
+            self.calls.append((name, deepcopy(arguments)))
+            return _response(
+                {
+                    "job_id": "job_1",
+                    "status": "failed",
+                    "cursor": 3,
+                    "is_terminal": True,
+                    "result_available": True,
+                    "failure": {"reason_code": "host_worker_failed"},
+                    "recovery": {
+                        "next_step": "resume auto_session_1",
+                        "action": "retry the failed dispatch",
+                    },
+                },
+                text="Host worker failed.",
+            )
+        if name == "ouroboros_submit_fanout_results":
+            self.calls.append((name, deepcopy(arguments)))
+            self.submitted = True
+            assert arguments["results"] == [{"key": "result", "undispatched": True}]
+            return _response({"status": "complete", "fanout_id": "fanout_dispatch_1"})
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_undispatched_worker_failure_keeps_recovery_evidence() -> None:
+    fake_host = FailureHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+    receipt = await adapter.start("/ouroboros make the change", host_session_id="grok-3")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    submitted = await adapter.submit_dispatch(
+        waiting,
+        waiting.pending_host_dispatches[0],
+        undispatched=True,
+    )
+
+    failed = await adapter.wait(submitted)
+    assert failed.status == "failed"
+    assert failed.failure["reason_code"] == "host_worker_failed"
+    assert failed.recovery["next_step"] == "resume auto_session_1"
+
+
+@pytest.mark.asyncio
+async def test_invalid_content_does_not_call_submit_tool() -> None:
+    fake_host = FakeHostTransport()
+    adapter = GrokBotHostAdapter(fake_host)
+    receipt = await adapter.start("/ouroboros make the change")
+    assert receipt is not None
+    waiting = await adapter.wait(receipt)
+    dispatch = waiting.pending_host_dispatches[0]
+    call_count = len(fake_host.calls)
+
+    with pytest.raises(HostSubmissionError):
+        await adapter.submit_dispatch(waiting, dispatch, {})
+
+    assert len(fake_host.calls) == call_count
