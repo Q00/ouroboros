@@ -183,7 +183,9 @@ def generate_pm_markdown(seed: PMSeed) -> str:
             lines.append(item)
         lines.append("")
 
-    confirmation_section = opening_confirmation_markdown(seed.opening_confirmations)
+    confirmation_section = opening_confirmation_markdown(
+        seed.opening_confirmations, seed.opening_state_revision
+    )
     if confirmation_section:
         lines.extend([confirmation_section, ""])
     return "\n".join(lines)
@@ -297,7 +299,10 @@ class PMDocumentGenerator:
             if anchored.opening_confirmations:
                 if seed.interview_id != interview_state.interview_id:
                     return Result.err(ProviderError("PM Seed belongs to a different interview"))
-                if seed.opening_confirmations != anchored.opening_confirmations:
+                if (
+                    seed.opening_confirmations != anchored.opening_confirmations
+                    or seed.opening_state_revision != anchored.opening_state_revision
+                ):
                     return Result.err(ProviderError("PM Seed opening confirmations are stale"))
             elif seed.opening_confirmations:
                 return Result.err(ProviderError("PM Seed opening confirmations are stale"))
