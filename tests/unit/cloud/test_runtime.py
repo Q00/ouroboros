@@ -602,6 +602,41 @@ def test_bundle_import_rolls_back_patch_when_apply_raises_after_mutation(
     assert not (local / "bootstrap.sh").exists()
 
 
+def test_bundle_import_recovers_non_ascii_path_after_target_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    filename = "é.txt"
+    _git_repo(cloud)
+    (cloud / filename).write_text("base\n", encoding="utf-8")
+    _git(cloud, "add", filename)
+    _git(cloud, "commit", "--quiet", "-m", "base")
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
+
+    CloudDriver(cloud).init("non-ascii")
+    (cloud / filename).write_text("cloud\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "failure-non-ascii.tar.gz")
+    files = bundle_module._read_and_validate_bundle(bundle)
+    assert b'"a/\\303\\251.txt"' in files[bundle_module._PATCH_NAME]
+
+    original_write = bundle_module._write_regular_file
+
+    def fail_bootstrap(path: Path, payload: bytes, **kwargs: object) -> None:
+        if path.name == "bootstrap.sh":
+            raise ValueError("injected target write failure")
+        original_write(path, payload, **kwargs)
+
+    monkeypatch.setattr(bundle_module, "_write_regular_file", fail_bootstrap)
+    with pytest.raises(ValueError, match="injected target write failure"):
+        import_bundle(bundle, local)
+
+    assert (local / filename).read_text(encoding="utf-8") == "base\n"
+    assert not (local / "Ã©.txt").exists()
+
+
 def test_bundle_import_recovers_a_stale_patch_journal_before_replay(
     tmp_path: Path,
 ) -> None:

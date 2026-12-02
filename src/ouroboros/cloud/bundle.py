@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import base64
 import binascii
 from hashlib import sha256
@@ -750,11 +749,44 @@ def _patch_path_tokens(metadata: bytes) -> tuple[bytes, ...]:
 def _decode_patch_path(token: bytes) -> str:
     if not token.startswith(b'"'):
         return os.fsdecode(token)
-    try:
-        value = ast.literal_eval(token.decode("ascii"))
-    except (UnicodeDecodeError, SyntaxError, ValueError):
+    if len(token) < 2 or token[-1] != ord('"'):
         return os.fsdecode(token)
-    return value if isinstance(value, str) else os.fsdecode(token)
+    decoded = bytearray()
+    index = 1
+    end = len(token) - 1
+    escapes = {
+        ord("a"): b"\a",
+        ord("b"): b"\b",
+        ord("f"): b"\f",
+        ord("n"): b"\n",
+        ord("r"): b"\r",
+        ord("t"): b"\t",
+        ord("v"): b"\v",
+        ord("\\"): b"\\",
+        ord('"'): b'"',
+    }
+    while index < end:
+        char = token[index]
+        index += 1
+        if char != ord("\\"):
+            decoded.append(char)
+            continue
+        if index >= end:
+            return os.fsdecode(token)
+        escaped = token[index]
+        index += 1
+        if escaped in escapes:
+            decoded.extend(escapes[escaped])
+            continue
+        if ord("0") <= escaped <= ord("7"):
+            octal = bytearray((escaped,))
+            while len(octal) < 3 and index < end and ord("0") <= token[index] <= ord("7"):
+                octal.append(token[index])
+                index += 1
+            decoded.append(int(octal, 8))
+            continue
+        return os.fsdecode(token)
+    return os.fsdecode(bytes(decoded))
 
 
 def _apply_patch(workspace: Path, patch: bytes) -> None:
