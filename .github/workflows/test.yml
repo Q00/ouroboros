@@ -296,6 +296,10 @@ jobs:
 
       - name: Run targeted Windows detached worker regressions
         id: detached-worker-tests
+        # Always run after an earlier Windows step fails or the job is
+        # cancelled, so the report can distinguish a skipped test from missing
+        # evidence.
+        if: ${{ always() }}
         shell: pwsh
         env:
           HOME: ${{ runner.temp }}/ooo-detached-worker/home
@@ -360,7 +364,12 @@ jobs:
               passed = len(cases) - failed - skipped
               lines += [f"Observed: {passed} passed, {failed} failed/error, {skipped} skipped.", "",
                         "| Observation | Result | Detail |", "|---|---|---|"]
-              invalid = not cases or passed == 0 or failed > 0
+              invalid = (
+                  os.environ["OOO_WORKER_TEST_OUTCOME"] != "success"
+                  or not cases
+                  or passed == 0
+                  or failed > 0
+              )
               checks = (
                   ("Console association", "test_venv_worker_completes_without_allocating_a_console_window"),
                   ("Visible window", "test_venv_worker_completes_without_a_visible_console_window"),
@@ -378,6 +387,7 @@ jobs:
                       elif skip is not None:
                           status = "UNSUPPORTED / NOT VERIFIED"
                           detail = skip.get("message") or skip.text or "Observation unavailable."
+                          invalid = True
                           print(f"::warning::{label}: {status}: {detail}")
                       else:
                           status, detail = "PASS", "Legacy positive control and candidate assertions passed."

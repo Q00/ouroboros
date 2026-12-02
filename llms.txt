@@ -48,6 +48,7 @@ Every top-level command `ouroboros --help` lists; `ouroboros <command> --help` s
 - `ouroboros auto`: Run bounded full-quality ooo auto pipeline.
 - `ouroboros cancel`: Cancel stuck or orphaned executions.
 - `ouroboros cleanup`: Prune leftover auto-session worktrees, branches, locks, and state files.
+- `ouroboros cloud`: Run a workspace-local zero-daemon cloud workflow.
 - `ouroboros codex`: Manage Ouroboros Codex CLI integration artifacts.
 - `ouroboros config`: Manage Ouroboros configuration.
 - `ouroboros detect`: Generate .ouroboros/mechanical.toml via one AI call.

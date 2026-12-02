@@ -304,14 +304,16 @@ def _default_fetch(url: str, timeout: float) -> bool:
             with opener.open(request, timeout=remaining):  # noqa: S310
                 return time.monotonic() <= deadline
         except urllib.error.HTTPError as error:
-            try:
-                if method == "HEAD" and error.code in (405, 501):
-                    continue  # server refuses HEAD; try the ranged GET once
-                # A 3xx HTTPError can indicate the redirect cap was exceeded;
-                # it is not evidence of a reachable final source.
-                return False
-            finally:
-                error.close()
+            retry_get = method == "HEAD" and error.code in (405, 501)
+            # Close the rejected response before opening the fallback. Some
+            # HTTP stacks keep the connection occupied until close() runs,
+            # which can make the ranged GET fail spuriously under load.
+            error.close()
+            if retry_get:
+                continue  # server refuses HEAD; try the ranged GET once
+            # A 3xx HTTPError can indicate the redirect cap was exceeded;
+            # it is not evidence of a reachable final source.
+            return False
         except Exception:
             return False
     return False
