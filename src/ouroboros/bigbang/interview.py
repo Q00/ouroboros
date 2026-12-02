@@ -47,6 +47,7 @@ from ouroboros.interview_adapters.first_question import (
     first_question_instruction,
     validate_stored_selection,
 )
+from ouroboros.interview_adapters.inline_materials import InlineMaterial
 from ouroboros.interview_adapters.opening_interpretations import (
     OpeningDecisionEvent,
     ProposedOpening,
@@ -293,6 +294,7 @@ class InterviewState(BaseModel):
 
     interview_id: str
     persistence_revision: str = ""
+    inline_material: InlineMaterial | None = None
     batch_confirmed_digest: str | None = None
     proposed_opening: ProposedOpening | None = None
     opening_decisions: tuple[OpeningDecisionEvent, ...] = ()
