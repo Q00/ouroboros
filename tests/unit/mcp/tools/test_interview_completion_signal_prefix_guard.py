@@ -28,6 +28,11 @@ from ouroboros.mcp.tools.authoring_handlers import _is_interview_completion_sign
         "complete",
         "no ambiguity remains",
         "ready for seed generation",
+        "Please create the seed",
+        "Yes, generate seed",
+        "Everything is settled. Please close the interview",
+        "No more questions, generate seed",
+        "I am ready to generate the seed now",
         "[from-user] done",
         "[from-user][refined] No remaining ambiguity",
         "[from-user][refined][closure] 지금까지의 합의로 Seed를 생성한다.",
@@ -108,3 +113,26 @@ def test_prefix_guard_is_case_insensitive(answer: str) -> None:
 def test_negation_or_unmarked_non_english_text_does_not_signal_completion(answer: str) -> None:
     """Negations and unmarked natural-language content remain non-terminal."""
     assert _is_interview_completion_signal(answer) is False
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "[from-auto][safe-default-synthesis]",
+        "[from-auto][safe-default-synthesis] acceptance criteria remain unknown",
+        "[from-auto][safe-default-synthesis] do not close",
+        "Yes. The task has two statuses: Open. Done.",
+        "The task has two statuses: Open. Done.",
+        "Do not generate the seed. Create seed.",
+        'The label is "Generate the seed".',
+        "Create a seed catalog for gardeners",
+        "The app should generate the seed data automatically",
+        "Don't generate the seed yet",
+        "The customer can close the interview window",
+        "The status label should read done",
+        "정원에서 씨앗 목록을 생성합니다",
+        "種のカタログを作成する",
+    ],
+)
+def test_requirement_text_is_not_an_interview_completion_command(answer: str) -> None:
+    assert not _is_interview_completion_signal(answer)

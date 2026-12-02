@@ -794,3 +794,62 @@ class TestInterviewDoneStreakAndShortfall:
         assert state.completion_candidate_streak == 0, (
             "Non-qualifying live rescore must reset stale streak even when advance_streak=False."
         )
+
+
+@pytest.mark.asyncio
+async def test_requirement_answer_reaches_interview_recording_not_completion() -> None:
+    """A product's seed catalog is an answer, not a request to finish."""
+    handler = InterviewHandler(llm_adapter=MagicMock())
+    state = InterviewState(
+        interview_id="sess-intent-boundary",
+        rounds=[
+            InterviewRound(
+                round_number=1, question="What should the product do?", user_response=None
+            )
+        ],
+    )
+    engine = MagicMock()
+    engine.load_state = AsyncMock(return_value=Result.ok(state))
+    engine.record_response = AsyncMock(return_value=Result.err(ValueError("record sentinel")))
+    engine.complete_interview = AsyncMock()
+    engine.save_state = AsyncMock(return_value=MagicMock(is_ok=True, is_err=False))
+    with (
+        patch("ouroboros.mcp.tools.authoring_handlers.InterviewEngine", return_value=engine),
+        patch.object(handler, "_score_interview_state", AsyncMock(return_value=None)),
+    ):
+        await handler.handle(
+            {"session_id": "sess-intent-boundary", "answer": "Create a seed catalog for gardeners"}
+        )
+    engine.record_response.assert_awaited_once()
+    engine.complete_interview.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Create a seed catalog for gardeners",
+        "The task has two statuses: Open. Done.",
+        "Do not generate the seed. Create seed.",
+        'The label is "Generate the seed".',
+    ],
+)
+async def test_requirement_answer_survives_real_interview_session_reload(tmp_path, answer) -> None:
+    from ouroboros.bigbang.interview import InterviewEngine
+
+    adapter = MagicMock()
+    engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path, model="test-model")
+    state = InterviewState(
+        interview_id="interview_seed_catalog",
+        initial_context="Build a gardening app",
+        rounds=[InterviewRound(round_number=1, question="What should it do?", user_response=None)],
+    )
+    assert (await engine.save_state(state)).is_ok
+    handler = InterviewHandler(interview_engine=engine, llm_adapter=adapter, data_dir=tmp_path)
+    with patch.object(
+        engine, "ask_next_question", AsyncMock(return_value=Result.err(ValueError("offline")))
+    ):
+        await handler.handle({"session_id": state.interview_id, "answer": answer})
+    reloaded = (await engine.load_state(state.interview_id)).value
+    assert reloaded.rounds[0].user_response == answer
+    assert reloaded.status == InterviewStatus.IN_PROGRESS

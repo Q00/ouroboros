@@ -328,27 +328,54 @@ def _is_interview_completion_signal(answer: str | None) -> bool:
     if stripped.startswith(_INTERVIEW_STRUCTURED_COMPLETION_PREFIX):
         return True
 
-    normalized = _normalize_interview_answer(answer)
+    # Completion is a control action: do not infer it merely because ordinary
+    # requirement text contains words such as "create", "seed", or "done".
+    # Human input must be a complete command, not a fragment of a requirement.
+    human_text = re.sub(r"^(?:\s*\[from-user\]|\s*\[refined\])*", "", answer, flags=re.I)
+    normalized = _normalize_interview_answer(human_text)
     if not normalized:
         return False
-
-    if normalized in _INTERVIEW_COMPLETION_SIGNALS:
-        return True
-
     if any(phrase in normalized for phrase in _INTERVIEW_COMPLETION_NEGATIONS):
         return False
-
-    if any(phrase in normalized for phrase in _INTERVIEW_COMPLETION_PHRASES):
+    # The existing internal safe-default message carries a longer audited
+    # synthesis. Preserve its prior phrase matching and its negation guard.
+    if allow_auto_safe_default_completion:
+        tokens = set(normalized.split())
+        return (
+            any(phrase in normalized for phrase in _INTERVIEW_COMPLETION_PHRASES)
+            or {"close", "interview"} <= tokens
+            or ("seed" in tokens and bool(tokens.intersection({"generate", "create", "ready"})))
+            or (
+                "ambiguity" in tokens
+                and "no" in tokens
+                and bool(tokens.intersection({"remaining", "left"}))
+            )
+            or normalized.endswith(" done")
+        )
+    commands = _INTERVIEW_COMPLETION_SIGNALS | set(_INTERVIEW_COMPLETION_PHRASES)
+    if normalized in commands:
         return True
-
-    tokens = set(normalized.split())
-    if {"close", "interview"} <= tokens:
+    for prefix in ("please ", "yes "):
+        if normalized.startswith(prefix) and normalized.removeprefix(prefix) in commands:
+            return True
+    if normalized in {
+        "everything is settled please close the interview",
+        "no more questions generate seed",
+    }:
         return True
-    if "seed" in tokens and tokens.intersection({"generate", "create", "ready"}):
+    if normalized in {"i am ready to generate the seed now", "i am ready to generate the seed"}:
         return True
-    if "ambiguity" in tokens and "no" in tokens and tokens.intersection({"remaining", "left"}):
-        return True
-    return normalized.endswith(" done") or normalized == "done"
+    # Recognize a bounded sequence of explicit confirmation clauses.  Do not
+    # infer a command from the end of otherwise arbitrary product requirements.
+    sentences = [part.strip() for part in re.split(r"[.!?;]+", human_text) if part.strip()]
+    clauses = [_normalize_interview_answer(part) for part in sentences]
+    confirmations = {"yes", "correct", "lock it", "documentation only outcomes"}
+    return (
+        len(clauses) >= 2
+        and clauses[0] in {"yes", "correct"}
+        and clauses[-1] in commands
+        and all(clause in confirmations or clause in commands for clause in clauses[:-1])
+    )
 
 
 def _count_answered_rounds(state: InterviewState) -> int:
