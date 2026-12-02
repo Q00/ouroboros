@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 from typing import Any
@@ -386,6 +387,49 @@ def _record_task_provenance(worktree_path: Path) -> None:
     marker.write_text(f"{worktree_path.name}\n", encoding="utf-8")
 
 
+_IGNORED_PROJECT_CONFIG: tuple[Path, ...] = (Path(".ouroboros") / "mechanical.toml",)
+"""Per-project Ouroboros config that projects commonly keep git-ignored."""
+
+
+def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
+    """Copy git-ignored per-project Ouroboros config into a task worktree.
+
+    ``git worktree add`` materializes tracked files only, so a project that keeps
+    ``.ouroboros/`` ignored left evaluate Stage 1 with no configured commands in
+    every task worktree. Only a regular file that is still ignored at the
+    destination is copied, and an existing destination file is never replaced,
+    so the worktree stays clean and task-owned edits survive reuse.
+    """
+    if not target_dir.is_dir():
+        return
+    for relative in _IGNORED_PROJECT_CONFIG:
+        source = source_dir / relative
+        target = target_dir / relative
+        if target.exists() or target.is_symlink():
+            continue
+        if source.is_symlink() or not source.is_file():
+            continue
+        ignored = _run_git_process(["check-ignore", "-q", str(relative)], target_dir)
+        if ignored.returncode != 0:
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+        except OSError as exc:
+            # Best effort: a missing carry only degrades Stage 1 back to the detector.
+            log.warning(
+                "worktree.ignored_project_config_carry_failed",
+                path=str(relative),
+                error=str(exc),
+            )
+            continue
+        log.info(
+            "worktree.ignored_project_config_carried",
+            path=str(relative),
+            worktree=str(target_dir),
+        )
+
+
 def _lock_path(repo_name: str, durable_id: str) -> Path:
     root = _worktree_root() / ".locks" / repo_name
     root.mkdir(parents=True, exist_ok=True)
@@ -747,6 +791,10 @@ def prepare_task_workspace(
     owner = _acquire_lock(Path(workspace.lock_path), workspace)
     try:
         _ensure_worktree(repo_root, worktree_path, branch)
+        source_dir = Path(workspace.original_cwd)
+        _carry_ignored_project_config(
+            source_dir, worktree_path / _relative_subdir(repo_root, source_dir)
+        )
         if not allow_dirty:
             _ensure_clean_checkout(worktree_path)
     except BaseException:

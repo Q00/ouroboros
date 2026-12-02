@@ -95,3 +95,92 @@ def test_prepare_task_workspace_accepts_non_utf8_untracked_evidence(tmp_path: Pa
         workspace = prepare_task_workspace(repo, "orch_test", allow_untracked_evidence=True)
 
     release_lock(workspace.lock_path, workspace.lock_owner)
+
+
+def _ignore_ouroboros_dir(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".ouroboros/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore ouroboros state")
+
+
+def test_prepare_task_workspace_carries_ignored_mechanical_toml(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _ignore_ouroboros_dir(repo)
+    config = repo / ".ouroboros" / "mechanical.toml"
+    config.parent.mkdir()
+    config.write_text('test = "python3 -m pytest -q"\n', encoding="utf-8")
+    (repo / ".ouroboros" / "context_pack.json").write_text("{}\n", encoding="utf-8")
+
+    with patch("ouroboros.core.worktree._worktree_root", return_value=tmp_path / "worktrees"):
+        workspace = prepare_task_workspace(repo, "orch_carry")
+
+    try:
+        worktree = Path(workspace.worktree_path)
+        carried = worktree / ".ouroboros" / "mechanical.toml"
+        assert carried.read_text(encoding="utf-8") == 'test = "python3 -m pytest -q"\n'
+        # Only the evaluate config is carried, and the worktree stays clean.
+        assert not (worktree / ".ouroboros" / "context_pack.json").exists()
+        assert _git(worktree, "status", "--porcelain") == ""
+    finally:
+        release_lock(workspace.lock_path, workspace.lock_owner)
+
+
+def test_prepare_task_workspace_keeps_existing_worktree_mechanical_toml(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _ignore_ouroboros_dir(repo)
+    config = repo / ".ouroboros" / "mechanical.toml"
+    config.parent.mkdir()
+    config.write_text('test = "source"\n', encoding="utf-8")
+
+    with patch("ouroboros.core.worktree._worktree_root", return_value=tmp_path / "worktrees"):
+        workspace = prepare_task_workspace(repo, "orch_keep")
+        release_lock(workspace.lock_path, workspace.lock_owner)
+        carried = Path(workspace.worktree_path) / ".ouroboros" / "mechanical.toml"
+        carried.write_text('test = "task-owned"\n', encoding="utf-8")
+        config.write_text('test = "changed in source"\n', encoding="utf-8")
+        reused = prepare_task_workspace(repo, "orch_keep")
+
+    try:
+        assert carried.read_text(encoding="utf-8") == 'test = "task-owned"\n'
+    finally:
+        release_lock(reused.lock_path, reused.lock_owner)
+
+
+def test_prepare_task_workspace_does_not_carry_unignored_mechanical_toml(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    config = repo / ".ouroboros" / "mechanical.toml"
+    config.parent.mkdir()
+    config.write_text('test = "untracked, not ignored"\n', encoding="utf-8")
+
+    with patch("ouroboros.core.worktree._worktree_root", return_value=tmp_path / "worktrees"):
+        workspace = prepare_task_workspace(repo, "orch_unignored", allow_dirty=True)
+
+    try:
+        assert not (Path(workspace.worktree_path) / ".ouroboros" / "mechanical.toml").exists()
+    finally:
+        release_lock(workspace.lock_path, workspace.lock_owner)
+
+
+def test_prepare_task_workspace_does_not_follow_symlinked_mechanical_toml(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _ignore_ouroboros_dir(repo)
+    outside = tmp_path / "outside.toml"
+    outside.write_text('test = "outside"\n', encoding="utf-8")
+    (repo / ".ouroboros").mkdir()
+    (repo / ".ouroboros" / "mechanical.toml").symlink_to(outside)
+
+    with patch("ouroboros.core.worktree._worktree_root", return_value=tmp_path / "worktrees"):
+        workspace = prepare_task_workspace(repo, "orch_symlink")
+
+    try:
+        assert not (Path(workspace.worktree_path) / ".ouroboros" / "mechanical.toml").exists()
+    finally:
+        release_lock(workspace.lock_path, workspace.lock_owner)
