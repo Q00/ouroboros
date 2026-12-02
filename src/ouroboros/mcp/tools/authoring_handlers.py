@@ -3050,6 +3050,7 @@ class InterviewHandler:
                 pending_question = (
                     issued
                     if presentation
+                    or (state.proposed_opening is not None and len(state.rounds) == 1)
                     else (
                         issued
                         if echo_carries_dispatch(last_question)
