@@ -21,6 +21,7 @@ from ouroboros.auto.answer_text import (
     normalize_answer,
 )
 from ouroboros.auto.interview_driver import InterviewBackend, InterviewTurn
+from ouroboros.auto.ledger_seed import workspace_has_existing_code
 from ouroboros.bigbang.answer_provenance import ANSWER_PROVENANCE_ARGUMENT, AnswerProvenance
 from ouroboros.core.owner_only import write_owner_only
 from ouroboros.core.requirement_candidate import RequirementDistillation
@@ -258,6 +259,7 @@ class HandlerRunStarter:
         efficiency_mode: str = "adaptive",
         frugality_assurance: str = "observe",
         frugality_assurance_explicit: bool = False,
+        in_place: bool = False,
     ) -> None:
         self.handler = handler
         self.cwd = cwd
@@ -265,6 +267,7 @@ class HandlerRunStarter:
         self.efficiency_mode = efficiency_mode
         self.frugality_assurance = frugality_assurance
         self.frugality_assurance_explicit = frugality_assurance_explicit
+        self.in_place = in_place
 
     async def __call__(self, seed: Seed, *, idempotency_key: str = "") -> dict[str, object]:
         seed_yaml = yaml.dump(
@@ -276,6 +279,8 @@ class HandlerRunStarter:
             "use_worktree": self.use_worktree,
             "efficiency_mode": self.efficiency_mode,
         }
+        if self.in_place:
+            arguments["_auto_in_place"] = True
         # No successor override is ever sent: Auto stops at COMPLETE as soon as
         # the run has a durable handle, so the run job's own
         # run → evaluate → ralph chain is the only owner. ``execution.auto_evaluate``
@@ -297,6 +302,8 @@ class HandlerRunStarter:
         }
         if isinstance(meta.get("success"), bool):
             run_meta["success"] = meta["success"]
+        if self.in_place:
+            run_meta["auto_in_place"] = True
         if isinstance(meta.get("_subagent"), dict):
             run_meta["_subagent"] = meta["_subagent"]
         return run_meta
@@ -1177,9 +1184,45 @@ def _artifact_text(value: object) -> str | None:
 REFINER_LANGUAGE_RULE = "Write the answer in {language} only, and never add a translation."
 # The refiner reads no files. A product decision it writes is a non-binding
 # assumption; a claim about the current code would be a fabricated repo fact.
-REFINER_NO_REPO_FACTS_RULE = (
-    "You have not read the repository: never state what the existing code does "
-    "or contains; state the most conservative reasonable decision instead."
+# Which rule applies depends on whether the workspace already has code
+# (``LLMAnswerRefiner.has_existing_code``): a new product is decided as a
+# typical current product of its kind would decide it and never narrowed (no
+# "first version", no "that is enough", and no identical-replay demand that
+# strips the randomness or animation such products have). Offered options are
+# merged, not picked from: told only to "choose or combine", the model took
+# the smaller option whenever the larger one also named something local-only
+# play cannot have (multiplayer), and kart Seeds said "one track". Told only
+# not to go below such products, the model named no count at all ("no
+# arbitrary limit", "the full variety"), the interview could not converge and
+# ran nine rounds, so counts are named. The parts of one answer are written
+# concurrently and none sees the others: one left online play out while another
+# made "local and online multiplayer working" the visible result, and the next
+# round's "the most recent answer stands" made online play required. So the
+# exclusion holds in every part and over earlier answers. A change to existing
+# code builds what the request names, completely, and nothing else. Unknown
+# counts as existing code.
+REFINER_GREENFIELD_RULE = (
+    "You have not read the repository: never state what the existing code does or contains. "
+    "For what the request newly builds, decide as a typical current product of this kind "
+    "would and never narrow it. When the question offers options or asks what to "
+    "prioritize, include what such products have from every option. Name counts and "
+    "contents concretely, as many as such products have, such as how many tracks and "
+    "racers, even where the question names a smaller one: never one track, level or mode, "
+    'and never only "no limit", "every" or "the full variety", even when the question or an '
+    "earlier answer uses those words. Leave out any part that needs a server, network "
+    "service, account, payment or personal data (sharing or syncing between people or "
+    "devices does) from every part of the answer, including what the result shows and how "
+    "it is checked, even when the question offers it, an earlier answer included it, or the "
+    "question asks to bring it back. Never answer that less is enough or call anything a "
+    "first version or release, and keep the variety such products have, such as randomness "
+    "and animation, instead of requiring the same result on every run. Existing behavior "
+    "and code the request does not mention stay unchanged."
+)
+REFINER_BROWNFIELD_RULE = (
+    "You have not read the repository: never state what the existing code does or contains. "
+    "The project already has code: build what the request names completely and at the level "
+    "a user expects, but add no other feature, option or behavior the request does not name, "
+    "and keep existing behavior and code the request does not mention unchanged."
 )
 # What one answer part covers, in plain words. The model never sees the field
 # names, so it cannot repeat them to the user.
@@ -1215,10 +1258,14 @@ class LLMAnswerRefiner:
     consistent with the earlier answers, which the prompt lists oldest first.
     A reply that breaks a rule (``answer_text.answer_problems``) gets one retry
     that names the problem; if that fails too, the part gets the short
-    conservative answer in the goal's language (``FALLBACK_ANSWERS``). A
+    default answer in the goal's language (``FALLBACK_ANSWERS``). A
     provider failure returns ``None`` for an English goal, so the driver keeps
     its deterministic English answer, and the same short answer otherwise,
     because the deterministic answer is English.
+
+    ``has_existing_code`` picks the scope rule (``REFINER_GREENFIELD_RULE`` or
+    ``REFINER_BROWNFIELD_RULE``). Whoever builds the refiner knows the
+    workspace and sets it; it defaults to ``True``, the brownfield rule.
     """
 
     _SYSTEM = (
@@ -1233,12 +1280,24 @@ class LLMAnswerRefiner:
         "repeating them. If two earlier answers disagree, the most recent one "
         "stands; when the question asks which one holds, answer with the most "
         "recent one and say it replaces the other. "
-        f"{REFINER_LANGUAGE_RULE} {REFINER_NO_REPO_FACTS_RULE}"
+        f"{REFINER_LANGUAGE_RULE}"
     )
 
-    def __init__(self, llm_adapter: LLMAdapter, *, model: str | None = None) -> None:
+    def __init__(
+        self,
+        llm_adapter: LLMAdapter,
+        *,
+        model: str | None = None,
+        has_existing_code: bool = True,
+    ) -> None:
         self.llm_adapter = llm_adapter
         self.model = model
+        self.has_existing_code = has_existing_code
+
+    def system_prompt(self, language: str) -> str:
+        """The system prompt for an answer in ``language`` (a ``LANGUAGE_NAMES`` code)."""
+        rule = REFINER_BROWNFIELD_RULE if self.has_existing_code else REFINER_GREENFIELD_RULE
+        return f"{self._SYSTEM.format(language=LANGUAGE_NAMES[language])} {rule}"
 
     async def __call__(
         self,
@@ -1260,9 +1319,9 @@ class LLMAnswerRefiner:
             f"Interview question: {question}\n\n"
             f"Answer only this part of it: {concern}.\n"
             f"{earlier_block}\n"
-            f"A conservative starting point, to rewrite in your own words: {generic_text}"
+            f"A starting point, to rewrite in your own words: {generic_text}"
         )
-        system = self._SYSTEM.format(language=LANGUAGE_NAMES[language])
+        system = self.system_prompt(language)
         messages = [
             Message(role=MessageRole.SYSTEM, content=system),
             Message(role=MessageRole.USER, content=prompt),
@@ -1316,16 +1375,22 @@ class LLMAnswerRefiner:
         return normalize_answer(result.value.content or "") or None
 
 
-def build_answer_refiner() -> LLMAnswerRefiner | None:
+def build_answer_refiner(cwd: str | Path | None = None) -> LLMAnswerRefiner | None:
     """Best-effort AI answer refiner from the configured interview LLM backend.
 
-    Returns ``None`` (deterministic-only answering) if the provider/config is
-    unavailable so auto never fails to start just because the refiner could not
-    be constructed.
+    ``cwd`` is the auto session's workspace: the refiner uses the greenfield
+    rule only when it is a directory with no existing code
+    (``workspace_has_existing_code``); otherwise, unknown included, the
+    brownfield rule. Returns ``None`` (deterministic-only answering) if the
+    provider/config is unavailable so auto never fails to start just because
+    the refiner could not be constructed.
     """
     try:
         from ouroboros.providers import create_llm_adapter
 
-        return LLMAnswerRefiner(create_llm_adapter(use_case="interview"))
+        return LLMAnswerRefiner(
+            create_llm_adapter(use_case="interview"),
+            has_existing_code=workspace_has_existing_code(cwd),
+        )
     except Exception:  # noqa: BLE001 - refiner is optional; never block auto on it
         return None
