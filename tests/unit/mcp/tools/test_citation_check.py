@@ -84,14 +84,26 @@ def test_redirect_limit_closes_unread_response() -> None:
 def test_rejected_head_is_closed_before_ranged_get(status: int) -> None:
     error = HTTPError("https://example.test/0", status, "HEAD rejected", {}, None)
     response = MagicMock()
+    events: list[str] = []
+
+    def open_request(request: Request, **_kwargs: object) -> object:
+        events.append(f"open:{request.get_method()}")
+        if request.get_method() == "HEAD":
+            raise error
+        return response
+
+    def close_error() -> None:
+        events.append("close")
+        HTTPError.close(error)
+
     with (
-        patch("urllib.request.OpenerDirector.open", side_effect=[error, response]) as open_request,
-        patch.object(error, "close", wraps=error.close) as close,
+        patch("urllib.request.OpenerDirector.open", side_effect=open_request) as open_mock,
+        patch.object(error, "close", side_effect=close_error) as close,
     ):
         assert _default_fetch("https://example.test/0", 1.0) is True
     close.assert_called_once()
-    assert open_request.call_args_list[1].args[0].get_method() == "GET"
-    assert open_request.call_args_list[1].args[0].get_header("Range") == "bytes=0-0"
+    assert events == ["open:HEAD", "close", "open:GET"]
+    assert open_mock.call_args_list[1].args[0].get_header("Range") == "bytes=0-0"
 
 
 def test_not_found_is_closed_and_not_verified() -> None:

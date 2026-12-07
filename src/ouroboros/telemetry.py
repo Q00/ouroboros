@@ -114,6 +114,7 @@ _CANONICAL_CLI_COMMANDS = frozenset(
         "artifacts",
         "auto",
         "cancel",
+        "cloud",
         "cleanup",
         "codex",
         "config",

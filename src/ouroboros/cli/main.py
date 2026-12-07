@@ -102,6 +102,7 @@ _COMMANDS: tuple[_Group | _Command, ...] = (
     _Group("gui", f"{_COMMANDS_PACKAGE}.gui"),
     _Group("service", f"{_COMMANDS_PACKAGE}.service"),
     _Group("pm", f"{_COMMANDS_PACKAGE}.pm"),
+    _Group("cloud", f"{_COMMANDS_PACKAGE}.cloud"),
     _Command(
         "qa",
         f"{_COMMANDS_PACKAGE}.qa",
