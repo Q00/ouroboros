@@ -390,6 +390,17 @@ class MockClaudeAgentAdapter:
             }
         )
 
+        if "Whole Product Integration Contract" in prompt:
+            yield AgentMessage(
+                type="result",
+                content=(
+                    '{"review_summary":"cohesive","fixes_applied":[],'
+                    '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                ),
+                data={"subtype": "success"},
+            )
+            return
+
         if not self.message_sequences:
             # Default successful execution
             yield AgentMessage(type="assistant", content="Working on task...")

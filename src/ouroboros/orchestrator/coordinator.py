@@ -922,6 +922,7 @@ class LevelCoordinator:
         level_number: int,
         *,
         previous_review: CoordinatorReview | None = None,
+        integration_context: str | None = None,
     ) -> CoordinatorReview:
         """Run a Claude session to review and resolve file conflicts.
 
@@ -938,7 +939,12 @@ class LevelCoordinator:
         start_time = datetime.now(UTC)
         runtime_scope = build_level_coordinator_runtime_scope(execution_id, level_number)
 
-        prompt = _build_review_prompt(conflicts, level_context, level_number)
+        prompt = _build_review_prompt(
+            conflicts,
+            level_context,
+            level_number,
+            integration_context=integration_context,
+        )
 
         log.info(
             "coordinator.review.started",
@@ -1095,6 +1101,8 @@ def _build_review_prompt(
     conflicts: list[FileConflict],
     level_context: LevelContext,
     level_number: int,
+    *,
+    integration_context: str | None = None,
 ) -> str:
     """Build the prompt for the Coordinator Claude session.
 
@@ -1114,6 +1122,19 @@ def _build_review_prompt(
         conflict_lines.append(f"- `{conflict.file_path}` modified by: {ac_list}")
     conflict_text = "\n".join(conflict_lines)
 
+    integration_text = ""
+    if integration_context:
+        integration_text = f"""
+## Whole Product Integration Contract
+{integration_context}
+
+## Integration Review
+Review the complete assembled product across all slices. Verify entrypoints,
+cross-slice imports and wiring, shared state and configuration, and the
+end-to-end user flow. Repair any seam mismatch you find with the available
+editing tools, then report the changes in the JSON response.
+"""
+
     return f"""Review the results of Level {level_number} parallel AC execution.
 
 ## Level {level_number} Results
@@ -1121,6 +1142,7 @@ def _build_review_prompt(
 
 ## File Conflicts Detected
 {conflict_text}
+{integration_text}
 
 ## Your Tasks
 1. Read the conflicting files using the Read tool
@@ -1153,7 +1175,7 @@ def _parse_review_response(
 ) -> CoordinatorReview:
     """Parse the Coordinator's structured JSON response.
 
-    Falls back to using the raw response as review_summary if JSON parsing fails.
+    Fails closed with a normalized error summary when parsing fails.
 
     Args:
         response_text: Raw response from the Coordinator Claude session.
@@ -1167,6 +1189,7 @@ def _parse_review_response(
     """
     bounded_response = response_text[:_MAX_COORDINATOR_ARTIFACT_CHARS]
     review_summary = ""
+    parsed_review = False
     fixes_applied: list[str] = []
     warnings: list[str] = []
     resolved_files: set[str] = set()
@@ -1188,6 +1211,7 @@ def _parse_review_response(
             raw_resolved = data.get("conflicts_resolved", [])
             if type(raw_summary) is str:
                 review_summary = raw_summary[:_MAX_COORDINATOR_SUMMARY_CHARS]
+                parsed_review = bool(review_summary.strip())
             if type(raw_fixes) is list:
                 fixes_applied = [
                     item[:_MAX_COORDINATOR_ITEM_CHARS]
@@ -1212,9 +1236,11 @@ def _parse_review_response(
                 response_preview=bounded_response[:200],
             )
 
-    # Fallback: use raw text as summary
-    if not review_summary:
-        review_summary = bounded_response[:500].strip() if bounded_response else "No review output"
+    # An unstructured or empty response cannot establish that the review ran.
+    # Keep the raw response in ``final_output`` for diagnostics, while making
+    # the normalized result fail closed at every acceptance boundary.
+    if not parsed_review:
+        review_summary = "Coordinator review failed: unusable review output"
 
     # Mark conflicts as resolved based on Coordinator's report
     updated_conflicts: list[FileConflict] = []

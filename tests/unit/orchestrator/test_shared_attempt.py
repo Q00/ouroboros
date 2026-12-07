@@ -66,6 +66,21 @@ class _CountingRuntime:
     ) -> Any:
         del tools, system_prompt, resume_handle, resume_session_id
         self.prompts.append(prompt)
+        if "Whole Product Integration Contract" in prompt:
+            yield AgentMessage(
+                type="result",
+                content='{"review_summary":"cohesive","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}',
+                data={"subtype": "success"},
+                resume_handle=RuntimeHandle(
+                    backend="opencode",
+                    kind="implementation_session",
+                    native_session_id=f"session-{len(self.prompts)}",
+                    cwd=self.working_directory,
+                    metadata={},
+                ),
+            )
+            return
         yield AgentMessage(
             type="tool",
             content="Edit src/app.py",
@@ -145,6 +160,7 @@ def _event_store() -> AsyncMock:
 
     store.append.side_effect = _append
     store.replay.side_effect = _replay
+    store.query_events = AsyncMock(return_value=[])
     return store
 
 
@@ -224,7 +240,7 @@ async def test_a_shared_attempt_seed_runs_one_worker_and_judges_every_criterion(
     executor.check_package_gate = gate  # type: ignore[attr-defined]
     result = await _execute(executor, _seed())
 
-    assert len(runtime.prompts) == 1
+    assert len(runtime.prompts) == 2
     prompt = runtime.prompts[0]
     assert USER_REQUEST in prompt and GOAL_OBJECTIVE_CRITERION in prompt
     # Every criterion is judged from this attempt, so its worker sees each one (#3072).
@@ -321,9 +337,13 @@ async def test_aligned_binding_criteria_run_one_leaf_each_with_its_own_criterion
     runtime = _CountingRuntime(str(tmp_path))
     result = await _execute(_executor(runtime), seed)
 
-    assert len(runtime.prompts) == 2
+    assert len(runtime.prompts) == 3
     by_criterion = {
-        criterion: [prompt for prompt in runtime.prompts if criterion in prompt]
+        criterion: [
+            prompt
+            for prompt in runtime.prompts
+            if criterion in prompt and "Whole Product Integration Contract" not in prompt
+        ]
         for criterion in criteria
     }
     assert all(len(prompts) == 1 for prompts in by_criterion.values())
@@ -336,7 +356,7 @@ async def test_a_seed_without_sourced_scope_runs_one_leaf_per_criterion(tmp_path
     runtime = _CountingRuntime(str(tmp_path))
     result = await _execute(_executor(runtime), _seed(scope=None))
 
-    assert len(runtime.prompts) == 3
+    assert len(runtime.prompts) == 4
     assert {r.outcome for r in result.results} == {ACExecutionOutcome.SUCCEEDED}
 
 

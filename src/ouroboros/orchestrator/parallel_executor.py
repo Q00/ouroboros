@@ -2600,6 +2600,7 @@ class ParallelACExecutor:
         resolved_self_governs_rate_limit: bool | None = None,
         expected_runtime_effect_capabilities: Mapping[str, object] | None = None,
         usage_limit_pause_seconds: int | None = None,
+        enable_integration_ownership: bool = False,
         _foundation_a_roots: _FoundationAClosedRoots = _FOUNDATION_A_CLOSED_ROOTS,
         _foundation_a_internal_entry_roots: _FoundationAInternalEntryRoots | None = None,
         _foundation_a_internal_entry_roots_are_closed: bool = False,
@@ -2678,6 +2679,7 @@ class ParallelACExecutor:
         self._usage_limit_pause_seconds = resolve_usage_limit_pause_seconds(
             usage_limit_pause_seconds
         )
+        self._enable_integration_ownership = bool(enable_integration_ownership)
         if decomposition_mode not in {"bounce_only", "off"}:
             msg = f"Unsupported decomposition_mode: {decomposition_mode!r}"
             raise ValueError(msg)
@@ -4945,27 +4947,36 @@ class ParallelACExecutor:
                         error=str(exc),
                     )
 
-        # All ACs have now finished (including any coordinator reconciliation).
-        # Reconcile verify evidence against the settled shared workspace before
-        # the runner constructs the terminal acceptance plan.
-        all_results = await self._settle_verify_gate_results(
+        sorted_results = sorted(all_results, key=lambda r: r.ac_index)
+        from ouroboros.execution import integration_review
+
+        guard = lambda: _invoke_execution_authority_guard(self)  # noqa: E731
+        paused = bool(recoverable_route_pause or recoverable_coordinator_pause)
+        integration_ownership = await integration_review.run_parallel_integration_ownership_pass(
+            self,
+            seed,
+            sorted_results,
+            execution_id,
+            stage_results,
+            guard,
+            paused=paused,
+            session_id=session_id,
+            existing_coordinator_pause=recoverable_coordinator_pause,
+            resettle_after_repair=False,
+        )
+        if integration_ownership is not None:
+            integration_pause = integration_ownership.recoverable_coordinator_pause
+            if isinstance(integration_pause, CoordinatorQuotaPause):
+                recoverable_coordinator_pause = integration_pause
+
+        all_results, stage_results = await integration_review.resettle_after_integration_repair(
+            self,
             seed=seed,
-            results=all_results,
+            results=sorted_results,
+            stage_results=stage_results,
             session_id=session_id,
             execution_id=execution_id,
         )
-        settled_by_index = {result.ac_index: result for result in all_results}
-        stage_results = [
-            replace(
-                stage,
-                results=tuple(
-                    settled_by_index.get(result.ac_index, result) for result in stage.results
-                ),
-            )
-            for stage in stage_results
-        ]
-
-        # Aggregate results - sort by AC index for consistent ordering
         sorted_results = sorted(all_results, key=lambda r: r.ac_index)
         total_duration = (datetime.now(UTC) - start_time).total_seconds()
         success_count = sum(
@@ -5010,6 +5021,7 @@ class ParallelACExecutor:
             total_duration_seconds=total_duration,
             recoverable_route_pause=recoverable_route_pause,
             recoverable_coordinator_pause=recoverable_coordinator_pause,
+            integration_ownership=integration_ownership,
         )
 
     @staticmethod
