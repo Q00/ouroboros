@@ -200,6 +200,74 @@ class TestRunCommand:
     """Tests for run_command function."""
 
     @pytest.mark.asyncio
+    async def test_cancellation_during_process_creation_kills_spawned_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cancellation after spawn but before return must not orphan the child."""
+        original_create = asyncio.create_subprocess_exec
+        spawned: asyncio.subprocess.Process | None = None
+        spawned_event = asyncio.Event()
+        release_event = asyncio.Event()
+
+        async def delayed_create(*args, **kwargs):
+            nonlocal spawned
+            spawned = await original_create(*args, **kwargs)
+            spawned_event.set()
+            await release_event.wait()
+            return spawned
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_create)
+        task = asyncio.create_task(
+            run_command(
+                (sys.executable, "-c", "import time; time.sleep(60)"),
+                timeout=60,
+            )
+        )
+        try:
+            await asyncio.wait_for(spawned_event.wait(), timeout=5)
+            assert spawned is not None
+            child_pid = spawned.pid
+            task.cancel()
+            release_event.set()
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+            assert await _wait_until_gone(child_pid, seconds=1), (
+                "cancellation during process creation orphaned the spawned child"
+            )
+        finally:
+            release_event.set()
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            if spawned is not None and _process_is_running(spawned.pid):
+                os.kill(spawned.pid, signal.SIGKILL)
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_failed_process_creation_is_preserved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A concurrent spawn failure must not turn caller cancellation into a result."""
+        started_event = asyncio.Event()
+        release_event = asyncio.Event()
+
+        async def delayed_failure(*_args, **_kwargs):
+            started_event.set()
+            await release_event.wait()
+            raise FileNotFoundError("spawn failed")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_failure)
+        task = asyncio.create_task(run_command(("missing",), timeout=60))
+        await asyncio.wait_for(started_event.wait(), timeout=5)
+        task.cancel()
+        release_event.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+    @pytest.mark.asyncio
     async def test_successful_command(self) -> None:
         """Run successful command."""
         result = await run_command((sys.executable, "-c", "print('hello')"), timeout=5)
@@ -1354,3 +1422,43 @@ async def test_json_transport_coverage_evidence(
     assert coverage.executed is approved
     if not approved:
         assert coverage.details["coverage_unparsed"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_command_repeated_cancellation_during_spawn_still_kills_and_reaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated cancellations while awaiting a shielded spawn must still reap the child."""
+    spawn_started = asyncio.Event()
+    release_spawn = asyncio.Event()
+    reaped: list[int] = []
+
+    class _FakeProcess:
+        pid = 424242
+        returncode: int | None = None
+
+    fake_proc = _FakeProcess()
+
+    async def _slow_spawn(*args: object, **kwargs: object) -> _FakeProcess:
+        spawn_started.set()
+        await release_spawn.wait()
+        return fake_proc
+
+    async def _fake_kill_and_reap(proc: _FakeProcess) -> None:
+        reaped.append(proc.pid)
+        proc.returncode = -9
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _slow_spawn)
+    monkeypatch.setattr("ouroboros.evaluation.mechanical._kill_and_reap", _fake_kill_and_reap)
+
+    task = asyncio.create_task(run_command(("echo", "hi"), 5))
+    await spawn_started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release_spawn.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert reaped == [424242]
