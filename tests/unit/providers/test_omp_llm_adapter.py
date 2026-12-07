@@ -56,7 +56,15 @@ def test_builds_omp_json_command_with_prompt_and_model() -> None:
         prompt="Hello OMP",
     )
 
-    assert command == ["/tmp/omp", "--mode", "json", "--model", "current", "Hello OMP"]
+    assert command == [
+        "/tmp/omp",
+        "--mode",
+        "json",
+        "--no-session",
+        "--model",
+        "current",
+        "Hello OMP",
+    ]
 
 
 def test_builds_omp_json_command_omits_default_model_sentinel() -> None:
@@ -69,7 +77,7 @@ def test_builds_omp_json_command_omits_default_model_sentinel() -> None:
         prompt="Hello OMP",
     )
 
-    assert command == ["/tmp/omp", "--mode", "json", "Hello OMP"]
+    assert command == ["/tmp/omp", "--mode", "json", "--no-session", "Hello OMP"]
 
 
 def test_omp_model_failure_diagnostics_do_not_claim_codex_remediation() -> None:

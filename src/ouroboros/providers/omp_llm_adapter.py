@@ -121,14 +121,16 @@ class OmpLLMAdapter(CodexCliLLMAdapter):
         profile: str | None = None,
         prompt: str | None = None,
     ) -> list[str]:
-        """Build ``omp --mode json <prompt>``.
+        """Build ``omp --mode json --no-session <prompt>``.
 
         ``output_last_message_path`` and schema/profile parameters are accepted
         for factory compatibility with :class:`CodexCliLLMAdapter`; OMP emits
         its response on JSONL stdout instead.
         """
         del output_last_message_path, output_schema_path, profile
-        command = [self._cli_path, "--mode", "json"]
+        # Completion calls are one-shot and never resumed, so keep OMP from
+        # persisting a session file per call into the caller's session list.
+        command = [self._cli_path, "--mode", "json", "--no-session"]
         # Ouroboros normalizes generic cross-provider defaults to the local-CLI
         # sentinel "default". OMP's ``--model`` does fuzzy matching and has no
         # "default" id, so the sentinel is omitted and OMP uses its own
