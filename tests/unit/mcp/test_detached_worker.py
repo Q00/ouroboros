@@ -36,6 +36,17 @@ from typing import Any
 import pytest
 
 from ouroboros.mcp import detached_worker
+from ouroboros.mcp.detached_jobs import status_path_for
+
+
+def test_load_request_rejects_symlink_without_reading_target(tmp_path: Path) -> None:
+    target = tmp_path / "secret.json"
+    target.write_text('{"job_id": "forged"}', encoding="utf-8")
+    link = tmp_path / "request.json"
+    link.symlink_to(target)
+
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        detached_worker._load_request(link)
 
 
 class TestFlushWiring:
@@ -84,6 +95,16 @@ class TestFlushWiring:
 
         assert exit_code == 2
         assert flush_calls == []
+
+
+@pytest.mark.asyncio
+async def test_malformed_request_artifacts_are_removed(tmp_path: Path) -> None:
+    request_path = tmp_path / "request.json"
+    request_path.write_text("{malformed", encoding="utf-8")
+
+    assert await detached_worker.run_worker(request_path) == 1
+    assert not request_path.exists()
+    assert not status_path_for(request_path).exists()
 
 
 def _make_recording_handler(sink: queue.Queue[bytes]) -> type[http.server.BaseHTTPRequestHandler]:
