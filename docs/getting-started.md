@@ -636,6 +636,7 @@ For backend-specific configuration:
 - [Pi CLI runtime guide](runtime-guides/pi.md)
 - [OMP CLI runtime guide](runtime-guides/omp.md)
 - [Pi JSON mode documentation](https://pi.dev/docs/latest/json)
+- [Personal-agent host adapter](runtime-guides/personal-agent-host.md) · [Grok Bot host](runtime-guides/grok-bot.md)
 
 ### Every supported host
 
@@ -653,7 +654,7 @@ DeepSeek works in both directions: as the LLM backend for the interview, Seed
 and QA pipeline, and as a host through the installable `dsh-ouroboros` plugin.
 See the [DeepSeek Harness guide](guides/deepseek-harness.md).
 
-The other runtime guides: [Hermes](runtime-guides/hermes.md) · [Gemini CLI](runtime-guides/gemini.md) · [Zcode](runtime-guides/zcode.md) · [Goose](runtime-guides/goose.md) · [GJC](runtime-guides/gjc.md) · [Antigravity CLI](runtime-guides/antigravity.md) · [Grok Build CLI](runtime-guides/grok.md) · [GitHub Copilot ACP](runtime-guides/copilot-acp.md) · [Megacode harness](runtime-guides/megacode.md) · [Host-driven execution](runtime-guides/host.md)
+The other runtime guides: [Hermes](runtime-guides/hermes.md) · [Gemini CLI](runtime-guides/gemini.md) · [Zcode](runtime-guides/zcode.md) · [Goose](runtime-guides/goose.md) · [GJC](runtime-guides/gjc.md) · [Antigravity CLI](runtime-guides/antigravity.md) · [Grok Build CLI](runtime-guides/grok.md) · [Grok Bot host](runtime-guides/grok-bot.md) · [Personal-agent host adapter](runtime-guides/personal-agent-host.md) · [GitHub Copilot ACP](runtime-guides/copilot-acp.md) · [Megacode harness](runtime-guides/megacode.md) · [Host-driven execution](runtime-guides/host.md)
 
 ---
 
