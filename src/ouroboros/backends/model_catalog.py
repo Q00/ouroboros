@@ -305,8 +305,8 @@ def recommended_cli_models(backend: str, models: tuple[str, ...]) -> tuple[str, 
     if backend != "opencode":
         return models
     routes = {
-        "minimax/": ("MiniMax-M3.1-Flash", "MiniMax-M3"),
-        "minimax-cn/": ("MiniMax-M3.1-Flash", "MiniMax-M3"),
+        "minimax/": ("MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"),
+        "minimax-cn/": ("MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"),
         "openrouter/minimax/": ("minimax-m3.1-flash:free", "minimax-m3"),
         "opencode/": ("minimax-m3.1-flash-free", "minimax-m3"),
     }
