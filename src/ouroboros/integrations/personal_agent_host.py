@@ -1036,7 +1036,7 @@ class PersonalAgentHostAdapter:
                     return persisted
                 try:
                     response = await self._call(START_AUTO_TOOL, arguments)
-                except HostAdapterError as exc:
+                except HostAdapterError:
                     # A failed start call cannot be finalized into a durable
                     # receipt.  Release the reservation even when the
                     # transport produced no response, so a retry is not
