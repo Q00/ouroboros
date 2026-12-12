@@ -5,13 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
-from ouroboros.config import MAX_USAGE_LIMIT_PAUSE_SECONDS
+from ouroboros.config import MAX_USAGE_LIMIT_PAUSE_SECONDS, get_usage_limit_pause_seconds
+from ouroboros.orchestrator.adapter import AgentRuntime
 from ouroboros.orchestrator.adaptive_concurrency import adaptive_concurrency_policy
+from ouroboros.orchestrator.backend_limits import plan_fan_out_concurrency, resolve_backend_limits
 from ouroboros.orchestrator.execution_authority import (
+    runtime_effect_capabilities_contract,
     valid_runtime_effect_capabilities_contract,
 )
 
-CURRENT_EXECUTION_SEMANTICS_VERSION = 9
+CURRENT_EXECUTION_SEMANTICS_VERSION = 10
+PRE_INTEGRATION_EXECUTION_SEMANTICS_VERSION = 9
 PRE_TRANSCRIPT_VERIFIER_EXECUTION_SEMANTICS_VERSION = 8
 PRE_EXEC_SANDBOX_EXECUTION_SEMANTICS_VERSION = 7
 PRE_VERIFY_SHELL_EXECUTION_SEMANTICS_VERSION = 4
@@ -42,6 +46,7 @@ _CURRENT_KEYS = frozenset(
         "adaptive_concurrency_policy",
         "fat_harness_mode",
         "transcript_verifier",
+        "enable_integration_ownership",
         "shadow_replay_enabled",
         "checkpoint_store_enabled",
         "session_signal_hub_enabled",
@@ -56,6 +61,7 @@ _CURRENT_KEYS = frozenset(
     }
 )
 _BOOLEAN_KEYS = (
+    "enable_integration_ownership",
     "run_verify_commands",
     "exec_sandbox_enabled",
     "cross_harness_redispatch",
@@ -72,6 +78,69 @@ _BOOLEAN_KEYS = (
 _TRANSCRIPT_VERIFIER_MODES = ("decide", "record")
 _PRE_TRANSCRIPT_VERIFIER_MODE = "decide"
 """The mode of every run sealed before the setting existed: the verifier decided."""
+
+
+def build_execution_semantics_contract(
+    *,
+    adapter: AgentRuntime,
+    run_verify_commands: bool,
+    exec_sandbox_enabled: bool,
+    verify_command_timeout_seconds: int,
+    verify_shell_identity: Mapping[str, str] | None,
+    ac_retry_attempts: int,
+    cross_harness_redispatch_enabled: bool,
+    enable_decomposition: bool,
+    decomposition_mode: str,
+    max_decomposition_depth: int,
+    max_parallel_workers: int,
+    fat_harness_mode: bool,
+    transcript_verifier: str,
+    enable_integration_ownership: bool,
+    shadow_replay_enabled: bool,
+    checkpoint_store_enabled: bool,
+    session_signal_hub_enabled: bool,
+    context_pack_enabled: bool,
+) -> dict[str, object]:
+    """Snapshot the runner-owned scalar policy for durable execution."""
+    backend_limits = resolve_backend_limits(adapter.runtime_backend)
+    effective_parallel_workers = plan_fan_out_concurrency(
+        max_parallel_workers,
+        backend_limits,
+    )
+    return {
+        "version": CURRENT_EXECUTION_SEMANTICS_VERSION,
+        "run_verify_commands": run_verify_commands,
+        "exec_sandbox_enabled": exec_sandbox_enabled,
+        "verify_command_timeout_seconds": verify_command_timeout_seconds,
+        "verify_shell_identity": (
+            dict(verify_shell_identity) if verify_shell_identity is not None else None
+        ),
+        "ac_retry_attempts": ac_retry_attempts,
+        "cross_harness_redispatch": cross_harness_redispatch_enabled,
+        "enable_decomposition": enable_decomposition,
+        "decomposition_mode": decomposition_mode,
+        "max_decomposition_depth": max_decomposition_depth,
+        "max_parallel_workers": max_parallel_workers,
+        "effective_parallel_workers": effective_parallel_workers,
+        "adaptive_concurrency_policy": adaptive_concurrency_policy(
+            initial_limit=effective_parallel_workers,
+            max_limit=max_parallel_workers,
+        ),
+        "fat_harness_mode": fat_harness_mode,
+        "transcript_verifier": transcript_verifier,
+        "enable_integration_ownership": enable_integration_ownership,
+        "shadow_replay_enabled": shadow_replay_enabled,
+        "checkpoint_store_enabled": checkpoint_store_enabled,
+        "session_signal_hub_enabled": session_signal_hub_enabled,
+        "context_pack_enabled": context_pack_enabled,
+        "backend_limits_backend": backend_limits.backend,
+        "backend_max_concurrency": backend_limits.max_concurrency,
+        "backend_requests_per_minute": backend_limits.requests_per_minute,
+        "backend_tokens_per_minute": backend_limits.tokens_per_minute,
+        "backend_self_governs_rate_limit": bool(getattr(adapter, "self_governs_rate_limit", False)),
+        "usage_limit_pause_seconds": get_usage_limit_pause_seconds(),
+        "runtime_effect_capabilities": runtime_effect_capabilities_contract(adapter),
+    }
 
 
 def _has_exact_keys(value: object, expected: frozenset[str]) -> bool:
@@ -187,7 +256,11 @@ def migrated_pre_verify_shell_execution_semantics(
     the canonical executable that should judge pending criteria, so both resume
     with a durable ``None`` identity instead of selecting a new live target.
     """
-    if not isinstance(value, Mapping) or "verify_shell_identity" in value:
+    if (
+        not isinstance(value, Mapping)
+        or "verify_shell_identity" in value
+        or "enable_integration_ownership" in value
+    ):
         return None
     version = value.get("version")
     if version == 4:
@@ -201,6 +274,7 @@ def migrated_pre_verify_shell_execution_semantics(
     migrated = dict(value)
     migrated.pop("verify_shell_path", None)
     migrated["version"] = CURRENT_EXECUTION_SEMANTICS_VERSION
+    migrated["enable_integration_ownership"] = False
     migrated["verify_shell_identity"] = None
     migrated["exec_sandbox_enabled"] = True
     migrated["transcript_verifier"] = _PRE_TRANSCRIPT_VERIFIER_MODE
@@ -224,10 +298,12 @@ def migrated_pre_exec_sandbox_execution_semantics(
         not isinstance(value, Mapping)
         or value.get("version") != PRE_EXEC_SANDBOX_EXECUTION_SEMANTICS_VERSION
         or "exec_sandbox_enabled" in value
+        or "enable_integration_ownership" in value
     ):
         return None
     migrated = dict(value)
     migrated["version"] = CURRENT_EXECUTION_SEMANTICS_VERSION
+    migrated["enable_integration_ownership"] = False
     migrated["exec_sandbox_enabled"] = True
     migrated["transcript_verifier"] = _PRE_TRANSCRIPT_VERIFIER_MODE
     if valid_execution_semantics_contract(
@@ -251,11 +327,32 @@ def migrated_pre_transcript_verifier_execution_semantics(
         not isinstance(value, Mapping)
         or value.get("version") != PRE_TRANSCRIPT_VERIFIER_EXECUTION_SEMANTICS_VERSION
         or "transcript_verifier" in value
+        or "enable_integration_ownership" in value
     ):
         return None
     migrated = dict(value)
     migrated["version"] = CURRENT_EXECUTION_SEMANTICS_VERSION
+    migrated["enable_integration_ownership"] = False
     migrated["transcript_verifier"] = _PRE_TRANSCRIPT_VERIFIER_MODE
+    if valid_execution_semantics_contract(
+        migrated
+    ) or valid_legacy_preflight_execution_semantics_contract(migrated):
+        return migrated
+    return None
+
+
+def migrated_pre_integration_execution_semantics(value: object) -> dict[str, object] | None:
+    """Keep sealed v9 runs on their original provider-call and acceptance contract."""
+    if (
+        not isinstance(value, Mapping)
+        or type(value.get("version")) is not int
+        or value.get("version") != PRE_INTEGRATION_EXECUTION_SEMANTICS_VERSION
+        or "enable_integration_ownership" in value
+    ):
+        return None
+    migrated = dict(value)
+    migrated["version"] = CURRENT_EXECUTION_SEMANTICS_VERSION
+    migrated["enable_integration_ownership"] = False
     if valid_execution_semantics_contract(
         migrated
     ) or valid_legacy_preflight_execution_semantics_contract(migrated):
@@ -302,6 +399,7 @@ def pre_adaptive_execution_semantics_rejection(
     candidate["verify_shell_identity"] = None
     candidate["exec_sandbox_enabled"] = True
     candidate["transcript_verifier"] = _PRE_TRANSCRIPT_VERIFIER_MODE
+    candidate["enable_integration_ownership"] = False
     if not valid_execution_semantics_contract(candidate):
         return None
     if not isinstance(persisted_fingerprint, str) or persisted_fingerprint != fingerprint(
@@ -324,6 +422,8 @@ def pre_adaptive_execution_semantics_rejection(
 
 __all__ = [
     "CURRENT_EXECUTION_SEMANTICS_VERSION",
+    "build_execution_semantics_contract",
+    "migrated_pre_integration_execution_semantics",
     "ExecutionSemanticsRejection",
     "migrated_pre_exec_sandbox_execution_semantics",
     "migrated_pre_transcript_verifier_execution_semantics",

@@ -924,24 +924,30 @@ class TestOrchestratorRunner:
         assert routed[0].data["effort_mode"] == "advised"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("valid_review", [True, False], ids=["cohesive", "malformed"])
     async def test_execute_seed_success(
         self,
         runner: OrchestratorRunner,
         mock_adapter: MagicMock,
         mock_event_store: AsyncMock,
         sample_seed: Seed,
+        valid_review: bool,
     ) -> None:
-        """Test successful seed execution."""
+        """A successful worker run still requires a usable whole-product verdict."""
+        integration_prompts: list[str] = []
 
         async def mock_execute(*args: Any, **kwargs: Any) -> AsyncIterator[AgentMessage]:
             prompt = str(kwargs.get("prompt", args[0] if args else ""))
             if "Whole Product Integration Contract" in prompt:
+                integration_prompts.append(prompt)
                 yield AgentMessage(
                     type="result",
                     content=(
                         '{"review_summary":"cohesive","fixes_applied":[],'
                         '"warnings_for_next_level":[],"conflicts_resolved":[]}'
-                    ),
+                    )
+                    if valid_review
+                    else "missing verdict",
                     data={"subtype": "success"},
                 )
                 return
@@ -970,12 +976,27 @@ class TestOrchestratorRunner:
         async def mock_mark_completed(*args: Any, **kwargs: Any):
             return Result.ok(None)
 
-        with patch.object(runner._session_repo, "create_session", mock_create_session):
-            with patch.object(runner._session_repo, "mark_completed", mock_mark_completed):
-                result = await runner.execute_seed(sample_seed)
+        with (
+            patch.object(runner._session_repo, "create_session", mock_create_session),
+            patch.object(runner._session_repo, "mark_completed", mock_mark_completed),
+            patch.object(
+                runner._session_repo, "mark_failed", AsyncMock(return_value=Result.ok(None))
+            ) as failed,
+        ):
+            result = await runner.execute_seed(sample_seed)
 
         assert result.is_ok
-        assert result.value.success is True, repr(result.value)
+        assert len(integration_prompts) == 1
+        assert sample_seed.goal in integration_prompts[0]
+        assert all(item in integration_prompts[0] for item in sample_seed.constraints)
+        assert result.value.success is valid_review, repr(result.value)
+        if valid_review:
+            failed.assert_not_awaited()
+            assert "Integration review: cohesive" in result.value.final_message
+        else:
+            failed.assert_awaited_once()
+            assert "unusable review output" in failed.await_args.args[1]
+            assert "unusable review output" in result.value.final_message
         # Parallel executor: 3 ACs × 3 messages each = 9 total
         assert result.value.messages_processed == 9
 
@@ -9248,6 +9269,59 @@ class TestOrchestratorRunner:
         assert "Bash: uv run pytest tests/unit/test_runner.py -q" in verification_report
         assert "Write: /tmp/project/task_store.py" in verification_report
         assert "Decomposed placeholder should not leak" not in verification_report
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("historical", [False, True])
+    async def test_runner_passes_sealed_integration_ownership_to_executor(
+        self,
+        runner: OrchestratorRunner,
+        sample_seed: Seed,
+        historical: bool,
+    ) -> None:
+        """Fresh runs opt in; an actual v9 restore keeps the original executor contract."""
+        from ouroboros.orchestrator.mcp_tools import assemble_session_tool_catalog
+
+        contract = runner._build_execution_contract(
+            project_identity=runner._project_identity(), seed=sample_seed
+        )
+        if historical:
+            semantics = contract["execution_semantics"]
+            semantics["version"] = 9
+            del semantics["enable_integration_ownership"]
+            contract["frugality_proof"]["execution_semantics_fingerprint"] = (
+                runner._execution_semantics_fingerprint(semantics)
+            )
+            changed, contract = runner._restore_execution_contract_snapshot(
+                {EXECUTION_CONTRACT_PROGRESS_KEY: contract}, seed=sample_seed
+            )
+            assert changed is True
+        tracker = SessionTracker.create("exec_integration_wiring", sample_seed.metadata.seed_id)
+        captured: dict[str, object] = {}
+
+        class ExecutorConstructed(Exception):
+            pass
+
+        def capture(**kwargs: object) -> None:
+            captured.update(kwargs)
+            raise ExecutorConstructed
+
+        with (
+            patch("ouroboros.orchestrator.parallel_executor.ParallelACExecutor", capture),
+            pytest.raises(ExecutorConstructed),
+        ):
+            await runner._execute_parallel(
+                seed=sample_seed,
+                exec_id=tracker.execution_id,
+                tracker=tracker,
+                merged_tools=["Read"],
+                tool_catalog=assemble_session_tool_catalog(["Read"]),
+                system_prompt="system",
+                start_time=tracker.start_time,
+                execution_contract=contract,
+                force_sequential_levels=True,
+            )
+        assert captured["enable_integration_ownership"] is (not historical)
+        runner._adapter.execute_task.assert_not_called()
 
 
 class TestOrchestratorError:

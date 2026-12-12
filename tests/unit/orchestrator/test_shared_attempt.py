@@ -12,6 +12,7 @@ binding criteria are the Seed's criteria, each leaf sees only its own.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -128,7 +129,9 @@ def _seed(
     )
 
 
-def _executor(runtime: _CountingRuntime) -> ParallelACExecutor:
+def _executor(
+    runtime: _CountingRuntime, *, enable_integration_ownership: bool = False
+) -> ParallelACExecutor:
     return ParallelACExecutor(
         adapter=runtime,  # type: ignore[arg-type]
         event_store=_event_store(),
@@ -140,6 +143,7 @@ def _executor(runtime: _CountingRuntime) -> ParallelACExecutor:
         run_verify_commands=False,
         ac_retry_attempts=0,
         task_cwd=runtime.working_directory,
+        enable_integration_ownership=enable_integration_ownership,
     )
 
 
@@ -240,7 +244,7 @@ async def test_a_shared_attempt_seed_runs_one_worker_and_judges_every_criterion(
     executor.check_package_gate = gate  # type: ignore[attr-defined]
     result = await _execute(executor, _seed())
 
-    assert len(runtime.prompts) == 2
+    assert len(runtime.prompts) == 1
     prompt = runtime.prompts[0]
     assert USER_REQUEST in prompt and GOAL_OBJECTIVE_CRITERION in prompt
     # Every criterion is judged from this attempt, so its worker sees each one (#3072).
@@ -337,7 +341,7 @@ async def test_aligned_binding_criteria_run_one_leaf_each_with_its_own_criterion
     runtime = _CountingRuntime(str(tmp_path))
     result = await _execute(_executor(runtime), seed)
 
-    assert len(runtime.prompts) == 3
+    assert len(runtime.prompts) == 2
     by_criterion = {
         criterion: [
             prompt
@@ -356,7 +360,7 @@ async def test_a_seed_without_sourced_scope_runs_one_leaf_per_criterion(tmp_path
     runtime = _CountingRuntime(str(tmp_path))
     result = await _execute(_executor(runtime), _seed(scope=None))
 
-    assert len(runtime.prompts) == 4
+    assert len(runtime.prompts) == 3
     assert {r.outcome for r in result.results} == {ACExecutionOutcome.SUCCEEDED}
 
 
@@ -450,3 +454,15 @@ async def test_a_seed_without_sourced_scope_reports_its_leaves_as_before(tmp_pat
         ("Executing", ("completed", "executing", "executing")),
         ("Level 2 complete", ("completed", "completed", "completed")),
     ]
+
+
+@pytest.mark.asyncio
+async def test_shared_attempt_explicit_integration_review_follows_worker(tmp_path: Path) -> None:
+    runtime = _CountingRuntime(str(tmp_path))
+    result = await _execute(_executor(runtime, enable_integration_ownership=True), _seed())
+
+    assert len(runtime.prompts) == 2
+    assert "Whole Product Integration Contract" not in runtime.prompts[0]
+    assert "Whole Product Integration Contract" in runtime.prompts[1]
+    assert result.integration_ownership is not None
+    assert result.integration_ownership.status.value == "cohesive"

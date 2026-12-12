@@ -116,6 +116,15 @@ from ouroboros.orchestrator.backend_limits import (
     resolve_backend_limits,
 )
 from ouroboros.orchestrator.backend_outcomes import outcome_weights as _safe_backend_outcome_weights
+from ouroboros.orchestrator.conflict_projection import (
+    DURABLE_CONFLICT_PATH_CHARS as _DURABLE_CONFLICT_PATH_CHARS,
+)
+from ouroboros.orchestrator.conflict_projection import (
+    _collect_result_conflict_files,
+    _deserialize_conflict_files,
+    integration_checkpoint_fields,
+    restore_checkpoint_conflict_files,
+)
 from ouroboros.orchestrator.context_governor import SiblingStatus, compose_context
 from ouroboros.orchestrator.coordinator import (
     CoordinatorReview,
@@ -1834,7 +1843,6 @@ _WORKSPACE_FINGERPRINT_MAX_ENTRIES = 50_000
 _WORKSPACE_FINGERPRINT_MAX_DEPTH = 64
 _ROUTE_SUCCESS_CONTEXT_CHARS = 200
 _ROUTE_SUCCESS_PUBLIC_API_CHARS = 500
-_DURABLE_CONFLICT_PATH_CHARS = 32_768
 _COMPOSITE_RESULT_TEXT_CHARS = 4_000
 # This replay envelope is derived from the same public live-depth contract used
 # by CLI, Seed, runner, and executor admission.  Do not hand-tune it separately.
@@ -2000,48 +2008,6 @@ def _deserialize_context_summary(
         key_output=key_output,
         public_api=public_api,
     )
-
-
-def _collect_result_conflict_files(result: ACExecutionResult) -> tuple[str, ...]:
-    """Project one result node's exact local file set for recursive replay."""
-
-    if result.conflict_files is not None:
-        files = result.conflict_files
-    else:
-        collected: set[str] = set()
-        for message in result.messages:
-            if message.tool_name not in {"Write", "Edit"}:
-                continue
-            tool_input = message.data.get("tool_input")
-            if not isinstance(tool_input, Mapping):
-                continue
-            file_path = tool_input.get("file_path")
-            if isinstance(file_path, str) and file_path:
-                collected.add(file_path)
-        files = tuple(sorted(collected))
-    if (
-        not isinstance(files, tuple)
-        or tuple(sorted(set(files))) != files
-        or any(
-            not isinstance(path, str) or not path or len(path) > _DURABLE_CONFLICT_PATH_CHARS
-            for path in files
-        )
-    ):
-        raise RuntimeError("durable conflict projection exceeds its bounds")
-    return files
-
-
-def _deserialize_conflict_files(value: object) -> tuple[str, ...]:
-    if (
-        not isinstance(value, list)
-        or not all(
-            isinstance(path, str) and 0 < len(path) <= _DURABLE_CONFLICT_PATH_CHARS
-            for path in value
-        )
-        or value != sorted(set(value))
-    ):
-        raise RuntimeError("durable conflict projection is malformed")
-    return tuple(value)
 
 
 def _serialize_provisional_route_success(
@@ -4008,6 +3974,13 @@ class ParallelACExecutor:
                                         ),
                                         retry_attempt=restored_retry_attempt,
                                         outcome=ACExecutionOutcome(outcome),
+                                        conflict_files=(
+                                            restore_checkpoint_conflict_files(
+                                                checkpoint_state, ac_idx
+                                            )
+                                            if self._enable_integration_ownership
+                                            else None
+                                        ),
                                         verify_gate_outcome=_deserialize_verify_gate_outcome(
                                             raw_verify_gate
                                         ),
@@ -4782,6 +4755,9 @@ class ParallelACExecutor:
                                 "failed_indices": sorted(failed_indices),
                                 "blocked_indices": sorted(blocked_indices),
                                 "completed_count": completed_count,
+                                **integration_checkpoint_fields(
+                                    all_results, enabled=self._enable_integration_ownership
+                                ),
                                 "level_contexts": serialize_level_contexts(level_contexts),
                                 "decomposition_decisions": {
                                     node_id: record.to_dict()
@@ -4927,6 +4903,9 @@ class ParallelACExecutor:
                             "failed_indices": sorted(failed_indices),
                             "blocked_indices": sorted(blocked_indices),
                             "completed_count": completed_count,
+                            **integration_checkpoint_fields(
+                                all_results, enabled=self._enable_integration_ownership
+                            ),
                             "level_contexts": serialize_level_contexts(level_contexts),
                             "decomposition_decisions": {
                                 node_id: record.to_dict()
@@ -4947,36 +4926,27 @@ class ParallelACExecutor:
                         error=str(exc),
                     )
 
-        sorted_results = sorted(all_results, key=lambda r: r.ac_index)
-        from ouroboros.execution import integration_review
+        from ouroboros.execution.integration_review import finalize_parallel_results
 
-        guard = lambda: _invoke_execution_authority_guard(self)  # noqa: E731
-        paused = bool(recoverable_route_pause or recoverable_coordinator_pause)
-        integration_ownership = await integration_review.run_parallel_integration_ownership_pass(
-            self,
-            seed,
-            sorted_results,
-            execution_id,
-            stage_results,
-            guard,
-            paused=paused,
-            session_id=session_id,
-            existing_coordinator_pause=recoverable_coordinator_pause,
-            resettle_after_repair=False,
-        )
-        if integration_ownership is not None:
-            integration_pause = integration_ownership.recoverable_coordinator_pause
-            if isinstance(integration_pause, CoordinatorQuotaPause):
-                recoverable_coordinator_pause = integration_pause
-
-        all_results, stage_results = await integration_review.resettle_after_integration_repair(
+        all_results, stage_results, integration_ownership = await finalize_parallel_results(
             self,
             seed=seed,
-            results=sorted_results,
+            results=all_results,
             stage_results=stage_results,
-            session_id=session_id,
             execution_id=execution_id,
+            session_id=session_id,
+            authority_guard=lambda: _invoke_execution_authority_guard(self),
+            paused=bool(recoverable_route_pause or recoverable_coordinator_pause),
+            existing_coordinator_pause=recoverable_coordinator_pause,
+            level_contexts=level_contexts,
+            integration_level=max((stage.index for stage in execution_plan.stages), default=-1) + 2,
+            published_coordinator_pause_owner=published_pause_owner,
         )
+        if integration_ownership is not None and isinstance(
+            integration_ownership.recoverable_coordinator_pause, CoordinatorQuotaPause
+        ):
+            recoverable_coordinator_pause = integration_ownership.recoverable_coordinator_pause
+
         sorted_results = sorted(all_results, key=lambda r: r.ac_index)
         total_duration = (datetime.now(UTC) - start_time).total_seconds()
         success_count = sum(

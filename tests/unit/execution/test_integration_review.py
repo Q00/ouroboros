@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,10 +15,12 @@ from ouroboros.core.seed import Seed
 from ouroboros.execution.integration_ownership import (
     IntegrationOwnershipResult,
     IntegrationOwnershipStatus,
+    IntegrationReview,
     build_integration_contract,
 )
 from ouroboros.execution.integration_review import (
     _detect_unreviewed_integration_conflicts,
+    finalize_parallel_results,
     review_integration_contract,
     run_parallel_integration_ownership_pass,
 )
@@ -24,8 +28,10 @@ from ouroboros.orchestrator.adapter import AgentMessage
 from ouroboros.orchestrator.coordinator import CoordinatorReview, FileConflict
 from ouroboros.orchestrator.parallel_executor_models import (
     ACExecutionResult,
+    CoordinatorQuotaPause,
     ParallelExecutionStageResult,
 )
+from ouroboros.orchestrator.recoverable_failure import UsageLimitPauseConsequence
 
 
 def _seed() -> Seed:
@@ -698,3 +704,136 @@ async def test_incomplete_repair_resettlement_fails_closed_without_partial_state
     )
     assert [item.ac_index for item in results] == [0, 1]
     assert [item.ac_index for item in stages[0].results] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_finalization_settles_repaired_results_once_and_updates_stages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    results = [_result(1, "controls"), _result(0, "shell")]
+    stage = ParallelExecutionStageResult(stage_index=0, ac_indices=(1, 0), results=tuple(results))
+
+    async def review(*args: object, **kwargs: object) -> IntegrationOwnershipResult:
+        calls.append("review")
+        assert [item.ac_index for item in args[2]] == [0, 1]  # type: ignore[union-attr]
+        assert kwargs["resettle_after_repair"] is False
+        return IntegrationOwnershipResult(status=IntegrationOwnershipStatus.REPAIRED, slice_count=2)
+
+    async def settle(**kwargs: object) -> list[ACExecutionResult]:
+        calls.append("settle")
+        return [
+            replace(item, success=False) if item.ac_index == 1 else item
+            for item in kwargs["results"]
+        ]  # type: ignore[union-attr]
+
+    monkeypatch.setattr(
+        "ouroboros.execution.integration_review.run_parallel_integration_ownership_pass", review
+    )
+    final, stages, ownership = await finalize_parallel_results(
+        SimpleNamespace(_settle_verify_gate_results=settle),
+        seed=_seed(),
+        results=results,
+        stage_results=[stage],
+        execution_id="exec",
+        session_id="session",
+        authority_guard=lambda: None,
+        paused=False,
+        existing_coordinator_pause=None,
+    )
+    assert calls == ["review", "settle"]
+    assert [item.ac_index for item in stages[0].results] == [1, 0]
+    assert stages[0].results[0] == final[1] and not final[1].success
+    assert ownership is not None and ownership.status is IntegrationOwnershipStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_integration_replay_uses_plan_level_and_consumes_exact_quota_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    quota = UsageLimitPauseConsequence(
+        reason="Usage limit reached",
+        resume_hint="Resume later",
+        pause_seconds=60,
+        resume_after=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    review = CoordinatorReview(level_number=3, recoverable_quota_pause=quota)
+    restore = AsyncMock(return_value=review)
+    store = SimpleNamespace(query_events=AsyncMock(return_value=[]), append=AsyncMock())
+    executor = SimpleNamespace(
+        _enable_integration_ownership=True,
+        _task_cwd=str(tmp_path),
+        _adapter=SimpleNamespace(working_directory=str(tmp_path)),
+        _adaptive_concurrency=_Controller(),
+        _restore_completed_coordinator_review=restore,
+        _coordinator_aggregate_id=lambda execution_id, level: f"{execution_id}:l{level - 1}:coord",
+        _event_store=store,
+        _authority_coordinator_review=AsyncMock(),
+    )
+
+    async def integration_review(
+        _contract: object, _slices: object, **kwargs: object
+    ) -> IntegrationReview:
+        restored = await kwargs["coordinator_review"]()  # type: ignore[operator]
+        return IntegrationReview(
+            status=IntegrationOwnershipStatus.FAILED,
+            recoverable_quota_pause=restored.recoverable_quota_pause,
+        )
+
+    monkeypatch.setattr(
+        "ouroboros.execution.integration_review.review_integration_contract", integration_review
+    )
+    pause = CoordinatorQuotaPause(
+        execution_id="exec",
+        session_id="session",
+        level_number=3,
+        coordinator_aggregate_id="exec:l2:coord",
+        consequence=quota,
+    )
+    # A checkpoint can leave no current stage snapshots. The plan still identifies level 3.
+    result = await run_parallel_integration_ownership_pass(
+        executor,
+        _seed(),
+        [_result(0, "shell"), _result(1, "controls")],
+        "exec",
+        [],
+        lambda: None,
+        session_id="session",
+        resettle_after_repair=False,
+        integration_level=3,
+        published_coordinator_pause_owner=pause.owner_payload(),
+    )
+    assert result is not None and result.recoverable_coordinator_pause is None
+    assert result.status is IntegrationOwnershipStatus.FAILED
+    assert restore.await_args.kwargs["level"] == 3
+    assert store.append.await_count == 1
+    executor._authority_coordinator_review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_single_slice_keeps_original_verification_error_without_review(
+    enabled: bool, tmp_path: Path
+) -> None:
+    executor = SimpleNamespace(
+        _enable_integration_ownership=enabled,
+        _task_cwd=str(tmp_path),
+        _adaptive_concurrency=_Controller(),
+        _authority_coordinator_review=AsyncMock(),
+        _settle_verify_gate_results=AsyncMock(side_effect=RuntimeError("verification unavailable")),
+    )
+    with pytest.raises(RuntimeError, match="verification unavailable"):
+        await finalize_parallel_results(
+            executor,
+            seed=_seed(),
+            results=[_result(0, "shell")],
+            stage_results=[],
+            execution_id="exec",
+            session_id="session",
+            authority_guard=lambda: None,
+            paused=False,
+            existing_coordinator_pause=None,
+        )
+    executor._authority_coordinator_review.assert_not_awaited()
+    executor._settle_verify_gate_results.assert_awaited_once()
