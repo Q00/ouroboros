@@ -1,0 +1,143 @@
+"""Regression coverage for the host's approved Restate-to-Seed handoff."""
+
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+import yaml
+
+from ouroboros.bigbang.interview import InterviewState, InterviewStatus
+from ouroboros.bigbang.session_seed import build_session_context_seed
+from ouroboros.core.types import Result
+from ouroboros.interview_adapters import ReferenceCue, ReferenceOrigin
+from ouroboros.mcp.tools.authoring_handlers import GenerateSeedHandler
+
+APPROVED = "잘못된 이름에는 사용법을 표시하고 종료 코드 2를 반환한다."
+GATES = ["seed_ready_acceptance_guard", "restate_goal_approved"]
+
+
+def make_handler(*, status: InterviewStatus = InterviewStatus.COMPLETED):
+    state = InterviewState(interview_id="interview-demo", status=status, ambiguity_score=0.04)
+    generated = build_session_context_seed(
+        {
+            "goal": "Print an attendance message.",
+            "acceptance_criteria": ["A valid name is printed."],
+            "constraints": ["Use Python."],
+        }
+    ).seed
+    assert generated is not None
+    generator = Mock(generate=AsyncMock(return_value=Result.ok(generated)))
+    engine = Mock(load_state=AsyncMock(return_value=Result.ok(state)))
+    return GenerateSeedHandler(
+        interview_engine=engine,
+        seed_generator=generator,
+        llm_adapter=Mock(),
+        agent_runtime_backend="codex",
+    )
+
+
+async def test_approved_constraint_survives_model_omission() -> None:
+    handler = make_handler()
+    result = await handler.handle(
+        {
+            "session_id": "interview-demo",
+            "client_gates": GATES,
+            "approved_constraints": [APPROVED, APPROVED, "Use Python."],
+        }
+    )
+
+    assert result.is_ok
+    document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
+    assert document["constraints"] == ["Use Python.", APPROVED]
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_error"),
+    [
+        ({"client_gates": []}, "acknowledged"),
+        ({"approved_constraints": APPROVED}, "non-blank strings"),
+        ({"approved_constraints": [" "]}, "non-blank strings"),
+        ({"approved_constraints": []}, "non-empty array"),
+        ({"session_id": None, "session_context": {}}, "session_id"),
+    ],
+)
+async def test_approved_constraints_cannot_be_silently_ignored(changes, expected_error) -> None:
+    handler = make_handler()
+    result = await handler.handle(
+        {
+            "session_id": "interview-demo",
+            "client_gates": GATES,
+            "approved_constraints": [APPROVED],
+            **changes,
+        }
+    )
+
+    assert result.is_err
+    assert expected_error in result.error.message
+    handler.seed_generator.generate.assert_not_awaited()
+
+
+async def test_approved_constraints_require_a_completed_interview() -> None:
+    handler = make_handler(status=InterviewStatus.IN_PROGRESS)
+
+    result = await handler.handle(
+        {"session_id": "interview-demo", "client_gates": GATES, "approved_constraints": [APPROVED]}
+    )
+
+    assert result.is_err
+    assert "completed interview" in result.error.message
+    handler.seed_generator.generate.assert_not_awaited()
+
+
+async def test_approved_constraints_cannot_bypass_reference_promotion() -> None:
+    handler = make_handler()
+    handler.interview_engine.load_state.return_value.value.reference_cues = (
+        ReferenceCue(reference_id="r1", label="Supplied example", origin=ReferenceOrigin.USER_TEXT),
+    )
+
+    result = await handler.handle(
+        {"session_id": "interview-demo", "client_gates": GATES, "approved_constraints": [APPROVED]}
+    )
+
+    assert result.is_err
+    assert "without reference cues" in result.error.message
+    handler.seed_generator.generate.assert_not_awaited()
+
+
+async def test_approved_constraints_require_server_side_generation() -> None:
+    handler = make_handler()
+    handler.agent_runtime_backend = "opencode"
+    handler.opencode_mode = "plugin"
+
+    result = await handler.handle(
+        {"session_id": "interview-demo", "client_gates": GATES, "approved_constraints": [APPROVED]}
+    )
+
+    assert result.is_err
+    assert "requires server-side Seed generation" in result.error.message
+    handler.seed_generator.generate.assert_not_awaited()
+
+
+async def test_seed_without_approved_constraints_keeps_existing_behavior() -> None:
+    handler = make_handler()
+
+    result = await handler.handle({"session_id": "interview-demo", "client_gates": GATES})
+
+    assert result.is_ok
+    document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
+    assert document["constraints"] == ["Use Python."]
+
+
+async def test_adding_approved_constraints_keeps_existing_entries_verbatim() -> None:
+    handler = make_handler()
+    generated = handler.seed_generator.generate.return_value.value
+    handler.seed_generator.generate.return_value = Result.ok(
+        generated.model_copy(update={"constraints": ("Use Python.", "Use Python.")})
+    )
+
+    result = await handler.handle(
+        {"session_id": "interview-demo", "client_gates": GATES, "approved_constraints": [APPROVED]}
+    )
+
+    assert result.is_ok
+    document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
+    assert document["constraints"] == ["Use Python.", "Use Python.", APPROVED]
