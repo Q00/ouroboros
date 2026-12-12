@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+import hashlib
+import json
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -89,15 +91,42 @@ class PendingJobReceipts:
             )
         if receipt.rejection_retriable is not None:
             data["is_retriable"] = receipt.rejection_retriable
-        await self._event_store.append_durable(
-            BaseEvent(
-                type=_REJECTED_EVENT if receipt.rejection_retriable is not None else _PENDING_EVENT,
-                aggregate_type=_RECEIPT_AGGREGATE,
-                aggregate_id=receipt.job_id,
-                data=data,
-            ),
-            timeout=_PERSIST_TIMEOUT_SECONDS,
+        event_type = _REJECTED_EVENT if receipt.rejection_retriable is not None else _PENDING_EVENT
+        event_identity = {}
+        if receipt.request_tool_name is not None and receipt.launch_token_digest is not None:
+            identity = json.dumps(
+                [
+                    receipt.job_id,
+                    receipt.worker_pid,
+                    receipt.request_tool_name,
+                    receipt.launch_token_digest,
+                ],
+                separators=(",", ":"),
+            )
+            event_identity["id"] = f"{event_type}:{hashlib.sha256(identity.encode()).hexdigest()}"
+        event = BaseEvent(
+            type=event_type,
+            aggregate_type=_RECEIPT_AGGREGATE,
+            aggregate_id=receipt.job_id,
+            data=data,
+            **event_identity,
         )
+        try:
+            await self._event_store.append_durable(event, timeout=_PERSIST_TIMEOUT_SECONDS)
+        except (PersistenceError, TimeoutError):
+            # Existing EventStore convention: a deterministic-id conflict is success
+            # only after an equivalent durable event has been read back.
+            events, _ = await self._event_store.get_events_after(_RECEIPT_AGGREGATE, receipt.job_id)
+            if not any(
+                stored.id == event.id
+                and stored.type == event.type
+                and stored.aggregate_type == event.aggregate_type
+                and stored.aggregate_id == event.aggregate_id
+                and stored.data == event.data
+                and stored.event_version == event.event_version
+                for stored in events
+            ):
+                raise
         cached = self._receipts.get(receipt.job_id)
         same_launch = cached is not None and (
             cached.worker_pid,
@@ -227,6 +256,9 @@ async def pending_job_result(manager: JobManager, job_id: str) -> MCPToolResult 
         if rejection is not None and receipt.rejection_retriable is None:
             terminal = replace(receipt, rejection_retriable=rejection.is_retriable, persisted=False)
             try:
+                if not receipt.persisted:
+                    # A memory-only timeout must first gain replayable launch identity.
+                    await observations.persist(receipt)
                 await observations.persist(terminal)
             except (PersistenceError, TimeoutError):
                 # Keep the authenticated private artifact until replay is durable.
