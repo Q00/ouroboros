@@ -1551,7 +1551,8 @@ def _unwrap_result(value: Any) -> Any:
     return value
 
 
-def _payload(value: Any) -> dict[str, Any]:
+def _normalize_vm_envelope(value: Any) -> Any:
+    """Unwrap and decode before inspecting either payload or error flag."""
     value = _unwrap_result(value)
     if isinstance(value, (str, bytes, bytearray)):
         try:
@@ -1561,6 +1562,11 @@ def _payload(value: Any) -> dict[str, Any]:
         if not isinstance(decoded, Mapping):
             raise VMTransportError("VM JSON payload must be an object")
         value = decoded
+    return value
+
+
+def _payload(value: Any) -> dict[str, Any]:
+    value = _normalize_vm_envelope(value)
     mapping = dict(_mapping(value))
     if not mapping:
         structured = getattr(value, "structured_content", None)
@@ -1635,6 +1641,7 @@ def _text_content_items(content: Any) -> tuple[str, ...]:
 
 
 def _is_error(raw: Any, payload: Mapping[str, Any]) -> bool:
+    raw = _normalize_vm_envelope(raw)
     mapping = _mapping(raw)
     if mapping:
         return bool(
