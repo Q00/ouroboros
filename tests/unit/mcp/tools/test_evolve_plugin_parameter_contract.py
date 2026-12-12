@@ -13,13 +13,15 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.core.types import Result
+from ouroboros.events.base import BaseEvent
 from ouroboros.mcp.tools.evolution_handlers import EvolveStepHandler, StartEvolveStepHandler
 from ouroboros.mcp.tools.subagent import build_evolve_subagent
 from ouroboros.persistence.event_store import EventStore
 
 HANDLERS = (EvolveStepHandler, StartEvolveStepHandler)
-# These public options intentionally require the in-process runtime. Existing
-# test_evolve_plugin_options.py verifies their rejection before any work.
+# These public options intentionally require the in-process runtime. The six
+# checkpoint/recovery options are exercised in test_evolve_plugin_options.py;
+# benchmark_control has its own public-handler rejection probe below.
 PLUGIN_REJECTED_PARAMETERS = frozenset(
     {
         "benchmark_control",
@@ -84,5 +86,45 @@ async def test_public_evolve_handler_forwards_every_supported_plugin_parameter(
         assert result.is_ok, result
         context = result.value.meta["_subagent"]["context"]
         assert {name: context[name] for name in arguments} == arguments
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("handler_type", HANDLERS)
+async def test_plugin_rejects_benchmark_control_before_delegating(
+    handler_type, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Satisfy the direct handler's Gen 2 and clean-baseline preconditions so
+    # rejection proves the plugin limitation rather than an earlier input gate.
+    monkeypatch.setattr(
+        "ouroboros.mcp.tools.evolution_handlers.capture_project_baseline",
+        lambda *_a: SimpleNamespace(git_commit="a" * 40, workspace_path=tmp_path, clean=True),
+    )
+    store = EventStore("sqlite+aiosqlite:///:memory:")
+    await store.initialize()
+    try:
+        await store.append(
+            BaseEvent(
+                type="lineage.generation.completed",
+                aggregate_type="lineage",
+                aggregate_id="synthetic-plugin-lineage",
+                data={"generation_number": 1},
+            )
+        )
+        handler = handler_type(
+            event_store=store,
+            agent_runtime_backend="opencode",
+            opencode_mode="plugin",
+        )
+        result = await handler.handle(
+            {
+                "lineage_id": "synthetic-plugin-lineage",
+                "benchmark_control": True,
+                "project_dir": str(tmp_path),
+            }
+        )
+        assert result.is_err
+        assert result.error.message == "benchmark_control requires the in-process evolve runtime"
+        assert await store.count_events() == 1
     finally:
         await store.close()
