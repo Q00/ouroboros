@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -430,54 +431,54 @@ class TestJobBackedEvaluationSuppressesDirectEmission:
     not just by inspecting the emit_terminal_telemetry flag in isolation.
     """
 
-    async def test_start_evaluate_job_emits_exactly_one_job_derived_outcome(self) -> None:
+    async def test_start_evaluate_job_emits_exactly_one_job_derived_outcome(
+        self, tmp_path: Path
+    ) -> None:
         store = EventStore("sqlite+aiosqlite:///:memory:")
         await store.initialize()
-        try:
-            mock_pipeline = _install_pipeline_mock(
-                Result.ok(_eval_result("job-s1", final_approved=True))
-            )
-            job_manager = JobManager(store)
+        job_manager = JobManager(store)
+        mock_pipeline = _install_pipeline_mock(
+            Result.ok(_eval_result("job-s1", final_approved=True))
+        )
 
-            with (
-                patch("ouroboros.evaluation.EvaluationPipeline") as MockPipeline,
-                patch(
-                    "ouroboros.persistence.event_store.EventStore",
-                    return_value=AsyncMock(initialize=AsyncMock()),
-                ),
-            ):
-                MockPipeline.return_value = mock_pipeline
+        with (
+            patch("ouroboros.evaluation.EvaluationPipeline", return_value=mock_pipeline),
+            patch(_LOW_LEVEL_CAPTURE_TARGET) as capture,
+        ):
+            try:
                 evaluate_handler = EvaluateHandler(event_store=store)
                 start_handler = StartEvaluateHandler(
                     evaluate_handler=evaluate_handler,
                     event_store=store,
                     job_manager=job_manager,
                 )
+                started = await start_handler.handle(
+                    {
+                        "session_id": "job-s1",
+                        "artifact": "def f(): pass",
+                        "acceptance_criterion": "Only AC",
+                        "working_dir": str(tmp_path),
+                    }
+                )
+                assert started.is_ok
+                job_id = started.value.meta["job_id"]
+                assert job_id is not None
+                snapshot = await _wait_terminal(job_manager, job_id)
+            finally:
+                try:
+                    await job_manager.drain()
+                finally:
+                    await store.close()
 
-                with patch(_LOW_LEVEL_CAPTURE_TARGET) as capture:
-                    started = await start_handler.handle(
-                        {
-                            "session_id": "job-s1",
-                            "artifact": "def f(): pass",
-                            "acceptance_criterion": "Only AC",
-                        }
-                    )
-                    assert started.is_ok
-                    job_id = started.value.meta["job_id"]
-                    assert job_id is not None
-                    snapshot = await _wait_terminal(job_manager, job_id)
-
-                    assert snapshot.status.value == "completed"
-                    capture.assert_called_once()
-                    event, props = capture.call_args.args
-                    assert event == "workflow_outcome"
-                    assert props["command"] == "evaluate"
-                    assert props["terminal_status"] == "completed"
-                    assert props["verified"] is True
-                    # The job-derived producer is the ONLY one that stamps $insert_id.
-                    assert "$insert_id" in props
-        finally:
-            await store.close()
+        assert snapshot.status.value == "completed"
+        capture.assert_called_once()
+        event, props = capture.call_args.args
+        assert event == "workflow_outcome"
+        assert props["command"] == "evaluate"
+        assert props["terminal_status"] == "completed"
+        assert props["verified"] is True
+        # The job-derived producer is the ONLY one that stamps $insert_id.
+        assert "$insert_id" in props
 
     async def test_direct_evaluate_call_has_no_insert_id(self) -> None:
         """The direct-path producer never dedupes — no $insert_id key at all."""
