@@ -196,36 +196,45 @@ class TestDispatchRoundTrip:
 
     @pytest.mark.asyncio
     async def test_submission_after_deadline_is_not_delivered(
-        self, bridge: HostDispatchBridge
+        self, bridge: HostDispatchBridge, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from types import SimpleNamespace
+
+        from ouroboros.orchestrator import host_dispatch
+
+        now = [100.0]
+        monkeypatch.setattr(host_dispatch, "time", SimpleNamespace(monotonic=lambda: now[0]))
         runtime = HostDispatchRuntime(
             bridge=bridge,
             heartbeat_interval_seconds=0.2,
             dispatch_deadline_seconds=0.05,
         )
         runtime.bind_dispatch_scope(session_id="sess_late")
-        submission_status: dict[str, Any] = {}
+        stream = runtime.execute_task("do it before deadline")
+        try:
+            heartbeat = await anext(stream)
+            assert heartbeat.data.get("subtype") == "host_dispatch_heartbeat"
+            (entry,) = bridge.pending_for_session("sess_late")
+            assert entry["fanout_id"] == heartbeat.data["dispatch_id"]
+            pending = bridge._pending[entry["fanout_id"]]
+            assert pending.deadline_at is not None
 
-        async def late_host() -> None:
-            pending: list[dict[str, Any]] = []
-            while not pending:
-                await asyncio.sleep(0.005)
-                pending = bridge.pending_for_session("sess_late")
-            await asyncio.sleep(0.06)
-            submission_status.update(
-                bridge.submit(
-                    pending[0]["fanout_id"],
-                    {HOST_EXECUTION_RESULT_KEY: "too late"},
-                )
+            # Submit after expiry while execute_task is still parked at its first yield.
+            now[0] = pending.deadline_at + 0.01
+            submission_status = bridge.submit(
+                entry["fanout_id"], {HOST_EXECUTION_RESULT_KEY: "too late"}
             )
-
-        task = asyncio.create_task(late_host())
-        messages = [message async for message in runtime.execute_task("do it before deadline")]
-        await task
+            assert not pending.submitted
+            assert pending.result is None
+            messages = [message async for message in stream]
+        finally:
+            await stream.aclose()
 
         assert submission_status["status"] == "deadline_exceeded"
-        assert messages[-1].is_error
+        assert messages[-1].is_final and messages[-1].is_error
         assert messages[-1].data.get("error_code") == "host_dispatch_deadline_exceeded"
+        assert bridge.pending_for_session("sess_late") == []
+        assert entry["fanout_id"] not in bridge._pending
 
     @pytest.mark.asyncio
     async def test_missing_session_scope_fails_closed(self, bridge: HostDispatchBridge) -> None:
