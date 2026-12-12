@@ -76,14 +76,22 @@ OpenCode 런타임 어댑터는 Linux, macOS, Windows(WSL 2)를 대상으로 합
 
 ## 설정
 
-`ouroboros setup --runtime opencode`로 통합을 설정합니다. 함께 사용할 수 없는 다음 두 모드 중 하나를 선택합니다.
+`ouroboros setup --runtime opencode`로 통합을 설정합니다. 기록할 모드를 선택합니다.
 
 | 모드 | 동작 | 사용 시점 |
 |---|---|---|
 | plugin(기본값) | 브리지 플러그인을 설치하고 `opencode.jsonc`에 MCP 등록 | OpenCode 안에서 작업하며 `_subagents` 전달로 인라인 Task 패널을 쓸 때 |
 | subprocess | `~/.ouroboros/config.yaml`에 하위 프로세스 런타임 기록 | 헤드리스 실행, CI, 스크립트 파이프라인, 대화형 세션이 없을 때 |
 
-`opencode run` 하위 프로세스에서 Ouroboros MCP 도구를 호출하면 전역 등록 플러그인도 실행되어 서브에이전트가 중복 전달되고 토큰을 낭비합니다. 따라서 두 모드는 상호 배타적입니다. 하나를 선택하세요. 같은 컴퓨터에서 두 모드를 의도적으로 연결하려면 `--opencode-mode`를 달리해 setup을 두 번 실행하고 토큰 비용을 감수합니다.
+설정에 성공하면 `opencode_mode` 하나를 기록합니다. 다른 모드로 설정에
+성공하면 이전 선택을 대체하며 두 모드를 동시에 활성화하지 않습니다.
+`subprocess`를 선택하면 현재 OpenCode 설정의 브리지 디렉터리와 해당 V1
+`plugin` 목록 항목의 제거도 시도합니다. 정리는 최선 노력 방식이므로 실패하면
+일부 항목이 남을 수 있습니다.
+
+설정 정리와 별개로 Ouroboros의 헤드리스 런타임은
+`opencode run --pure --format json`에 `--pure`를 항상 포함해 외부 플러그인
+격리를 요청합니다. 호스트 안의 자식 Task 전달은 계속 plugin 모드를 사용합니다.
 
 ```bash
 ouroboros setup --runtime opencode                              # interactive picker

@@ -91,14 +91,22 @@ The OpenCode runtime adapter targets Linux, macOS, and Windows via WSL 2. OpenCo
 
 ## Configuration
 
-`ouroboros setup --runtime opencode` configures OpenCode integration. At setup time, pick one of two **mutually exclusive** modes:
+`ouroboros setup --runtime opencode` configures OpenCode integration. At setup time, choose the mode to record:
 
 | Mode | What it does | Use when |
 |------|--------------|----------|
 | `plugin` (default) | Install bridge plugin + register MCP in `opencode.jsonc` | You drive work from inside OpenCode — inline Task panes via `_subagents` dispatch |
 | `subprocess` | Write subprocess runtime into `~/.ouroboros/config.yaml` | Headless `ouroboros run`, CI, scripted pipelines, no interactive OpenCode session |
 
-Why mutually exclusive: if an Ouroboros MCP tool is called inside a `opencode run` subprocess, the globally registered plugin also fires — duplicate subagent dispatch, wasted tokens. Pick one. To wire both deliberately on the same machine, run `ouroboros setup` twice with different `--opencode-mode` values and accept the token cost.
+Each successful setup records one `opencode_mode`; selecting a different mode
+replaces that choice rather than enabling both at once. Selecting `subprocess`
+also attempts to remove the bridge directory and matching V1 `plugin` entries
+from the selected OpenCode configuration. This cleanup is best-effort, so
+artifacts can remain if it fails.
+
+Independently of setup cleanup, Ouroboros's headless runtime always includes
+`--pure` in `opencode run --pure --format json` to request external-plugin
+isolation. In-host child Task dispatch still uses plugin mode.
 
 ```bash
 ouroboros setup --runtime opencode                              # interactive picker
