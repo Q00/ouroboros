@@ -935,7 +935,8 @@ class MCPVMTransport:
             raw = await _await_if_needed(caller(name, arguments))
         except (ConnectionError, BrokenPipeError, EOFError) as exc:
             raise VMTransportDisconnected(str(exc)) from exc
-        payload = _payload(raw)
+        raw = _normalize_vm_envelope(raw)
+        payload = _payload(raw, normalized=True)
         if _is_error(raw, payload):
             raise VMTransportError(str(payload.get("error") or "VM MCP tool returned an error"))
         return payload
@@ -1541,19 +1542,13 @@ def _receipt_float(value: Any, key: str) -> float:
     return number
 
 
-def _unwrap_result(value: Any) -> Any:
-    """Unwrap Ouroboros's ``Result`` without importing the core type."""
+def _normalize_vm_envelope(value: Any) -> Any:
+    """Unwrap and decode before inspecting either payload or error flag."""
     if hasattr(value, "is_err"):
         if bool(value.is_err):
             error = getattr(value, "error", "VM MCP tool call failed")
             raise VMTransportError(str(error))
-        return value.value
-    return value
-
-
-def _normalize_vm_envelope(value: Any) -> Any:
-    """Unwrap and decode before inspecting either payload or error flag."""
-    value = _unwrap_result(value)
+        value = value.value
     if isinstance(value, (str, bytes, bytearray)):
         try:
             decoded = json.loads(value)
@@ -1565,8 +1560,9 @@ def _normalize_vm_envelope(value: Any) -> Any:
     return value
 
 
-def _payload(value: Any) -> dict[str, Any]:
-    value = _normalize_vm_envelope(value)
+def _payload(value: Any, *, normalized: bool = False) -> dict[str, Any]:
+    if not normalized:
+        value = _normalize_vm_envelope(value)
     mapping = dict(_mapping(value))
     if not mapping:
         structured = getattr(value, "structured_content", None)
@@ -1641,7 +1637,6 @@ def _text_content_items(content: Any) -> tuple[str, ...]:
 
 
 def _is_error(raw: Any, payload: Mapping[str, Any]) -> bool:
-    raw = _normalize_vm_envelope(raw)
     mapping = _mapping(raw)
     if mapping:
         return bool(
