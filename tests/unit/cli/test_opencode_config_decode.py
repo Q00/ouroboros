@@ -98,8 +98,10 @@ def test_public_uninstall_preserves_undecodable_opencode_config(
 
     assert result.exit_code == (0 if dry_run else 1), result.output
     assert not isinstance(result.exception, UnicodeDecodeError)
-    assert "may be malformed" in result.output
-    assert ("Dry run" if dry_run else "partially removed") in result.output
+    # Rich can wrap the warning between words after a long config path.
+    output = " ".join(result.output.split())
+    assert "may be malformed" in output
+    assert ("Dry run" if dry_run else "partially removed") in output
     assert config.read_bytes() == original
 
 
