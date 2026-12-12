@@ -602,16 +602,21 @@ def test_bundle_import_rolls_back_patch_when_apply_raises_after_mutation(
     assert not (local / "bootstrap.sh").exists()
 
 
+@pytest.mark.parametrize("prefix_setting", ["diff.mnemonicPrefix", "diff.noprefix"])
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "new-file"])
 def test_bundle_import_recovers_non_ascii_path_after_target_write_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix_setting: str, tracked: bool
 ) -> None:
     cloud = tmp_path / "cloud"
     local = tmp_path / "local"
     filename = "é.txt"
     _git_repo(cloud)
-    (cloud / filename).write_text("base\n", encoding="utf-8")
-    _git(cloud, "add", filename)
-    _git(cloud, "commit", "--quiet", "-m", "base")
+    _git(cloud, "config", prefix_setting, "true")
+    _git(cloud, "config", "core.quotePath", "true")
+    if tracked:
+        (cloud / filename).write_text("base\n", encoding="utf-8")
+        _git(cloud, "add", filename)
+        _git(cloud, "commit", "--quiet", "-m", "base")
     _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
     _git(local, "config", "user.email", "cloud-test@example.invalid")
     _git(local, "config", "user.name", "Cloud Test")
@@ -633,8 +638,64 @@ def test_bundle_import_recovers_non_ascii_path_after_target_write_failure(
     with pytest.raises(ValueError, match="injected target write failure"):
         import_bundle(bundle, local)
 
-    assert (local / filename).read_text(encoding="utf-8") == "base\n"
+    if tracked:
+        assert (local / filename).read_text(encoding="utf-8") == "base\n"
+    else:
+        assert not (local / filename).exists()
     assert not (local / "Ã©.txt").exists()
+
+
+@pytest.mark.parametrize("prefix_setting", ["diff.mnemonicPrefix", "diff.noprefix"])
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "new-file"])
+@pytest.mark.parametrize("dirty_target", [False, True], ids=["clean", "dirty-conflict"])
+def test_bundle_import_non_ascii_paths_with_configured_git_prefixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix_setting: str,
+    tracked: bool,
+    dirty_target: bool,
+) -> None:
+    cloud = tmp_path / "cloud"
+    local = tmp_path / "local"
+    filename = "é.txt"
+    _git_repo(cloud)
+    _git(cloud, "config", prefix_setting, "true")
+    _git(cloud, "config", "core.quotePath", "true")
+    if tracked:
+        (cloud / filename).write_text("base\n", encoding="utf-8")
+        _git(cloud, "add", filename)
+        _git(cloud, "commit", "--quiet", "-m", "base")
+    _git(tmp_path, "clone", "--quiet", str(cloud), str(local))
+    _git(local, "config", "user.email", "cloud-test@example.invalid")
+    _git(local, "config", "user.name", "Cloud Test")
+
+    CloudDriver(cloud).init("non-ascii")
+    (cloud / filename).write_text("cloud\n", encoding="utf-8")
+    bundle = export_bundle(cloud, tmp_path / "success-non-ascii.tar.gz")
+    files = bundle_module._read_and_validate_bundle(bundle)
+    assert b'"a/\\303\\251.txt"' in files[bundle_module._PATCH_NAME]
+
+    if dirty_target:
+        (local / filename).write_text("local changes\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="cloud patch conflict"):
+            import_bundle(bundle, local)
+        assert (local / filename).read_text(encoding="utf-8") == "local changes\n"
+        assert not (local / ".ouroboros-cloud" / "state.json").exists()
+        return
+
+    applied_paths: list[str] = []
+    original_apply = bundle_module._apply_patch
+
+    def record_apply(path: Path, payload: bytes) -> None:
+        applied_paths.extend(bundle_module._patch_paths(payload))
+        original_apply(path, payload)
+
+    monkeypatch.setattr(bundle_module, "_apply_patch", record_apply)
+    import_bundle(bundle, local)
+
+    assert (local / filename).read_text(encoding="utf-8") == "cloud\n"
+    assert not (local / "Ã©.txt").exists()
+    assert filename in applied_paths
 
 
 def test_bundle_import_recovers_a_stale_patch_journal_before_replay(
