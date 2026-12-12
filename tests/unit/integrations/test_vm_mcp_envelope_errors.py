@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -176,3 +177,25 @@ async def test_one_shot_content_preserves_error_and_success(tmp_path: Path, fail
     )
     receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
     assert receipt.status == ("failed" if failed else "completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_shot", [False, True])
+@pytest.mark.parametrize("key", ["structured_content", "structuredContent"])
+async def test_object_preserves_structured_output_over_text(
+    tmp_path: Path, one_shot: bool, key: str
+) -> None:
+    async def fake(_name: str, _arguments: dict[str, Any]) -> Any:
+        items = [{"type": "text", "text": "fallback text"}]
+        return SimpleNamespace(
+            content=iter(items) if one_shot else items,
+            is_error=False,
+            **{key: {"status": "completed", "stdout": "structured output"}},
+        )
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(fake), workspace=VMWorkspaceMapper(tmp_path, "/workspace")
+    )
+    receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
+    assert receipt.status == "completed"
+    assert receipt.stdout == "structured output"

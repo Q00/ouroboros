@@ -40,12 +40,16 @@ def _stable_envelope(raw: Any) -> Any:
         return raw
     if mapped:
         return {**mapped, "content": tuple(content)}
+    # Preserve the object parser's snake-case preference without manufacturing
+    # a null camel-case key that would shadow the structured response.
+    structured = getattr(raw, "structured_content", None)
+    if structured is None:
+        structured = getattr(raw, "structuredContent", None)
     return {
         "content": tuple(content),
         "isError": getattr(raw, "isError", False),
         "is_error": getattr(raw, "is_error", False),
-        "structuredContent": getattr(raw, "structuredContent", None),
-        "structured_content": getattr(raw, "structured_content", None),
+        "structured_content": structured,
         "meta": getattr(raw, "meta", None),
     }
 
