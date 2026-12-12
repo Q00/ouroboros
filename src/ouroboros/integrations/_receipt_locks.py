@@ -10,7 +10,6 @@ from contextlib import (
     ExitStack,
     asynccontextmanager,
 )
-import errno
 from typing import Any, Protocol
 
 
@@ -25,26 +24,8 @@ class _Receipt(Protocol):
     def is_terminal(self) -> bool: ...
 
 
-_BUSY = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
-
-
 class ReceiptLockTimeout(TimeoutError):
     """The original receipt lock remained busy throughout the acquisition budget."""
-
-
-async def _retry[R](operation: Callable[[], R], timeout_seconds: float) -> R:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_seconds
-    while True:
-        try:
-            return operation()
-        except OSError as exc:
-            if exc.errno not in _BUSY:
-                raise
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise ReceiptLockTimeout("VM receipt lock acquisition timed out") from exc
-            await asyncio.sleep(min(0.01, remaining))
 
 
 @asynccontextmanager
@@ -53,23 +34,87 @@ async def _acquire(
 ) -> AsyncIterator[None]:
     # Enter in the caller's task: its authority must be reentrant during finalization.
     with ExitStack() as stack:
-        await _retry(lambda: stack.enter_context(factory()), timeout_seconds)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        while True:
+            try:
+                stack.enter_context(factory())
+                break
+            except BlockingIOError as exc:
+                # file_lock normalizes only actual flock/msvcrt contention to this message.
+                if exc.strerror != "file lock is already held":
+                    raise
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ReceiptLockTimeout("VM receipt lock acquisition timed out") from exc
+                await asyncio.sleep(min(0.01, remaining))
         yield
+
+
+def _uses_original(store: Any, name: str) -> bool:
+    return getattr(getattr(store, name), "__func__", None) is getattr(
+        type(store), f"_cooperative_{name}", None
+    )
+
+
+def put_monotonic_unlocked[T: _Receipt](store: Any, receipt: T) -> T:
+    existing = store.get(receipt.idempotency_key)
+    if existing is not None and existing.is_terminal:
+        return existing
+    store._put_unlocked(receipt, store._path(receipt.idempotency_key))
+    return receipt
+
+
+def put_if_absent_unlocked[T: _Receipt](store: Any, receipt: T) -> T | None:
+    path = store._path(receipt.idempotency_key)
+    if path.exists():
+        existing = store.get(receipt.idempotency_key)
+        if existing is None:
+            raise store._receipt_error(
+                "VM receipt claim disappeared; refusing to replay the command"
+            )
+        return existing
+    store._put_unlocked(receipt, path)
+    return None
 
 
 class CooperativeReceiptStore:
     """Optional async capabilities; synchronous hooks retain their original defaults."""
 
-    async def async_put_monotonic[T](self: Any, receipt: T, *, timeout_seconds: float) -> T:
-        return await _retry(lambda: self.put_monotonic(receipt, blocking=False), timeout_seconds)
+    async def async_put_monotonic[T: _Receipt](
+        self: Any, receipt: T, *, timeout_seconds: float
+    ) -> T:
+        if not _uses_original(self, "put_monotonic"):
+            return self.put_monotonic(receipt)
+        async with _acquire(
+            lambda: self._receipt_write_lock(receipt.idempotency_key, blocking=False),
+            timeout_seconds,
+        ):
+            return put_monotonic_unlocked(self, receipt)
 
-    async def async_put_if_absent[T](self: Any, receipt: T, *, timeout_seconds: float) -> T | None:
-        return await _retry(lambda: self.put_if_absent(receipt, blocking=False), timeout_seconds)
+    async def async_put_if_absent[T: _Receipt](
+        self: Any, receipt: T, *, timeout_seconds: float
+    ) -> T | None:
+        if not _uses_original(self, "put_if_absent"):
+            return self.put_if_absent(receipt)
+        async with _acquire(
+            lambda: self._receipt_write_lock(receipt.idempotency_key, blocking=False),
+            timeout_seconds,
+        ):
+            return put_if_absent_unlocked(self, receipt)
 
     def async_execution_lock(
         self: Any, key: str, *, timeout_seconds: float
     ) -> AbstractAsyncContextManager[None]:
+        if not _uses_original(self, "execution_lock"):
+            return _legacy_execution_lock(self, key)
         return _acquire(lambda: self.execution_lock(key, blocking=False), timeout_seconds)
+
+
+@asynccontextmanager
+async def _legacy_execution_lock(store: Any, key: str) -> AsyncIterator[None]:
+    with store.execution_lock(key):
+        yield
 
 
 async def claim_receipt[T: _Receipt](

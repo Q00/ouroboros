@@ -600,6 +600,8 @@ class MemoryVMReceiptStore:
 class JsonVMReceiptStore(_receipt_locks.CooperativeReceiptStore):
     """Atomic JSON receipt store that survives host process restarts."""
 
+    _receipt_error = VMRuntimeError
+
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory).expanduser().absolute()
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -624,6 +626,13 @@ class JsonVMReceiptStore(_receipt_locks.CooperativeReceiptStore):
             stable_parent_authority=True,
         )
 
+    _cooperative_execution_lock = execution_lock
+
+    def _receipt_write_lock(
+        self, key: str, *, blocking: bool = True
+    ) -> AbstractContextManager[None]:
+        return file_lock(self._path(key), blocking=blocking, stable_parent_authority=True)
+
     def get(self, key: str) -> VMExecutionReceipt | None:
         path = self._path(key)
         try:
@@ -639,16 +648,11 @@ class JsonVMReceiptStore(_receipt_locks.CooperativeReceiptStore):
     def put(self, receipt: VMExecutionReceipt) -> None:
         self.put_monotonic(receipt)
 
-    def put_monotonic(
-        self, receipt: VMExecutionReceipt, *, blocking: bool = True
-    ) -> VMExecutionReceipt:
-        path = self._path(receipt.idempotency_key)
-        with file_lock(path, blocking=blocking, stable_parent_authority=True):
-            existing = self.get(receipt.idempotency_key)
-            if existing is not None and existing.is_terminal:
-                return existing
-            self._put_unlocked(receipt, path)
-            return receipt
+    def put_monotonic(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
+        with self._receipt_write_lock(receipt.idempotency_key):
+            return _receipt_locks.put_monotonic_unlocked(self, receipt)
+
+    _cooperative_put_monotonic = put_monotonic
 
     def _put_unlocked(self, receipt: VMExecutionReceipt, path: Path) -> None:
         fd, temporary = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=self.directory)
@@ -667,21 +671,12 @@ class JsonVMReceiptStore(_receipt_locks.CooperativeReceiptStore):
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def put_if_absent(
-        self, receipt: VMExecutionReceipt, *, blocking: bool = True
-    ) -> VMExecutionReceipt | None:
+    def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
         """Create a receipt without allowing concurrent runtimes to overwrite a claim."""
-        path = self._path(receipt.idempotency_key)
-        with file_lock(path, blocking=blocking, stable_parent_authority=True):
-            if path.exists():
-                existing = self.get(receipt.idempotency_key)
-                if existing is None:
-                    raise VMRuntimeError(
-                        "VM receipt claim disappeared; refusing to replay the command"
-                    )
-                return existing
-            self._put_unlocked(receipt, path)
-            return None
+        with self._receipt_write_lock(receipt.idempotency_key):
+            return _receipt_locks.put_if_absent_unlocked(self, receipt)
+
+    _cooperative_put_if_absent = put_if_absent
 
     def find(self, dispatch_id: str, session_id: str | None = None) -> VMExecutionReceipt | None:
         self._ensure_find_index()
