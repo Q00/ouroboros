@@ -88,8 +88,11 @@ OpenCode 런타임 어댑터는 Linux, macOS, Windows(WSL 2)를 대상으로 합
 브리지 디렉터리와 선택한 OpenCode 설정의 V1 `plugin` 목록에서 해당 항목을
 삭제하려고 시도합니다. 삭제에 실패하면 일부 파일이나 항목이 남을 수 있습니다.
 
-Ouroboros는 헤드리스 실행 시 항상 `opencode run --pure --format json`을
-사용합니다. `--pure`는 외부 플러그인을 로드하지 않도록 요청합니다.
+오케스트레이터의 `OpenCodeRuntime`은 작업을 실행할 때
+`opencode run --pure --format json`을 사용합니다. `--pure`는 외부 플러그인을
+로드하지 않도록 요청합니다. `subprocess` 모드로 설정하면 LLM 백엔드도
+OpenCode로 지정됩니다. 모델 호출을 담당하는 `OpenCodeLLMAdapter`는
+`--pure` 없이 `opencode run --format json`을 사용합니다.
 OpenCode 안에서 하위 Task를 실행하려면 `plugin` 모드를 선택하세요.
 
 ```bash

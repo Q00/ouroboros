@@ -103,9 +103,12 @@ the previous selection. Selecting `subprocess` also attempts to remove the bridg
 directory and the matching V1 `plugin` entries from the selected OpenCode
 configuration. Some files or entries may remain if cleanup fails.
 
-For headless runs, Ouroboros always uses `opencode run --pure --format json`.
-The `--pure` flag asks OpenCode to skip external plugins. For child Task
-dispatch inside OpenCode, choose `plugin` mode.
+For task execution, the orchestrator’s `OpenCodeRuntime` builds
+`opencode run --pure --format json`. The `--pure` flag asks OpenCode to skip
+external plugins. Subprocess setup also selects OpenCode as the LLM backend.
+Those model calls use `OpenCodeLLMAdapter`, which builds
+`opencode run --format json` without `--pure`. For child Task dispatch inside
+OpenCode, choose `plugin` mode.
 
 ```bash
 ouroboros setup --runtime opencode                              # interactive picker
