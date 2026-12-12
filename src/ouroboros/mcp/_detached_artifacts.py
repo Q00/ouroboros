@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+import errno
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,19 @@ from ouroboros.core.filesystem_capability import (
 _mkdir = os.mkdir
 
 
+class _DirectoryLeaseRefusal(OSError):
+    """The native directory lease refused an unsafe directory at acquisition."""
+
+
+def _enter_windows_lease(held: ExitStack, path: Path) -> None:
+    try:
+        held.enter_context(_windows_directory_lease(path))
+    except PermissionError as exc:
+        if exc.errno != errno.EPERM:
+            raise
+        raise _DirectoryLeaseRefusal("Detached artifact directory lease refused") from exc
+
+
 def _validate(chain: NoFollowDirectoryChain | None) -> None:
     if chain is not None and not chain.postvalidate():
         raise HeldPathChanged("Detached artifact directory changed during access")
@@ -34,12 +48,12 @@ def _directory(path: Path, *, create: bool) -> Iterator[NoFollowDirectoryChain |
     with ExitStack() as held:
         if os.name == "nt":
             current = Path(absolute.anchor)
-            held.enter_context(_windows_directory_lease(current))
+            _enter_windows_lease(held, current)
             for component in absolute.parts[1:]:
                 current /= component
                 if create:
                     current.mkdir(exist_ok=True, mode=0o700)
-                held.enter_context(_windows_directory_lease(current))
+                _enter_windows_lease(held, current)
             yield None
             return
         if not nofollow_directory_capabilities_available() or not all(

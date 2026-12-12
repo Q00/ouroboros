@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -165,3 +167,50 @@ def test_request_validation_precedes_consumption(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         detached_worker._load_request(path)
     assert json.loads(path.read_text()) == {"job_id": "incomplete"}
+
+
+@pytest.mark.parametrize("error_number", [errno.EPERM, errno.EACCES])
+def test_native_lease_refusal_mapping_preserves_permission_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int
+) -> None:
+    _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(artifacts, "os", SimpleNamespace(name="nt", path=os.path))
+    failure = PermissionError(error_number, "synthetic native lease error")
+
+    @contextmanager
+    def refused(_path):
+        raise failure
+        yield
+
+    monkeypatch.setattr(artifacts, "_windows_directory_lease", refused)
+    if error_number == errno.EPERM:
+        with pytest.raises(RuntimeError, match="safe private directory") as caught:
+            detached_jobs.detached_jobs_dir()
+        assert isinstance(caught.value.__cause__, artifacts._DirectoryLeaseRefusal)
+        assert caught.value.__cause__.__cause__ is failure
+    else:
+        with pytest.raises(PermissionError) as caught:
+            detached_jobs.detached_jobs_dir()
+        assert caught.value is failure
+
+
+def test_directory_creation_eperm_is_not_a_native_lease_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(artifacts, "os", SimpleNamespace(name="nt", path=os.path))
+
+    @contextmanager
+    def permitted(_path):
+        yield
+
+    failure = PermissionError(errno.EPERM, "directory creation denied")
+
+    def denied(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(artifacts, "_windows_directory_lease", permitted)
+    monkeypatch.setattr(Path, "mkdir", denied)
+    with pytest.raises(PermissionError) as caught:
+        detached_jobs.detached_jobs_dir()
+    assert caught.value is failure
