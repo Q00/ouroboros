@@ -113,8 +113,9 @@ async def test_malformed_request_artifacts_are_removed(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejection_write_fails", [False, True])
 async def test_preacceptance_rejection_receipt_survives_worker_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejection_write_fails: bool
 ) -> None:
     """The parent can read a typed rejection after the worker has returned."""
     request_path = tmp_path / "request.json"
@@ -145,17 +146,29 @@ async def test_preacceptance_rejection_receipt_survives_worker_exit(
     )
     monkeypatch.setattr(detached_worker, "create_ouroboros_server", lambda **_: server)
     monkeypatch.chdir(tmp_path)
+    if rejection_write_fails:
+        original_status = detached_worker._status
+
+        def write_status(path: Path, state: str, **extra: Any) -> None:
+            if state == "rejected":
+                raise OSError("rejection receipt denied")
+            original_status(path, state, **extra)
+
+        monkeypatch.setattr(detached_worker, "_status", write_status)
 
     assert await detached_worker.run_worker(request_path) == 1
 
     assert not request_path.exists()
+    manager.abandon_reserved_job_id.assert_called_once_with("job_rejected")
+    server.shutdown.assert_awaited_once()
+    if rejection_write_fails:
+        assert not status_path_for(request_path).exists()
+        return
     status = json.loads(status_path_for(request_path).read_text(encoding="utf-8"))
     assert status["state"] == "rejected"
     assert status["job_id"] == "job_rejected"
     assert status["launch_token"] == "a" * 64
     assert decode_tool_error_rejection(status["rejection"]).message == rejection.message
-    manager.abandon_reserved_job_id.assert_called_once_with("job_rejected")
-    server.shutdown.assert_awaited_once()
 
 
 def _make_recording_handler(sink: queue.Queue[bytes]) -> type[http.server.BaseHTTPRequestHandler]:
