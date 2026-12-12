@@ -1,0 +1,88 @@
+"""Every public evolve parameter has an explicit passive-plugin disposition.
+
+This finite contract compares the two tool schemas with the actual payload
+builder signature, then checks forwarding through both public handlers. It
+does not infer execution from arbitrary source references or validate the
+separate conductor authorization protocol.
+"""
+
+import inspect
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ouroboros.core.types import Result
+from ouroboros.mcp.tools.evolution_handlers import EvolveStepHandler, StartEvolveStepHandler
+from ouroboros.mcp.tools.subagent import build_evolve_subagent
+from ouroboros.persistence.event_store import EventStore
+
+HANDLERS = (EvolveStepHandler, StartEvolveStepHandler)
+# These public options intentionally require the in-process runtime. Existing
+# test_evolve_plugin_options.py verifies their rejection before any work.
+PLUGIN_REJECTED_PARAMETERS = frozenset(
+    {
+        "benchmark_control",
+        "commit_policy",
+        "auto_session_id",
+        "execution_id",
+        "checkpoint_commits",
+        "checkpoint_attempted_ac_ids",
+        "recover_expired_claim",
+    }
+)
+
+
+@pytest.mark.parametrize("handler_type", HANDLERS)
+def test_declared_evolve_parameters_are_forwarded_or_explicitly_rejected(handler_type) -> None:
+    declared = {parameter.name for parameter in handler_type().definition.parameters}
+    forwarded = set(inspect.signature(build_evolve_subagent).parameters)
+
+    assert not forwarded & PLUGIN_REJECTED_PARAMETERS
+    assert declared == forwarded | PLUGIN_REJECTED_PARAMETERS, (
+        "Every declared evolve option needs a plugin disposition: forward it through "
+        "build_evolve_subagent or explicitly reject it before delegation."
+    )
+
+
+@pytest.mark.parametrize("handler_type", HANDLERS)
+async def test_public_evolve_handler_forwards_every_supported_plugin_parameter(
+    handler_type, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directive = {"synthetic_directive": True}
+    arguments = {
+        "lineage_id": "synthetic-plugin-lineage",
+        "seed_content": "goal: Synthetic plugin contract\n",
+        "execute": False,
+        "parallel": False,
+        "skip_qa": True,
+        "project_dir": str(tmp_path),
+        "conductor_directive": directive,
+        "conductor_decision_id": "synthetic-decision",
+        "predecessor_execution_id": "synthetic-predecessor",
+    }
+    assert set(arguments) == set(inspect.signature(build_evolve_subagent).parameters)
+
+    async def resolved_directive(**_kwargs):
+        # Receipt authorization has its own tests. Isolate it here so this
+        # contract observes only schema -> handler -> envelope transmission.
+        return Result.ok(SimpleNamespace(to_event_data=lambda: directive))
+
+    monkeypatch.setattr(
+        "ouroboros.mcp.tools.evolution_handlers._resolve_conductor_directive",
+        resolved_directive,
+    )
+    store = EventStore("sqlite+aiosqlite:///:memory:")
+    await store.initialize()
+    try:
+        handler = handler_type(
+            event_store=store,
+            agent_runtime_backend="opencode",
+            opencode_mode="plugin",
+        )
+        result = await handler.handle(arguments)
+        assert result.is_ok, result
+        context = result.value.meta["_subagent"]["context"]
+        assert {name: context[name] for name in arguments} == arguments
+    finally:
+        await store.close()
