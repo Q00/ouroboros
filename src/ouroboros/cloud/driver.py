@@ -369,6 +369,11 @@ class CloudDriver:
             return state
 
     def verify(self) -> bool:
+        """Return whether the persisted verification receipt is complete."""
+        return bool(self.verify_receipt()["complete"])
+
+    def verify_receipt(self) -> dict[str, Any]:
+        """Persist and return one receipt from the same locked state snapshot."""
         with self.store.lock():
             state = self.store.load()
             checkpoints_complete = len(state.checkpoints) == len(state.plan)
@@ -412,7 +417,7 @@ class CloudDriver:
             state.verification_receipts.append(receipt)
             del state.verification_receipts[:-_MAX_VERIFICATION_RECEIPTS]
             self.store.save(state)
-            return complete
+            return receipt
 
 
 def _json_value(value: Any) -> Any:

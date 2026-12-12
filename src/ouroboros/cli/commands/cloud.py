@@ -114,9 +114,9 @@ def record_evidence(
 @app.command()
 def verify(workspace: Annotated[Path | None, typer.Option("--workspace")] = None) -> None:
     driver = _driver(workspace)
-    valid = driver.verify()
-    typer.echo(json.dumps(driver.state.verification_receipts[-1], sort_keys=True))
-    raise typer.Exit(code=0 if valid else 1)
+    receipt = driver.verify_receipt()
+    typer.echo(json.dumps(receipt, sort_keys=True))
+    raise typer.Exit(code=0 if receipt["complete"] else 1)
 
 
 @app.command()
