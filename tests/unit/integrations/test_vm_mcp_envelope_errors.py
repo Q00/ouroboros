@@ -199,3 +199,24 @@ async def test_object_preserves_structured_output_over_text(
     receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
     assert receipt.status == "completed"
     assert receipt.stdout == "structured output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_shot", [False, True])
+@pytest.mark.parametrize("error_in_camel", [False, True])
+async def test_structured_aliases_cannot_hide_each_others_errors(
+    tmp_path: Path, one_shot: bool, error_in_camel: bool
+) -> None:
+    async def fake(_name: str, _arguments: dict[str, Any]) -> Any:
+        items = [{"type": "text", "text": "fallback text"}]
+        return SimpleNamespace(
+            content=iter(items) if one_shot else items,
+            structured_content={"status": "completed", "is_error": not error_in_camel},
+            structuredContent={"status": "completed", "isError": error_in_camel},
+        )
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(fake), workspace=VMWorkspaceMapper(tmp_path, "/workspace")
+    )
+    receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
+    assert receipt.status == "failed"

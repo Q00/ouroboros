@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Iterator, Mapping
 import json
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -40,18 +41,15 @@ def _stable_envelope(raw: Any) -> Any:
         return raw
     if mapped:
         return {**mapped, "content": tuple(content)}
-    # Preserve the object parser's snake-case preference without manufacturing
-    # a null camel-case key that would shadow the structured response.
-    structured = getattr(raw, "structured_content", None)
-    if structured is None:
-        structured = getattr(raw, "structuredContent", None)
-    return {
-        "content": tuple(content),
-        "isError": getattr(raw, "isError", False),
-        "is_error": getattr(raw, "is_error", False),
-        "structured_content": structured,
-        "meta": getattr(raw, "meta", None),
-    }
+    # Keep object precedence for the payload and both aliases for error inspection.
+    return SimpleNamespace(
+        content=tuple(content),
+        isError=getattr(raw, "isError", False),
+        is_error=getattr(raw, "is_error", False),
+        structured_content=getattr(raw, "structured_content", None),
+        structuredContent=getattr(raw, "structuredContent", None),
+        meta=getattr(raw, "meta", None),
+    )
 
 
 def _is_error(raw: Any, payload: Mapping[str, Any]) -> bool:
