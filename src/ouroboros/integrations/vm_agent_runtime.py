@@ -29,6 +29,12 @@ import unicodedata
 from ouroboros.core.file_lock import file_lock
 from ouroboros.integrations import _receipt_locks
 from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
+from ouroboros.integrations._vm_mcp import (
+    _is_error,
+    _mapping,
+    _stable_envelope,
+    _text_content_items,
+)
 
 
 class VMRuntimeError(RuntimeError):
@@ -936,7 +942,7 @@ class MCPVMTransport:
             raw = await _await_if_needed(caller(name, arguments))
         except (ConnectionError, BrokenPipeError, EOFError) as exc:
             raise VMTransportDisconnected(str(exc)) from exc
-        raw = _normalize_vm_envelope(raw)
+        raw = _stable_envelope(_normalize_vm_envelope(raw))
         payload = _payload(raw, normalized=True)
         if _is_error(raw, payload):
             raise VMTransportError(str(payload.get("error") or "VM MCP tool returned an error"))
@@ -1476,17 +1482,6 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _mapping(value: Any) -> Mapping[str, Any]:
-    if isinstance(value, Mapping):
-        return value
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        dumped = model_dump(by_alias=True, mode="json", exclude_none=False)
-        if isinstance(dumped, Mapping):
-            return dumped
-    return {}
-
-
 def _receipt_text(value: Any, key: str, *, allow_empty: bool = False) -> str:
     if not isinstance(value, str) or (not allow_empty and not value.strip()):
         raise ValueError(f"receipt {key} must be text")
@@ -1610,31 +1605,6 @@ def _payload(value: Any, *, normalized: bool = False) -> dict[str, Any]:
     ):
         raise VMTransportError("VM transport returned an unrecognized payload")
     return payload
-
-
-def _text_content_items(content: Any) -> tuple[str, ...]:
-    if not isinstance(content, Iterable) or isinstance(content, (str, bytes, Mapping)):
-        return ()
-    texts: list[str] = []
-    for item in content:
-        if isinstance(item, Mapping):
-            item_type = item.get("type")
-            item_text = item.get("text")
-        else:
-            item_type = getattr(item, "type", None)
-            item_text = getattr(item, "text", None)
-        if getattr(item_type, "value", item_type) == "text" and isinstance(item_text, str):
-            texts.append(item_text)
-    return tuple(texts)
-
-
-def _is_error(raw: Any, payload: Mapping[str, Any]) -> bool:
-    mapping = _mapping(raw)
-    if mapping:
-        return bool(
-            mapping.get("isError", mapping.get("is_error", payload.get("error") is not None))
-        )
-    return bool(getattr(raw, "is_error", getattr(raw, "isError", payload.get("error") is not None)))
 
 
 def _object_mapping(value: Any) -> dict[str, Any]:
