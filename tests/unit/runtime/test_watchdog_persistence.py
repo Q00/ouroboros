@@ -281,6 +281,60 @@ async def test_watchdog_cas_returns_the_first_durable_winner(event_store: EventS
 
 
 @pytest.mark.asyncio
+async def test_cas_loser_observes_durable_cancel_without_a_new_decision(
+    event_store: EventStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both watchers see one cancellation even though only its writer wins."""
+    other = EventStore(f"sqlite+aiosqlite:///{tmp_path / 'watchdog.db'}")
+    await other.initialize()
+    barrier = asyncio.Barrier(2)
+    stores = (event_store, other)
+    now = datetime.now(UTC) - timedelta(seconds=1)
+    started = now - timedelta(seconds=120)
+    controls = RuntimeControls(session_wall_clock_seconds=60)
+    watchers = tuple(Watchdog(controls, store, now=lambda: now) for store in stores)
+    try:
+        # Hold both empty replay reads before either watchdog attempts CAS.
+        with monkeypatch.context() as patch:
+            for store in stores:
+                query = store.query_events
+
+                async def synchronized_query(*args, _query=query, **kwargs):  # noqa: ANN002, ANN003
+                    rows = await _query(*args, **kwargs)
+                    if kwargs.get("event_type") == WATCHDOG_CANCEL_EVENT_TYPE:
+                        assert rows == []
+                        await barrier.wait()
+                    return rows
+
+                patch.setattr(store, "query_events", synchronized_query)
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        watcher.check(session_id="auto_shared", session_started_at=started)
+                        for watcher in watchers
+                    )
+                ),
+                timeout=10,
+            )
+
+        assert sum(result is not None for result in results) == 1
+        assert all(watcher.has_fired_for("auto_shared") for watcher in watchers)
+        assert all(not watcher.has_fired_for("auto_other") for watcher in watchers)
+        stored = await event_store.replay(WATCHDOG_AGGREGATE_TYPE, "auto_shared")
+        assert len(stored) == 1
+        assert stored[0].type == WATCHDOG_CANCEL_EVENT_TYPE
+
+        fresh = Watchdog(controls, other, now=lambda: now)
+        replayed = await fresh.check(session_id="auto_shared", session_started_at=started)
+        assert replayed == next(result for result in results if result is not None)
+        assert fresh.has_fired_for("auto_shared")
+        assert not fresh.has_fired_for("auto_other")
+        assert len(await other.replay(WATCHDOG_AGGREGATE_TYPE, "auto_shared")) == 1
+    finally:
+        await other.close()
+
+
+@pytest.mark.asyncio
 async def test_partial_insert_rolls_back_and_retry_recovers(
     event_store: EventStore,
     monkeypatch: pytest.MonkeyPatch,
