@@ -37,17 +37,18 @@ def make_handler(*, status: InterviewStatus = InterviewStatus.COMPLETED):
 
 async def test_approved_constraint_survives_model_omission() -> None:
     handler = make_handler()
+    second = "  출력 형식을 유지한다.\n빈 이름도 거부한다.  "
     result = await handler.handle(
         {
             "session_id": "interview-demo",
             "client_gates": GATES,
-            "approved_constraints": [APPROVED, APPROVED, "Use Python."],
+            "approved_constraints": [APPROVED, "Use Python.", second, APPROVED],
         }
     )
 
     assert result.is_ok
     document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
-    assert document["constraints"] == ["Use Python.", APPROVED]
+    assert document["constraints"] == ["Use Python.", APPROVED, second]
 
 
 @pytest.mark.parametrize(
@@ -117,14 +118,49 @@ async def test_approved_constraints_require_server_side_generation() -> None:
     handler.seed_generator.generate.assert_not_awaited()
 
 
-async def test_seed_without_approved_constraints_keeps_existing_behavior() -> None:
+@pytest.mark.parametrize("client_gates", [None, GATES])
+async def test_seed_without_approved_constraints_keeps_existing_behavior(
+    client_gates, monkeypatch
+) -> None:
+    monkeypatch.delenv("OUROBOROS_REQUIRE_CLIENT_GATES", raising=False)
     handler = make_handler()
+    arguments = {"session_id": "interview-demo"}
+    if client_gates is not None:
+        arguments["client_gates"] = client_gates
 
-    result = await handler.handle({"session_id": "interview-demo", "client_gates": GATES})
+    result = await handler.handle(arguments)
 
     assert result.is_ok
     document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
     assert document["constraints"] == ["Use Python."]
+    assert bool(result.value.meta.get("missing_client_gates")) == (client_gates is None)
+
+
+@pytest.mark.parametrize("runtime", ["codex", "opencode"])
+async def test_session_context_without_approved_constraints_keeps_existing_behavior(
+    runtime, monkeypatch
+) -> None:
+    # Interview-less crystallization continues to bypass interview gates,
+    # including on a runtime that delegates interview-backed generation.
+    monkeypatch.setenv("OUROBOROS_REQUIRE_CLIENT_GATES", "1")
+    handler = make_handler()
+    handler.agent_runtime_backend = runtime
+    handler.opencode_mode = "plugin"
+    context = {
+        "goal": "Print an attendance message.",
+        "acceptance_criteria": ["A valid name is printed."],
+        "constraints": [APPROVED],
+    }
+
+    result = await handler.handle({"session_context": context})
+
+    assert result.is_ok
+    document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
+    assert document["goal"] == context["goal"]
+    assert document["constraints"] == [APPROVED]
+    assert result.value.meta["source"] == "session_context"
+    handler.interview_engine.load_state.assert_not_awaited()
+    handler.seed_generator.generate.assert_not_awaited()
 
 
 async def test_adding_approved_constraints_keeps_existing_entries_verbatim() -> None:

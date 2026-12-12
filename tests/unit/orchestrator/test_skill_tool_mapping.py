@@ -224,8 +224,9 @@ def test_packaged_skill_bodies_expose_tool_specific_context_keys() -> None:
             "failed_attempts",
         ),
         # The seed skill declares both entrances: the interview session and
-        # the interview-less ``session_context`` object (RFC D6).
-        "ouroboros_generate_seed": ("session_context", "session_id"),
+        # the interview-less ``session_context`` object (RFC D6), plus the
+        # optional, explicitly approved Restate constraints for interviews.
+        "ouroboros_generate_seed": ("session_context", "session_id", "approved_constraints"),
         "ouroboros_session_status": ("session_id",),
         "ouroboros_measure_drift": (
             "session_id",
