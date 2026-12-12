@@ -35,7 +35,7 @@ tracked in [#2529](https://github.com/Q00/ouroboros/issues/2529).
 Ouroboros integrates with **OpenCode** ([opencode.ai](https://opencode.ai)) — an open-source multi-provider AI coding agent — via two complementary paths:
 
 1. **Subagent Bridge Plugin (primary, recommended):** Runs inside an interactive OpenCode session. Ouroboros `ouroboros_*` MCP tools that emit a `_subagent` envelope (e.g. `ouroboros_qa`, `ouroboros_lateral_think persona="all"`) fan out into native OpenCode **Task panes** — one child session per subagent, rendered inline under the tool call. Zero session-picker pollution, parallel multi-persona dispatch, fresh LLM context per child.
-2. **Subprocess Runtime (fallback, headless/CI):** Ouroboros launches `opencode run --format json` as a non-interactive subprocess per task execution. Useful for CLI-driven workflows, batch runs, and environments without an attached OpenCode session.
+2. **Subprocess Runtime (fallback, headless/CI):** Ouroboros launches `opencode run --pure --format json` as a non-interactive subprocess per task execution. Useful for CLI-driven workflows, batch runs, and environments without an attached OpenCode session.
 
 Both paths share the same specification-first harness (seeds, acceptance criteria, evaluation principles, deterministic exit conditions). Pick the plugin for day-to-day interactive work; pick the subprocess runtime for automation.
 
@@ -194,7 +194,7 @@ Or per-invocation:
 uv run ouroboros run workflow --runtime opencode ~/.ouroboros/seeds/seed_abcd1234ef56.yaml
 ```
 
-The `OpenCodeRuntime` adapter launches `opencode run --format json --dangerously-skip-permissions` as a subprocess, pipes the prompt via stdin, and parses the structured JSON event stream from stdout. `orchestrator.opencode_permission_mode` defaults to `bypassPermissions`; seed execution forces that mode for fresh and resumed dispatches.
+The `OpenCodeRuntime` adapter launches `opencode run --pure --format json --dangerously-skip-permissions` as a subprocess, pipes the prompt via stdin, and parses the structured JSON event stream from stdout. `orchestrator.opencode_permission_mode` defaults to `bypassPermissions`; seed execution forces that mode for fresh and resumed dispatches.
 
 ### When to use subprocess over plugin
 
@@ -319,7 +319,7 @@ OpenCode, Claude Code, and Codex CLI are independent runtime backends with diffe
 | Model | Any model supported by configured provider | Claude (via claude-agent-sdk) | GPT-5.4 with medium reasoning effort (recommended) |
 | Tool surface | Read, Write, Edit, Bash, Glob, Grep | Read, Write, Edit, Bash, Glob, Grep | Codex-native tools (file I/O, shell) |
 | Session model | Session-aware via `--session` flag and runtime handles | Native Claude session context | Session-aware via runtime handles, resume IDs, and skill dispatch |
-| Transport | Subprocess (`opencode run --format json`), prompt via stdin | Claude Agent SDK (direct API) | Subprocess (`codex` executable) |
+| Transport | Subprocess (`opencode run --pure --format json`), prompt via stdin | Claude Agent SDK (direct API) | Subprocess (`codex` executable) |
 | Cost model | Provider API usage charges | Included in Max Plan subscription | OpenAI API usage charges |
 | Tested platforms | Linux | Linux, macOS | Linux, macOS |
 
@@ -374,7 +374,7 @@ The bridge manages its own lifecycle: child creation, progress rendering (Task p
 
 ### No interactive mode
 
-The adapter uses `opencode run --format json` (non-interactive). Features that require interactive OpenCode sessions (e.g., manual approval prompts) are not available during Ouroboros execution.
+The adapter uses `opencode run --pure --format json` (non-interactive). Features that require interactive OpenCode sessions (e.g., manual approval prompts) are not available during Ouroboros execution.
 
 ### Permission mode
 

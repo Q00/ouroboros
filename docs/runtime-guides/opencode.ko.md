@@ -25,7 +25,7 @@ completion, interruption API를 사용합니다. 항목 이름을 바꾸거나 `
 Ouroboros는 오픈소스 멀티 공급자 AI 코딩 에이전트인 **OpenCode**([opencode.ai](https://opencode.ai))와 두 가지 경로로 통합됩니다.
 
 1. **서브에이전트 브리지 플러그인(OpenCode 1.x 경로):** 대화형 OpenCode 세션 안에서 실행됩니다. `_subagent` 봉투를 반환하는 Ouroboros MCP 도구(예: `ouroboros_qa`, `ouroboros_lateral_think persona="all"`)는 OpenCode 기본 **Task 패널**로 분기합니다. 서브에이전트마다 자식 세션 하나를 만들고 도구 호출 아래에 인라인으로 표시합니다. 세션 선택기에 불필요한 세션이 쌓이지 않고, 여러 페르소나에 병렬 전달하며 각 자식에 새 LLM 문맥을 제공합니다.
-2. **하위 프로세스 런타임(대체 경로, 헤드리스/CI):** Ouroboros가 작업마다 `opencode run --format json`을 비대화형 하위 프로세스로 시작합니다. CLI 워크플로, 일괄 실행, 연결된 OpenCode 세션이 없는 환경에 적합합니다.
+2. **하위 프로세스 런타임(대체 경로, 헤드리스/CI):** Ouroboros가 작업마다 `opencode run --pure --format json`을 비대화형 하위 프로세스로 시작합니다. CLI 워크플로, 일괄 실행, 연결된 OpenCode 세션이 없는 환경에 적합합니다.
 
 두 경로는 명세 우선 하네스(Seed, 완료 기준, 평가 원칙, 결정론적 종료 조건)를 공유합니다. 지원되는 OpenCode 1.x의 대화형 작업에는 플러그인을, 자동화에는 하위 프로세스 런타임을 선택하세요. 기본 `ouroboros-ai` 패키지 외에 Python SDK는 필요하지 않습니다.
 
@@ -176,7 +176,7 @@ llm:
 uv run ouroboros run workflow --runtime opencode ~/.ouroboros/seeds/seed_abcd1234ef56.yaml
 ```
 
-`OpenCodeRuntime` 어댑터는 `opencode run --format json --dangerously-skip-permissions`를 하위 프로세스로 실행하고 stdin으로 프롬프트를 전달한 뒤 stdout의 구조화 JSON 이벤트 스트림을 파싱합니다. `orchestrator.opencode_permission_mode`의 기본값은 `bypassPermissions`이며 Seed 실행은 새 실행과 재개 실행 모두에서 이 모드를 강제합니다.
+`OpenCodeRuntime` 어댑터는 `opencode run --pure --format json --dangerously-skip-permissions`를 하위 프로세스로 실행하고 stdin으로 프롬프트를 전달한 뒤 stdout의 구조화 JSON 이벤트 스트림을 파싱합니다. `orchestrator.opencode_permission_mode`의 기본값은 `bypassPermissions`이며 Seed 실행은 새 실행과 재개 실행 모두에서 이 모드를 강제합니다.
 
 ### 플러그인 대신 하위 프로세스를 선택할 상황
 
@@ -349,7 +349,7 @@ uv run ouroboros run workflow --runtime opencode --resume <session_id> ~/.ourobo
 
 ### 대화형 모드 없음
 
-어댑터는 `opencode run --format json` 비대화형 실행을 사용합니다. 수동 승인 프롬프트 등 대화형 OpenCode 세션이 필요한 기능은 Ouroboros 실행 중 사용할 수 없습니다.
+어댑터는 `opencode run --pure --format json` 비대화형 실행을 사용합니다. 수동 승인 프롬프트 등 대화형 OpenCode 세션이 필요한 기능은 Ouroboros 실행 중 사용할 수 없습니다.
 
 ### 권한 모드
 
