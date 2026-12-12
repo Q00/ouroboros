@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import asdict, dataclass, replace
+import hashlib
 import hmac
 import json
 import logging
@@ -119,10 +120,21 @@ class DetachedJobRequest:
 class DetachedJobAcceptanceTimeout(TimeoutError):
     """A live worker did not persist acceptance before the client deadline."""
 
-    def __init__(self, *, job_id: str, worker_pid: int, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        worker_pid: int,
+        timeout_seconds: float,
+        request_tool_name: str | None = None,
+        launch_token_digest: str | None = None,
+    ) -> None:
         self.job_id = job_id
         self.worker_pid = worker_pid
         self.timeout_seconds = timeout_seconds
+        # Private observation context is never copied into the public receipt.
+        self.request_tool_name = request_tool_name
+        self.launch_token_digest = launch_token_digest
         self.receipt: dict[str, Any] = {
             "status": "acceptance_pending",
             "job_id": job_id,
@@ -369,6 +381,33 @@ def _preacceptance_rejection(
         raise RuntimeError(f"Malformed detached worker rejection: {exc}") from exc
 
 
+def read_pending_rejection(
+    *, job_id: str, request_tool_name: str, worker_pid: int, launch_token_digest: str
+) -> MCPToolError | None:
+    """Authenticate a late receipt against a private launch-token digest."""
+    if not _valid_launch_token(launch_token_digest):
+        return None
+    status = read_status(status_path_for(request_path_for(job_id)))
+    if status is None:
+        return None
+    token = status.get("launch_token")
+    if not _valid_launch_token(token) or not hmac.compare_digest(
+        hashlib.sha256(str(token).encode("ascii")).hexdigest(), launch_token_digest
+    ):
+        return None
+    try:
+        return _preacceptance_rejection(
+            status,
+            job_id=job_id,
+            request_tool_name=request_tool_name,
+            worker_pid=worker_pid,
+            launch_token=str(token),
+        )
+    except RuntimeError:
+        # An unbound or malformed artifact cannot change an observation or authorize removal.
+        return None
+
+
 def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
     env = build_child_env(base_env=os.environ, depth_error_factory=RuntimeError)
     env["OUROBOROS_DETACHED_JOB_WORKER"] = "1"
@@ -527,6 +566,10 @@ async def launch_detached_job(
                 job_id=request.job_id,
                 worker_pid=process.pid,
                 timeout_seconds=startup_timeout_seconds,
+                request_tool_name=request.tool_name,
+                launch_token_digest=hashlib.sha256(
+                    str(request.launch_token).encode("ascii")
+                ).hexdigest(),
             )
         await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
@@ -548,6 +591,7 @@ __all__ = [
     "encode_tool_error_rejection",
     "launch_detached_job",
     "read_status",
+    "read_pending_rejection",
     "request_path_for",
     "status_path_for",
     "write_private_json",
