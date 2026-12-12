@@ -364,12 +364,7 @@ jobs:
               passed = len(cases) - failed - skipped
               lines += [f"Observed: {passed} passed, {failed} failed/error, {skipped} skipped.", "",
                         "| Observation | Result | Detail |", "|---|---|---|"]
-              invalid = (
-                  os.environ["OOO_WORKER_TEST_OUTCOME"] != "success"
-                  or not cases
-                  or passed == 0
-                  or failed > 0
-              )
+              invalid = not cases or passed == 0 or failed > 0
               checks = (
                   ("Console association", "test_venv_worker_completes_without_allocating_a_console_window"),
                   ("Visible window", "test_venv_worker_completes_without_a_visible_console_window"),
@@ -399,7 +394,7 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
               output.write(text)
           print(text)
-          if invalid:
+          if invalid or os.environ["OOO_WORKER_TEST_OUTCOME"] != "success":
               raise SystemExit(1)
 
       - name: Upload detached worker regression evidence
