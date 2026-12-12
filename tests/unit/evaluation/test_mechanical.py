@@ -200,8 +200,9 @@ class TestRunCommand:
     """Tests for run_command function."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel_count", [1, 3])
     async def test_cancellation_during_process_creation_kills_spawned_child(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, cancel_count: int
     ) -> None:
         """Cancellation after spawn but before return must not orphan the child."""
         original_create = asyncio.create_subprocess_exec
@@ -227,7 +228,7 @@ class TestRunCommand:
             await asyncio.wait_for(spawned_event.wait(), timeout=5)
             assert spawned is not None
             child_pid = spawned.pid
-            for _ in range(2):
+            for _ in range(cancel_count):
                 task.cancel()
                 await asyncio.sleep(0)
                 assert not task.done(), "caller abandoned the pending spawn"
@@ -250,8 +251,9 @@ class TestRunCommand:
                 await asyncio.wait_for(spawned.wait(), timeout=5)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("spawn_error", [FileNotFoundError("missing"), OSError("spawn failed")])
     async def test_cancellation_during_failed_process_creation_is_preserved(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, spawn_error: OSError
     ) -> None:
         """A concurrent spawn failure must not turn caller cancellation into a result."""
         started_event = asyncio.Event()
@@ -260,16 +262,20 @@ class TestRunCommand:
         async def delayed_failure(*_args, **_kwargs):
             started_event.set()
             await release_event.wait()
-            raise FileNotFoundError("spawn failed")
+            raise spawn_error
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_failure)
         task = asyncio.create_task(run_command(("missing",), timeout=60))
         await asyncio.wait_for(started_event.wait(), timeout=5)
-        task.cancel()
+        for _ in range(3):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done(), "caller abandoned the failing spawn"
         release_event.set()
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as cancelled:
             await asyncio.wait_for(task, timeout=5)
+        assert cancelled.value.__cause__ is spawn_error
 
     @pytest.mark.asyncio
     async def test_successful_command(self) -> None:
@@ -473,10 +479,14 @@ class TestRunCommand:
                 task.exception()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["spawn", "communicate", "timeout"])
     async def test_cleanup_error_does_not_replace_caller_cancellation(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, phase: str
     ) -> None:
         """Keep cancellation as the outcome and retain the cleanup failure as its cause."""
+        initial_tasks = asyncio.all_tasks()
+        spawn_started = asyncio.Event()
+        release_spawn = asyncio.Event()
         communicate_started = asyncio.Event()
         cleanup_started = asyncio.Event()
         release_cleanup = asyncio.Event()
@@ -488,6 +498,9 @@ class TestRunCommand:
                 await asyncio.Event().wait()
 
         async def create_process(*_args, **_kwargs):
+            spawn_started.set()
+            if phase == "spawn":
+                await release_spawn.wait()
             return FakeProcess()
 
         async def fail_cleanup(_process):
@@ -497,10 +510,18 @@ class TestRunCommand:
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
         monkeypatch.setattr(mechanical_module, "_kill_and_reap", fail_cleanup)
-        task = asyncio.create_task(run_command(("test-command",), timeout=60))
+        task = asyncio.create_task(
+            run_command(("test-command",), timeout=0 if phase == "timeout" else 60)
+        )
         try:
-            await asyncio.wait_for(communicate_started.wait(), timeout=5)
-            task.cancel()
+            if phase == "spawn":
+                await asyncio.wait_for(spawn_started.wait(), timeout=5)
+                task.cancel()
+                await asyncio.sleep(0)
+                release_spawn.set()
+            elif phase == "communicate":
+                await asyncio.wait_for(communicate_started.wait(), timeout=5)
+                task.cancel()
             await asyncio.wait_for(cleanup_started.wait(), timeout=5)
             task.cancel()
             await asyncio.sleep(0)
@@ -509,7 +530,9 @@ class TestRunCommand:
             with pytest.raises(asyncio.CancelledError) as cancelled:
                 await asyncio.wait_for(task, timeout=5)
             assert cancelled.value.__cause__ is cleanup_error
+            assert not (asyncio.all_tasks() - initial_tasks), "command left pending tasks"
         finally:
+            release_spawn.set()
             release_cleanup.set()
             if not task.done():
                 task.cancel()
