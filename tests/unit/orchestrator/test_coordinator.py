@@ -853,6 +853,7 @@ class TestBuildReviewPrompt:
         )
         prompt = _build_review_prompt(conflicts, level_ctx, 1)
 
+        assert "integration_passed" not in prompt
         assert "Level 1" in prompt
         assert "src/app.py" in prompt
         assert "AC 1" in prompt
@@ -879,6 +880,7 @@ class TestBuildReviewPrompt:
             integration_context="Goal\nBuild a cohesive application",
         )
 
+        assert '"integration_passed": false' in prompt
         assert "Whole Product Integration Contract" in prompt
         assert "Build a cohesive application" in prompt
         assert "end-to-end user flow" in prompt
@@ -999,7 +1001,7 @@ class TestRunReview:
             (
                 AgentMessage(
                     type="result",
-                    content='{"review_summary":"OK","fixes_applied":[],"warnings_for_next_level":[],"conflicts_resolved":[]}',
+                    content='{"integration_passed":true,"review_summary":"OK","fixes_applied":[],"warnings_for_next_level":[],"conflicts_resolved":[]}',
                     data={"subtype": "success"},
                 ),
             )

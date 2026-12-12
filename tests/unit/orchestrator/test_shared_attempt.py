@@ -70,7 +70,7 @@ class _CountingRuntime:
         if "Whole Product Integration Contract" in prompt:
             yield AgentMessage(
                 type="result",
-                content='{"review_summary":"cohesive","fixes_applied":[],'
+                content='{"integration_passed":true,"review_summary":"cohesive","fixes_applied":[],'
                 '"warnings_for_next_level":[],"conflicts_resolved":[]}',
                 data={"subtype": "success"},
                 resume_handle=RuntimeHandle(

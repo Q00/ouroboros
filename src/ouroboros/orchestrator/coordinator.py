@@ -1123,7 +1123,9 @@ def _build_review_prompt(
     conflict_text = "\n".join(conflict_lines)
 
     integration_text = ""
+    verdict_field = ""
     if integration_context:
+        verdict_field = '  "integration_passed": false,\n'
         integration_text = f"""
 ## Whole Product Integration Contract
 {integration_context}
@@ -1133,6 +1135,9 @@ Review the complete assembled product across all slices. Verify entrypoints,
 cross-slice imports and wiring, shared state and configuration, and the
 end-to-end user flow. Repair any seam mismatch you find with the available
 editing tools, then report the changes in the JSON response.
+Set integration_passed to the JSON boolean true only after verifying the assembled
+product works. Set it to false if verification is incomplete or issues remain.
+Explain the decision in review_summary.
 """
 
     return f"""Review the results of Level {level_number} parallel AC execution.
@@ -1152,7 +1157,7 @@ editing tools, then report the changes in the JSON response.
 
 ```json
 {{
-  "review_summary": "Brief analysis of the level results",
+{verdict_field}  "review_summary": "Brief analysis of the level results",
   "fixes_applied": ["Description of fix 1", "..."],
   "warnings_for_next_level": ["Warning 1 for next ACs", "..."],
   "conflicts_resolved": ["{conflicts[0].file_path if conflicts else ""}"]

@@ -96,6 +96,9 @@ async def run_parallel_integration_ownership_pass(
             list(review_conflicts),
         )
         review = await executor._authority_coordinator_review(**kwargs)
+        # Completed events persist the summary and artifact, but omit messages.
+        # Preserve a provider failure before replay loses its error subtype.
+        review = _normalize_provider_failure(review)
         review = review.with_recoverable_quota_state(
             now=datetime.now(UTC),
             default_pause_seconds=executor._usage_limit_pause_seconds,
@@ -282,40 +285,51 @@ def _detect_unreviewed_integration_conflicts(
     )
 
 
-def _structured_review_verdict(review: CoordinatorReview) -> Mapping[str, object] | None:
-    """Return the provider's parsed verdict when the review artifact is valid."""
+def _normalize_provider_failure(review: CoordinatorReview) -> CoordinatorReview:
+    if any(
+        message.is_final
+        and (
+            message.is_error
+            or message.data.get("is_error") is True
+            or str(message.data.get("subtype", "")).startswith("error_")
+        )
+        for message in review.messages
+    ):
+        return replace(review, review_summary="Coordinator review failed: provider error result")
+    return review
 
-    response = review.final_output[:256_000]
-    json_match = re.search(r"```json\s*\n(.*?)\n```", response, re.DOTALL)
-    values: list[object] = []
-    if json_match:
-        try:
-            values.append(json.loads(json_match.group(1)))
-        except json.JSONDecodeError:
-            pass
-    else:
-        decoder = json.JSONDecoder()
-        start = response.find("{")
-        while start >= 0:
-            try:
-                value, _ = decoder.raw_decode(response[start:])
-                values.append(value)
-            except json.JSONDecodeError:
-                pass
-            start = response.find("{", start + 1)
-    for value in values:
-        if not isinstance(value, dict) or set(value) < _REQUIRED_REVIEW_FIELDS:
-            continue
-        if type(value.get("review_summary")) is not str or not value["review_summary"].strip():
-            continue
-        if any(
-            type(value.get(field)) is not list
-            or any(type(item) is not str for item in value[field])
-            for field in ("fixes_applied", "warnings_for_next_level", "conflicts_resolved")
-        ):
-            continue
-        return value
-    return None
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate review field")
+    return fields
+
+
+def _structured_review_verdict(review: CoordinatorReview) -> Mapping[str, object] | None:
+    """Require a single, explicit integration decision in the coordinator artifact."""
+    if len(review.final_output) > 256_000:
+        return None
+    response = review.final_output.strip()
+    fenced = re.fullmatch(r"```json\s*\n(.*?)\n```", response, re.DOTALL)
+    try:
+        value = json.loads(
+            fenced.group(1) if fenced else response, object_pairs_hook=_unique_fields
+        )
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict) or not _REQUIRED_REVIEW_FIELDS.issubset(value):
+        return None
+    if type(value.get("integration_passed")) is not bool:
+        return None
+    if type(value["review_summary"]) is not str or not value["review_summary"].strip():
+        return None
+    if any(
+        type(value[field]) is not list or any(type(item) is not str for item in value[field])
+        for field in ("fixes_applied", "warnings_for_next_level", "conflicts_resolved")
+    ):
+        return None
+    return value
 
 
 async def resettle_after_integration_repair(
@@ -424,16 +438,26 @@ async def review_integration_contract(
             status=IntegrationOwnershipStatus.FAILED,
             error="integration reviewer completed without a review artifact",
         )
+    review = _normalize_provider_failure(review)
     if review.review_summary.startswith("Coordinator review failed:"):
         return IntegrationReview(
             status=IntegrationOwnershipStatus.FAILED,
             error=review.review_summary,
             recoverable_quota_pause=review.recoverable_quota_pause,
         )
-    if _structured_review_verdict(review) is None:
+    verdict = _structured_review_verdict(review)
+    if verdict is None:
         return IntegrationReview(
             status=IntegrationOwnershipStatus.FAILED,
             error="Coordinator review failed: unusable review output",
+            recoverable_quota_pause=review.recoverable_quota_pause,
+        )
+    if verdict["integration_passed"] is not True:
+        return IntegrationReview(
+            status=IntegrationOwnershipStatus.FAILED,
+            error=f"Coordinator review failed: integration verdict rejected: {verdict['review_summary']}",
+            issues=tuple(review.warnings_for_next_level),
+            repairs=tuple(review.fixes_applied),
             recoverable_quota_pause=review.recoverable_quota_pause,
         )
     repairs = tuple(review.fixes_applied)

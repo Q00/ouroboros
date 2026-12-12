@@ -3418,7 +3418,7 @@ async def _cohesive_integration_review(
         level_number=int(kwargs["level_number"]),
         review_summary="cohesive",
         final_output=(
-            '{"review_summary":"cohesive","fixes_applied":[],'
+            '{"integration_passed":true,"review_summary":"cohesive","fixes_applied":[],'
             '"warnings_for_next_level":[],"conflicts_resolved":[]}'
         ),
     )
@@ -15702,7 +15702,7 @@ class TestParallelACExecutor:
             level_number=2,
             review_summary="integration is cohesive",
             final_output=(
-                '{"review_summary":"integration is cohesive","fixes_applied":[],'
+                '{"integration_passed":true,"review_summary":"integration is cohesive","fixes_applied":[],'
                 '"warnings_for_next_level":[],"conflicts_resolved":[]}'
             ),
         )
@@ -15887,7 +15887,7 @@ class TestParallelACExecutor:
             ),
             review_summary="integration is cohesive",
             final_output=(
-                '{"review_summary":"integration is cohesive","fixes_applied":[],'
+                '{"integration_passed":true,"review_summary":"integration is cohesive","fixes_applied":[],'
                 '"warnings_for_next_level":[],"conflicts_resolved":[]}'
             ),
             session_scope_id=integration_scope.aggregate_id,
@@ -16203,6 +16203,10 @@ class TestParallelACExecutor:
             coordinator_review,
             level_number=2,
             fixes_applied=(),
+            final_output=(
+                '{"integration_passed":true,"review_summary":"cohesive","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+            ),
             session_scope_id="level_2_coordinator",
             session_state_path=".ouroboros/execution_runtime/level_2_coordinator/session.json",
         )
@@ -16323,7 +16327,10 @@ class TestParallelACExecutor:
                 session_scope_id=runtime_scope.aggregate_id,
                 session_state_path=runtime_scope.state_path,
                 final_output=(
-                    '{"review_summary":"complete","fixes_applied":[],'
+                    '{"integration_passed":true,"review_summary":"complete","fixes_applied":[],'
+                    '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                    if level_number == 2
+                    else '{"review_summary":"complete","fixes_applied":[],'
                     '"warnings_for_next_level":[],"conflicts_resolved":[]}'
                 ),
             )
@@ -16390,11 +16397,20 @@ class TestParallelACExecutor:
             )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("integration_enabled", [False, True])
+    @pytest.mark.parametrize(
+        ("integration_enabled", "provider_error"),
+        [
+            (False, None),
+            (True, None),
+            (True, {"subtype": "error"}),
+            (True, {"subtype": "error_during_execution", "is_error": True}),
+        ],
+    )
     async def test_completed_coordinator_event_restores_without_repeating_provider_effect(
         self,
         monkeypatch: pytest.MonkeyPatch,
         integration_enabled: bool,
+        provider_error: dict[str, object] | None,
     ) -> None:
         """The full started/completed population is the no-checkpoint replay owner."""
 
@@ -16438,13 +16454,23 @@ class TestParallelACExecutor:
             conflicts_detected=(FileConflict(file_path="(assembled product)", ac_indices=(0, 1)),),
             review_summary="Integration review completed",
             final_output=(
-                '{"review_summary":"Integration review completed",'
+                '{"integration_passed":true,"review_summary":"Integration review completed",'
                 '"fixes_applied":[],"warnings_for_next_level":[],'
                 '"conflicts_resolved":[]}'
             ),
             session_scope_id=integration_scope.aggregate_id,
             session_state_path=integration_scope.state_path,
         )
+
+        if provider_error is not None:
+            integration_review = replace(
+                integration_review,
+                messages=(
+                    AgentMessage(
+                        type="result", content=integration_review.final_output, data=provider_error
+                    ),
+                ),
+            )
 
         async def review_side_effect(**kwargs: Any) -> CoordinatorReview:
             if int(kwargs["level_number"]) == 1:
@@ -16469,7 +16495,7 @@ class TestParallelACExecutor:
         first._event_store.query_events = AsyncMock(return_value=[])
         first._coordinator.detect_file_conflicts = MagicMock(return_value=[conflict])
         first._execute_single_ac = execute_ac  # type: ignore[method-assign]
-        await first.execute_parallel(
+        original = await first.execute_parallel(
             seed=seed,
             execution_plan=graph.to_execution_plan(),
             session_id=session_id,
@@ -16504,8 +16530,14 @@ class TestParallelACExecutor:
 
         assert review_provider.await_count == 1 + int(integration_enabled)
         if integration_enabled:
-            assert replayed.integration_ownership is not None
-            assert replayed.integration_ownership.status.value == "cohesive"
+            for run in (original, replayed):
+                assert run.integration_ownership is not None
+                assert run.all_succeeded is (provider_error is None)
+                if provider_error is None:
+                    assert run.integration_ownership.status.value == "cohesive"
+                else:
+                    assert run.integration_ownership.status.value == "failed"
+                    assert "provider error result" in run.integration_ownership.error
         assert resumed._coordinator._reasoning_effort == "low"
         assert replayed.stages[0].coordinator_review is not None
         assert replayed.stages[0].coordinator_review.review_summary == "Reconciled shared.py once"

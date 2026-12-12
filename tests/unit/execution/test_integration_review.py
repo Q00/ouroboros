@@ -68,6 +68,7 @@ def _review_output(
 ) -> str:
     return json.dumps(
         {
+            "integration_passed": True,
             "review_summary": summary,
             "fixes_applied": list(fixes),
             "warnings_for_next_level": list(warnings),
@@ -178,7 +179,16 @@ async def test_coordinator_failure_becomes_failed_review(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("final_output", ["", "No review output", "{malformed"])
+@pytest.mark.parametrize(
+    "final_output",
+    [
+        "",
+        "No review output",
+        "{malformed",
+        '{"integration_passed":false,' + _review_output()[1:],
+        _review_output() + _review_output(),
+    ],
+)
 async def test_unparseable_coordinator_output_fails_closed(
     final_output: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -223,7 +233,7 @@ async def test_conflict_free_product_still_receives_assembled_review(
 
     async def coordinator_review(**kwargs: object) -> CoordinatorReview:
         seen.append(kwargs["conflicts"])
-        return CoordinatorReview(level_number=2, final_output=_review_output())
+        return CoordinatorReview(level_number=2, final_output=f"```json\n{_review_output()}\n```")
 
     async def observe(*_args: object, **_kwargs: object) -> None:
         return None
@@ -837,3 +847,45 @@ async def test_single_slice_keeps_original_verification_error_without_review(
         )
     executor._authority_coordinator_review.assert_not_awaited()
     executor._settle_verify_gate_results.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decision", "subtype"),
+    [(None, "success"), (False, "success"), ("true", "success"), (1, "success"), (True, "error")],
+)
+async def test_failed_verdict_or_provider_error_never_accepts_a_product(
+    decision: object, subtype: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verdict = json.loads(_review_output("Integration failed: unresolved cross-slice wiring"))
+    if decision is None:
+        verdict.pop("integration_passed", None)
+    else:
+        verdict["integration_passed"] = decision
+    if subtype == "error":
+        verdict["review_summary"] = "cohesive"
+    output = json.dumps(verdict)
+    message = AgentMessage(type="result", content=output, data={"subtype": subtype})
+    provider = AsyncMock(
+        return_value=CoordinatorReview(
+            level_number=2,
+            final_output=output,
+            review_summary=verdict["review_summary"],
+            messages=(message,),
+        )
+    )
+    monkeypatch.setattr(
+        "ouroboros.execution.integration_review.adaptive_concurrency.observe_provider_messages",
+        AsyncMock(),
+    )
+    review = await review_integration_contract(
+        build_integration_contract(_seed()),
+        (_result(0, "shell"), _result(1, "controls")),
+        execution_id="exec",
+        level_number=2,
+        workspace_root=str(tmp_path),
+        adaptive_controller=_Controller(),
+        coordinator_review=provider,
+        authority_guard=lambda: None,
+    )
+    assert review.status is IntegrationOwnershipStatus.FAILED

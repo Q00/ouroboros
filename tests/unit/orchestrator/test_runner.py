@@ -924,31 +924,40 @@ class TestOrchestratorRunner:
         assert routed[0].data["effort_mode"] == "advised"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("valid_review", [True, False], ids=["cohesive", "malformed"])
+    @pytest.mark.parametrize("verdict", ["cohesive", "missing_field", "malformed", "rejected"])
     async def test_execute_seed_success(
         self,
         runner: OrchestratorRunner,
         mock_adapter: MagicMock,
         mock_event_store: AsyncMock,
         sample_seed: Seed,
-        valid_review: bool,
+        verdict: str,
     ) -> None:
-        """A successful worker run still requires a usable whole-product verdict."""
+        """A successful worker run still requires a positive whole-product verdict."""
         integration_prompts: list[str] = []
 
         async def mock_execute(*args: Any, **kwargs: Any) -> AsyncIterator[AgentMessage]:
             prompt = str(kwargs.get("prompt", args[0] if args else ""))
             if "Whole Product Integration Contract" in prompt:
                 integration_prompts.append(prompt)
-                yield AgentMessage(
-                    type="result",
-                    content=(
+                reviews = {
+                    "cohesive": (
+                        '{"integration_passed":true,"review_summary":"cohesive",'
+                        '"fixes_applied":[],"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                    ),
+                    "missing_field": (
                         '{"review_summary":"cohesive","fixes_applied":[],'
                         '"warnings_for_next_level":[],"conflicts_resolved":[]}'
-                    )
-                    if valid_review
-                    else "missing verdict",
-                    data={"subtype": "success"},
+                    ),
+                    "malformed": "missing verdict",
+                    "rejected": (
+                        '{"integration_passed":false,"review_summary":"wiring is broken",'
+                        '"fixes_applied":[],"warnings_for_next_level":["connect controls"],'
+                        '"conflicts_resolved":[]}'
+                    ),
+                }
+                yield AgentMessage(
+                    type="result", content=reviews[verdict], data={"subtype": "success"}
                 )
                 return
             yield AgentMessage(type="assistant", content="Working...")
@@ -989,14 +998,21 @@ class TestOrchestratorRunner:
         assert len(integration_prompts) == 1
         assert sample_seed.goal in integration_prompts[0]
         assert all(item in integration_prompts[0] for item in sample_seed.constraints)
-        assert result.value.success is valid_review, repr(result.value)
-        if valid_review:
+        assert result.value.success is (verdict == "cohesive"), repr(result.value)
+        if verdict == "cohesive":
             failed.assert_not_awaited()
             assert "Integration review: cohesive" in result.value.final_message
         else:
             failed.assert_awaited_once()
-            assert "unusable review output" in failed.await_args.args[1]
-            assert "unusable review output" in result.value.final_message
+            expected_error = (
+                "integration verdict rejected"
+                if verdict == "rejected"
+                else "unusable review output"
+            )
+            assert expected_error in failed.await_args.args[1]
+            assert expected_error in result.value.final_message
+            if verdict == "rejected":
+                assert "wiring is broken" in result.value.final_message
         # Parallel executor: 3 ACs × 3 messages each = 9 total
         assert result.value.messages_processed == 9
 
