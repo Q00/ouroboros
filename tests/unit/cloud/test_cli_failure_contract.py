@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shlex
 
 import pytest
 from typer.testing import CliRunner
@@ -24,6 +25,26 @@ def local_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(driver_module, "_run_host_turn", host_turn)
     monkeypatch.setattr(cloud_cli, "_driver", lambda _workspace: driver)
     return driver, calls
+
+
+@pytest.mark.parametrize("guide", ["cli-reference.md", "guides/cloud-runtime.md"])
+def test_documented_cloud_walkthrough_verifies_every_step(local_driver, guide: str) -> None:
+    """Exercise the documented CLI sequence without executing commands from Markdown."""
+    driver, calls = local_driver
+    runner = CliRunner()
+    doc = Path(__file__).resolve().parents[3] / "docs" / guide
+    for line in doc.read_text(encoding="utf-8").splitlines():
+        if not line.startswith(("ooo cloud ", "ouroboros cloud ")):
+            continue
+        args = shlex.split(line)[2:]
+        assert args[0] in {"init", "plan", "next", "recover", "record-evidence", "verify"}
+        result = runner.invoke(cloud_cli.app, args)
+        assert result.exit_code == 0, (line, result.output, result.exception)
+        if args[0] == "verify":
+            assert json.loads(result.stdout)["complete"] is True
+            assert calls == driver.state.plan
+            return
+    pytest.fail(f"No cloud verification example in {guide}")
 
 
 def test_failed_child_is_recorded_once_and_verify_receipt_persists(local_driver, monkeypatch):

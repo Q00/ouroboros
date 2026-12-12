@@ -12,21 +12,27 @@ defaults. These facts are diagnostic inputs; the portable driver always remains
 usable when they are restricted.
 
 The host-shell driver is deterministic: planned commands run in list order,
-once each, from the workspace with `GIT_TERMINAL_PROMPT=0`. Typical use is:
+once each, from the workspace with `GIT_TERMINAL_PROMPT=0`.
+
+From an Ouroboros checkout with the test dependencies installed, run one
+`cloud next` per planned step. Inspect the JSON `returncode` after each turn.
+Only record `passed` if that command succeeded. The CLI can report a failed
+command and still exit successfully.
 
 ```console
 ooo cloud init --workspace . --seed "Build a report"
-ooo cloud plan --workspace . 'python -m compileall -q src' 'uv run pytest tests/unit/cloud -q'
+ooo cloud plan --workspace . 'python -m compileall -q src' 'python -m pytest tests/unit/cloud -q'
 ooo cloud next --workspace .
-# If a host turn disconnects while the command is running, inspect its effect
-# and acknowledge the durable in-flight record instead of replaying it.
-ooo cloud recover 0 --workspace .
-ooo cloud record-evidence tests passed --workspace .
+ooo cloud record-evidence compilation passed --workspace . --step 0
+ooo cloud next --workspace .
+ooo cloud record-evidence tests passed --workspace . --step 1
 ooo cloud verify --workspace .
-ooo cloud bundle-export portable.tar.gz --workspace .
-ooo cloud bundle-import portable.tar.gz --workspace ./restored
-ooo cloud approve --workspace ./restored
 ```
+
+If a turn disconnects, inspect `ooo cloud status --workspace .` and the
+command's effects before acknowledging an in-flight step. For example, use
+`ooo cloud recover 0 --workspace . --step 0` only if step 0 was interrupted
+and you confirmed it succeeded. Skip recovery after a normal return.
 
 Verification is fail-closed. A valid run has at least one planned step, one
 persisted checkpoint, successful return codes, and non-whitespace evidence
@@ -44,6 +50,15 @@ observed result. This gives host turns an explicit at-most-once restart boundary
 without pretending that a killed process can know whether its child finished.
 Replanning is rejected while that intent exists, so a new plan cannot erase an
 unacknowledged side effect.
+
+To transfer a verified workspace, prepare a separate checkout at the recorded
+base revision and review the imported plan before approving it.
+
+```console
+ooo cloud bundle-export portable.tar.gz --workspace .
+ooo cloud bundle-import portable.tar.gz --workspace ../restored
+ooo cloud approve --workspace ../restored
+```
 
 Bundles contain the JSON state, the generated bootstrap script, and (when the
 workspace is a Git checkout) a binary-safe `execution.patch` relative to the

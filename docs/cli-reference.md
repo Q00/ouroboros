@@ -80,11 +80,18 @@ Run a deterministic host-turn workflow in a managed cloud sandbox without a
 background daemon, runtime socket, writable HOME/XDG directory, or private Git
 authentication. State is stored under `<workspace>/.ouroboros-cloud/`.
 
+From an Ouroboros checkout with the test dependencies installed, run one
+`cloud next` per planned step. Inspect the JSON `returncode` after each turn.
+Only record `passed` if that command succeeded. The CLI can report a failed
+command and still exit successfully.
+
 ```bash
 ouroboros cloud init --workspace . --seed "Build a report"
-ouroboros cloud plan --workspace . 'python -m compileall -q src' 'uv run pytest tests/unit/cloud -q'
+ouroboros cloud plan --workspace . 'python -m compileall -q src' 'python -m pytest tests/unit/cloud -q'
 ouroboros cloud next --workspace .
-ouroboros cloud record-evidence tests passed --workspace . --step 0
+ouroboros cloud record-evidence compilation passed --workspace . --step 0
+ouroboros cloud next --workspace .
+ouroboros cloud record-evidence tests passed --workspace . --step 1
 ouroboros cloud verify --workspace .
 ```
 
