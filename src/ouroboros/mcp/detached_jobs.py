@@ -15,7 +15,7 @@ create the durable ``mcp.job.created`` event.
 from __future__ import annotations
 
 import asyncio
-import contextlib
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import hmac
@@ -29,6 +29,7 @@ import sys
 import threading
 from typing import Any
 
+from ouroboros.mcp import _detached_artifacts
 from ouroboros.mcp.errors import MCPToolError
 from ouroboros.mcp.job_manager import JobManager, JobSnapshot
 from ouroboros.persistence.event_store import EventStore
@@ -159,16 +160,13 @@ def _optional_string(value: object) -> str | None:
 
 def detached_jobs_dir() -> Path:
     """Return the private request/status directory, creating it if needed."""
-    root = Path.home() / ".ouroboros"
-    if root.is_symlink():
-        raise RuntimeError("Detached job state root must not be a symlink")
-    path = root / _STATE_DIR_NAME
-    if path.is_symlink():
-        raise RuntimeError("Detached job state directory must not be a symlink")
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.mkdir(exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        path.chmod(0o700)
+    path = Path.home() / ".ouroboros" / _STATE_DIR_NAME
+    try:
+        _detached_artifacts.ensure_private_directory(path)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise RuntimeError("Detached job state is not a safe private directory") from exc
     return path
 
 
@@ -205,48 +203,26 @@ def _write_all(fd: int, encoded: bytes) -> None:
 
 def write_private_json(path: Path, payload: dict[str, Any], *, exclusive: bool) -> None:
     """Write standard JSON with owner-only permissions and atomic replacement."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
         sort_keys=True,
         allow_nan=False,
     ).encode("utf-8")
-    if exclusive:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            _write_all(fd, encoded)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            with contextlib.suppress(OSError):
-                path.unlink()
-            raise
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        return
+    _detached_artifacts.write(path, encoded, exclusive=exclusive, write_all=_write_all)
 
-    temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
-    try:
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            _write_all(fd, encoded)
-        finally:
-            os.close(fd)
-        os.replace(temp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            temp.unlink()
-        raise
+
+def read_private_json(
+    path: Path, *, consume: bool = False, validate: Callable[[Any], Any] | None = None
+) -> Any:
+    """Read one regular artifact under held directory authority, optionally consuming it."""
+    return _detached_artifacts.read_json(path, consume=consume, validate=validate)
 
 
 def read_status(path: Path) -> dict[str, Any] | None:
-    if path.is_symlink():
-        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = read_private_json(path)
+    except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -578,7 +554,7 @@ def cleanup_worker_artifacts(request_path: Path) -> None:
     """Best-effort cleanup after a worker reaches a terminal state."""
     for artifact in (request_path, status_path_for(request_path)):
         try:
-            artifact.unlink()
+            _detached_artifacts.remove(artifact)
         except OSError:
             pass
 
@@ -591,6 +567,7 @@ __all__ = [
     "encode_tool_error_rejection",
     "launch_detached_job",
     "read_status",
+    "read_private_json",
     "read_pending_rejection",
     "request_path_for",
     "status_path_for",

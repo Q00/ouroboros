@@ -9,8 +9,6 @@ worker may finish after handing off a run without killing that run.
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
 import os
 from pathlib import Path
 import sys
@@ -21,6 +19,7 @@ from ouroboros.mcp.detached_jobs import (
     DetachedJobRequest,
     cleanup_worker_artifacts,
     encode_tool_error_rejection,
+    read_private_json,
     status_path_for,
     write_private_json,
 )
@@ -36,28 +35,15 @@ _TASK_RELEASE_GRACE_SECONDS = 5.0
 
 
 def _load_request(path: Path) -> DetachedJobRequest:
-    if path.is_symlink():
-        raise ValueError("Detached job request must not be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    def validate(payload: Any) -> DetachedJobRequest:
+        if not isinstance(payload, dict):
+            raise ValueError("Detached job request must be a JSON object")
+        return DetachedJobRequest.from_json(payload)
+
     try:
-        fd = os.open(path, flags)
+        return read_private_json(path, consume=True, validate=validate)
     except OSError as exc:
         raise ValueError(f"Unable to open detached job request: {exc}") from exc
-    try:
-        with os.fdopen(fd, encoding="utf-8") as request_file:
-            payload = json.load(request_file)
-            fd = -1
-    finally:
-        if fd != -1:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-    if not isinstance(payload, dict):
-        raise ValueError("Detached job request must be a JSON object")
-    request = DetachedJobRequest.from_json(payload)
-    path.unlink(missing_ok=True)
-    return request
 
 
 def _status(path: Path, state: str, **extra: Any) -> None:

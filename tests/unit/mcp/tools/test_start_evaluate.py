@@ -236,8 +236,8 @@ class TestDefinition:
     @pytest.mark.parametrize(
         ("failure_target", "failure"),
         (
-            ("Path.mkdir", "state directory denied"),
-            ("os.open", "request creation denied"),
+            ("_detached_artifacts.ensure_private_directory", "state directory denied"),
+            ("_detached_artifacts.write", "request creation denied"),
         ),
     )
     async def test_detached_prespawn_filesystem_failure_restores_without_reservation_leak(

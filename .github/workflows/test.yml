@@ -327,6 +327,9 @@ jobs:
           $selectedTests = @(
             'tests/integration/mcp/test_detached_probe_process.py',
             'tests/unit/mcp/test_detached_jobs.py',
+            'tests/unit/mcp/test_detached_artifacts.py::test_native_windows_private_artifact_round_trip',
+            'tests/unit/mcp/test_detached_artifacts.py::test_windows_lease_failure_has_no_path_fallback',
+            'tests/unit/mcp/test_detached_artifacts.py::test_request_validation_precedes_consumption',
             'tests/integration/mcp/test_detached_job_worker.py::test_detached_job_survives_accepting_process_exit',
             'tests/integration/mcp/test_detached_job_worker.py::test_external_controller_cancels_detached_owner',
             'tests/integration/mcp/test_detached_job_worker.py::test_nested_handoff_gets_independent_durable_owner',

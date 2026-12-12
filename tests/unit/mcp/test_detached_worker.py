@@ -50,7 +50,7 @@ def test_load_request_rejects_symlink_without_reading_target(tmp_path: Path) -> 
     link = tmp_path / "request.json"
     link.symlink_to(target)
 
-    with pytest.raises(ValueError, match="must not be a symlink"):
+    with pytest.raises(ValueError, match="Unable to open detached job request"):
         detached_worker._load_request(link)
 
 

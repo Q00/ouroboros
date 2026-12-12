@@ -113,7 +113,7 @@ def test_private_json_removes_temp_file_when_replace_fails(
 ) -> None:
     path = tmp_path / "status.json"
 
-    def fail_replace(_source: Path, _target: Path) -> None:
+    def fail_replace(_source: Path, _target: Path, **_kwargs) -> None:
         raise OSError("replace failed")
 
     monkeypatch.setattr(detached_jobs.os, "replace", fail_replace)
@@ -273,7 +273,7 @@ def test_detached_jobs_dir_rejects_symlinked_state_directory(
     (root / "detached-jobs").symlink_to(target, target_is_directory=True)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
-    with pytest.raises(RuntimeError, match="must not be a symlink"):
+    with pytest.raises(RuntimeError, match="safe private directory"):
         detached_jobs.detached_jobs_dir()
 
 
@@ -287,7 +287,7 @@ def test_detached_jobs_dir_rejects_symlinked_state_root(
     (home / ".ouroboros").symlink_to(redirected, target_is_directory=True)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
 
-    with pytest.raises(RuntimeError, match="state root must not be a symlink"):
+    with pytest.raises(RuntimeError, match="safe private directory"):
         detached_jobs.detached_jobs_dir()
 
 
