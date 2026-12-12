@@ -979,15 +979,24 @@ async def _list_stdio_mcp_tool_names_with_framing(
     """Launch a stdio MCP server with one wire framing and return tool names."""
     process_env = os.environ.copy()
     process_env.update(env)
-    proc = await asyncio.create_subprocess_exec(
-        command,
-        *args,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=process_env,
-        start_new_session=os.name == "posix",
+    spawn_task = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            command,
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=process_env,
+            start_new_session=os.name == "posix",
+        )
     )
+    cancelled = await _wait_for_stdio_mcp_task(spawn_task)
+    try:
+        proc = spawn_task.result()
+    except BaseException as exc:
+        if cancelled is not None and exc is not cancelled:
+            raise cancelled from exc
+        raise
     stderr_buffer = bytearray()
     stderr_task = (
         asyncio.create_task(_drain_stdio_mcp_stderr(proc.stderr, stderr_buffer))
@@ -995,6 +1004,8 @@ async def _list_stdio_mcp_tool_names_with_framing(
         else None
     )
     try:
+        if cancelled is not None:
+            raise cancelled
         try:
             await _send_stdio_mcp_message(
                 proc,
@@ -1060,16 +1071,28 @@ async def _list_stdio_mcp_tool_names_with_framing(
         )
     finally:
         cleanup = asyncio.create_task(_cleanup_stdio_mcp_process(proc, stderr_task))
-        cancelled: asyncio.CancelledError | None = None
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as exc:
-                if cancelled is None:
-                    cancelled = exc
-        await cleanup
+        cleanup_cancelled = await _wait_for_stdio_mcp_task(cleanup)
+        cleanup.result()
         if cancelled is not None:
             raise cancelled
+        if cleanup_cancelled is not None:
+            raise cleanup_cancelled
+
+
+async def _wait_for_stdio_mcp_task[T](
+    task: asyncio.Task[T],
+) -> asyncio.CancelledError | None:
+    """Settle owned work despite caller cancellation; its owner retrieves the result."""
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+        except Exception:
+            break
+    return cancelled
 
 
 async def _cleanup_stdio_mcp_process(

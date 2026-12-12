@@ -2131,6 +2131,119 @@ class TestCodexDoctor:
             time.sleep(0.02)
         assert not live_pids
 
+    @pytest.mark.parametrize(
+        ("spawn_fails", "cancellation_count", "second_cancel_phase"),
+        [
+            (False, 1, "spawn"),
+            (False, 2, "spawn"),
+            (False, 2, "cleanup"),
+            (True, 1, "spawn"),
+            (True, 2, "spawn"),
+            (True, 0, "spawn"),
+        ],
+    )
+    def test_list_stdio_mcp_tool_names_settles_cancelled_spawn(
+        self, spawn_fails: bool, cancellation_count: int, second_cancel_phase: str
+    ) -> None:
+        """Own a delayed spawn result before cancelling, without starting the protocol."""
+
+        async def exercise() -> None:
+            spawn_started = asyncio.Event()
+            release_spawn = asyncio.Event()
+            spawn_cancelled = asyncio.Event()
+            cleanup_started = asyncio.Event()
+            release_cleanup = asyncio.Event()
+            stderr_started = asyncio.Event()
+            stderr_finished = asyncio.Event()
+            spawn_tasks: list[asyncio.Task] = []
+            stderr_tasks: list[asyncio.Task] = []
+
+            class Process:
+                stderr = object()
+                returncode = None
+
+            proc = Process()
+
+            async def spawn(*_args, **_kwargs):
+                spawn_tasks.append(asyncio.current_task())
+                spawn_started.set()
+                try:
+                    await release_spawn.wait()
+                except asyncio.CancelledError:
+                    spawn_cancelled.set()
+                    raise
+                if spawn_fails:
+                    raise OSError("synthetic late spawn failure")
+                return proc
+
+            async def drain(_stream, _buffer) -> None:
+                stderr_tasks.append(asyncio.current_task())
+                stderr_started.set()
+                try:
+                    await release_cleanup.wait()
+                finally:
+                    stderr_finished.set()
+
+            async def terminate(_proc) -> None:
+                assert _proc is proc
+                await stderr_started.wait()
+                cleanup_started.set()
+                await release_cleanup.wait()
+                proc.returncode = -9
+
+            with (
+                patch.object(codex_command.asyncio, "create_subprocess_exec", spawn),
+                patch.object(codex_command, "_send_stdio_mcp_message", AsyncMock()) as send,
+                patch.object(codex_command, "_drain_stdio_mcp_stderr", drain),
+                patch.object(codex_command, "_terminate_stdio_mcp_process", terminate),
+            ):
+                probe = asyncio.create_task(_list_stdio_mcp_tool_names("synthetic", (), {}))
+                try:
+                    await asyncio.wait_for(spawn_started.wait(), timeout=1.0)
+                    spawn_cancellations = cancellation_count
+                    if second_cancel_phase == "cleanup":
+                        spawn_cancellations -= 1
+                    for index in range(spawn_cancellations):
+                        probe.cancel(f"caller cancellation {index + 1}")
+                        await asyncio.sleep(0)
+                    assert not probe.done(), "cancellation abandoned the pending spawn"
+                    assert not spawn_cancelled.is_set()
+                    release_spawn.set()
+                    if not spawn_fails:
+                        await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+                        if second_cancel_phase == "cleanup":
+                            probe.cancel("caller cancellation 2")
+                            await asyncio.sleep(0)
+                        assert not probe.done(), "cancelled spawn cleanup was abandoned"
+                        release_cleanup.set()
+                    if cancellation_count:
+                        with pytest.raises(
+                            asyncio.CancelledError, match="caller cancellation 1"
+                        ) as cancelled:
+                            await asyncio.wait_for(probe, timeout=1.0)
+                        if spawn_fails:
+                            assert isinstance(cancelled.value.__cause__, OSError)
+                            assert str(cancelled.value.__cause__) == "synthetic late spawn failure"
+                    else:
+                        with pytest.raises(OSError, match="synthetic late spawn failure"):
+                            await asyncio.wait_for(probe, timeout=1.0)
+                    assert len(spawn_tasks) == 1, "cancellation must not retry another framing"
+                    assert all(task.done() for task in spawn_tasks)
+                    send.assert_not_awaited()
+                    if not spawn_fails:
+                        assert proc.returncode == -9
+                        assert stderr_finished.is_set()
+                        assert all(task.done() for task in stderr_tasks)
+                    else:
+                        assert not cleanup_started.is_set()
+                        assert not stderr_tasks
+                finally:
+                    release_spawn.set()
+                    release_cleanup.set()
+                    await asyncio.gather(probe, *spawn_tasks, *stderr_tasks, return_exceptions=True)
+
+        asyncio.run(exercise())
+
     @pytest.mark.parametrize("cleanup_phase", ["term", "stderr"])
     @pytest.mark.parametrize("probe_outcome", ["success", "error", "cancelled"])
     @pytest.mark.parametrize("cancellation_count", [1, 2])
