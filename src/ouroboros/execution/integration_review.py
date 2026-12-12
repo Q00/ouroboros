@@ -7,9 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-import json
 import os
-import re
 from typing import Any
 
 import anyio
@@ -21,6 +19,7 @@ from ouroboros.execution.integration_ownership import (
     IntegrationReview,
     run_integration_ownership_pass,
 )
+from ouroboros.execution.integration_verdict import parse_integration_verdict
 from ouroboros.orchestrator import adaptive_concurrency, provider_effect_scope
 from ouroboros.orchestrator.coordinator import CoordinatorReview, FileConflict
 from ouroboros.orchestrator.coordinator_quota import consume_published_coordinator_pause
@@ -33,9 +32,6 @@ from ouroboros.orchestrator.parallel_executor_models import (
 
 CoordinatorReviewRunner = Callable[..., Awaitable[CoordinatorReview]]
 AuthorityGuard = Callable[[], None]
-_REQUIRED_REVIEW_FIELDS = frozenset(
-    {"review_summary", "fixes_applied", "warnings_for_next_level", "conflicts_resolved"}
-)
 
 
 async def run_parallel_integration_ownership_pass(
@@ -299,39 +295,6 @@ def _normalize_provider_failure(review: CoordinatorReview) -> CoordinatorReview:
     return review
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate review field")
-    return fields
-
-
-def _structured_review_verdict(review: CoordinatorReview) -> Mapping[str, object] | None:
-    """Require a single, explicit integration decision in the coordinator artifact."""
-    if len(review.final_output) > 256_000:
-        return None
-    response = review.final_output.strip()
-    fenced = re.fullmatch(r"```json\s*\n(.*?)\n```", response, re.DOTALL)
-    try:
-        value = json.loads(
-            fenced.group(1) if fenced else response, object_pairs_hook=_unique_fields
-        )
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(value, dict) or not _REQUIRED_REVIEW_FIELDS.issubset(value):
-        return None
-    if type(value.get("integration_passed")) is not bool:
-        return None
-    if type(value["review_summary"]) is not str or not value["review_summary"].strip():
-        return None
-    if any(
-        type(value[field]) is not list or any(type(item) is not str for item in value[field])
-        for field in ("fixes_applied", "warnings_for_next_level", "conflicts_resolved")
-    ):
-        return None
-    return value
-
-
 async def resettle_after_integration_repair(
     executor: Any,
     *,
@@ -445,17 +408,21 @@ async def review_integration_contract(
             error=review.review_summary,
             recoverable_quota_pause=review.recoverable_quota_pause,
         )
-    verdict = _structured_review_verdict(review)
+    # Fresh coordinator results carry the decoded artifact. Replays carry only
+    # the durable raw output, so validate that output with the same decoder.
+    verdict = review.integration_verdict
+    if verdict is None or verdict.output != review.final_output:
+        verdict = parse_integration_verdict(review.final_output)
     if verdict is None:
         return IntegrationReview(
             status=IntegrationOwnershipStatus.FAILED,
             error="Coordinator review failed: unusable review output",
             recoverable_quota_pause=review.recoverable_quota_pause,
         )
-    if verdict["integration_passed"] is not True:
+    if not verdict.passed:
         return IntegrationReview(
             status=IntegrationOwnershipStatus.FAILED,
-            error=f"Coordinator review failed: integration verdict rejected: {verdict['review_summary']}",
+            error=f"Coordinator review failed: integration verdict rejected: {verdict.summary}",
             issues=tuple(review.warnings_for_next_level),
             repairs=tuple(review.fixes_applied),
             recoverable_quota_pause=review.recoverable_quota_pause,

@@ -34,6 +34,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from ouroboros.evolution.provider_usage import tracked_agent_task
+from ouroboros.execution.integration_verdict import IntegrationVerdict, parse_integration_verdict
 from ouroboros.observability.logging import get_logger
 from ouroboros.orchestrator.adapter import DEFAULT_TOOLS, RuntimeHandle
 from ouroboros.orchestrator.capabilities import build_capability_graph
@@ -357,6 +358,8 @@ class CoordinatorReview:
     final_output: str = ""
     recoverable_quota_pause: UsageLimitPauseConsequence | None = None
     messages: tuple[AgentMessage, ...] = field(default_factory=tuple)
+    # Derived in memory only. The completed event persists the original artifact.
+    integration_verdict: IntegrationVerdict | None = field(default=None, compare=False, repr=False)
 
     def with_recoverable_quota_state(
         self,
@@ -1034,9 +1037,44 @@ class LevelCoordinator:
 
         duration = (datetime.now(UTC) - start_time).total_seconds()
 
-        # Parse structured response from Claude
-        review = replace(
-            _parse_review_response(
+        if integration_context:
+            verdict = parse_integration_verdict(final_text)
+            resolved = set(verdict.resolved) if verdict else set()
+            review = CoordinatorReview(
+                level_number=level_number,
+                conflicts_detected=tuple(
+                    replace(
+                        conflict, resolved=True, resolution_description="Resolved by Coordinator"
+                    )
+                    if conflict.file_path in resolved
+                    else conflict
+                    for conflict in conflicts
+                ),
+                review_summary=(
+                    verdict.summary[:_MAX_COORDINATOR_SUMMARY_CHARS]
+                    if verdict
+                    else "Coordinator review failed: unusable review output"
+                ),
+                fixes_applied=tuple(
+                    item[:_MAX_COORDINATOR_ITEM_CHARS]
+                    for item in verdict.fixes[:_MAX_COORDINATOR_STRING_ITEMS]
+                )
+                if verdict
+                else (),
+                warnings_for_next_level=tuple(
+                    item[:_MAX_COORDINATOR_ITEM_CHARS]
+                    for item in verdict.warnings[:_MAX_COORDINATOR_STRING_ITEMS]
+                )
+                if verdict
+                else (),
+                duration_seconds=duration,
+                session_id=session_id,
+                session_scope_id=runtime_scope.aggregate_id,
+                session_state_path=runtime_scope.state_path,
+                integration_verdict=verdict,
+            )
+        else:
+            review = _parse_review_response(
                 final_text,
                 conflicts,
                 level_number,
@@ -1044,10 +1082,8 @@ class LevelCoordinator:
                 session_id,
                 session_scope_id=runtime_scope.aggregate_id,
                 session_state_path=runtime_scope.state_path,
-            ),
-            final_output=final_text,
-            messages=tuple(messages),
-        )
+            )
+        review = replace(review, final_output=final_text, messages=tuple(messages))
 
         log.info(
             "coordinator.review.completed",

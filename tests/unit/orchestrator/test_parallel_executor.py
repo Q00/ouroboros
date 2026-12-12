@@ -16452,9 +16452,9 @@ class TestParallelACExecutor:
         integration_review = CoordinatorReview(
             level_number=2,
             conflicts_detected=(FileConflict(file_path="(assembled product)", ac_indices=(0, 1)),),
-            review_summary="Integration review completed",
+            review_summary="Verified /users/{id}",
             final_output=(
-                '{"integration_passed":true,"review_summary":"Integration review completed",'
+                '{"integration_passed":true,"review_summary":"Verified /users/{id}",'
                 '"fixes_applied":[],"warnings_for_next_level":[],'
                 '"conflicts_resolved":[]}'
             ),

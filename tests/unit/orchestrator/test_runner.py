@@ -924,7 +924,9 @@ class TestOrchestratorRunner:
         assert routed[0].data["effort_mode"] == "advised"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("verdict", ["cohesive", "missing_field", "malformed", "rejected"])
+    @pytest.mark.parametrize(
+        "verdict", ["cohesive", "braces", "fenced_braces", "missing_field", "malformed", "rejected"]
+    )
     async def test_execute_seed_success(
         self,
         runner: OrchestratorRunner,
@@ -956,6 +958,13 @@ class TestOrchestratorRunner:
                         '"conflicts_resolved":[]}'
                     ),
                 }
+                route = (
+                    '{"integration_passed":true,"review_summary":"Verified /users/{id}",'
+                    '"fixes_applied":["Wired {id}"],"warnings_for_next_level":["Keep {id}"],'
+                    '"conflicts_resolved":[]}'
+                )
+                reviews["braces"] = route
+                reviews["fenced_braces"] = f"```json\n{route}\n```"
                 yield AgentMessage(
                     type="result", content=reviews[verdict], data={"subtype": "success"}
                 )
@@ -998,8 +1007,20 @@ class TestOrchestratorRunner:
         assert len(integration_prompts) == 1
         assert sample_seed.goal in integration_prompts[0]
         assert all(item in integration_prompts[0] for item in sample_seed.constraints)
-        assert result.value.success is (verdict == "cohesive"), repr(result.value)
-        if verdict == "cohesive":
+        accepted = verdict in {"cohesive", "braces", "fenced_braces"}
+        assert result.value.success is accepted, repr(result.value)
+        if verdict in {"braces", "fenced_braces"}:
+            failed.assert_not_awaited()
+            assert "Integration review: repaired" in result.value.final_message
+            (event,) = [
+                call.args[0]
+                for call in mock_event_store.append.await_args_list
+                if call.args[0].type == "execution.coordinator.completed"
+            ]
+            assert event.data["review_summary"] == "Verified /users/{id}"
+            assert event.data["fixes_applied"] == ["Wired {id}"]
+            assert event.data["warnings_for_next_level"] == ["Keep {id}"]
+        elif verdict == "cohesive":
             failed.assert_not_awaited()
             assert "Integration review: cohesive" in result.value.final_message
         else:
