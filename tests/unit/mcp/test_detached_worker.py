@@ -31,12 +31,17 @@ import queue
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from ouroboros.core.types import Result
 from ouroboros.mcp import detached_worker
-from ouroboros.mcp.detached_jobs import status_path_for
+from ouroboros.mcp.detached_jobs import decode_tool_error_rejection, status_path_for
+from ouroboros.mcp.errors import MCPToolError
+from ouroboros.mcp.job_manager import JobManager
 
 
 def test_load_request_rejects_symlink_without_reading_target(tmp_path: Path) -> None:
@@ -105,6 +110,52 @@ async def test_malformed_request_artifacts_are_removed(tmp_path: Path) -> None:
     assert await detached_worker.run_worker(request_path) == 1
     assert not request_path.exists()
     assert not status_path_for(request_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_preacceptance_rejection_receipt_survives_worker_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent can read a typed rejection after the worker has returned."""
+    request_path = tmp_path / "request.json"
+    request_path.write_text(
+        json.dumps(
+            {
+                "job_id": "job_rejected",
+                "tool_name": "ouroboros_start_evolve_step",
+                "arguments": {},
+                "database_url": f"sqlite+aiosqlite:///{tmp_path / 'events.db'}",
+                "cwd": str(tmp_path),
+                "launch_token": "a" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rejection = MCPToolError("Invalid seed", tool_name="ouroboros_evolve_step")
+    manager = MagicMock(spec=JobManager)
+    manager.get_snapshot = AsyncMock(side_effect=ValueError("not accepted"))
+    server = SimpleNamespace(
+        job_manager=manager,
+        _tool_handlers={
+            "ouroboros_start_evolve_step": SimpleNamespace(
+                handle=AsyncMock(return_value=Result.err(rejection))
+            )
+        },
+        shutdown=AsyncMock(),
+    )
+    monkeypatch.setattr(detached_worker, "create_ouroboros_server", lambda **_: server)
+    monkeypatch.chdir(tmp_path)
+
+    assert await detached_worker.run_worker(request_path) == 1
+
+    assert not request_path.exists()
+    status = json.loads(status_path_for(request_path).read_text(encoding="utf-8"))
+    assert status["state"] == "rejected"
+    assert status["job_id"] == "job_rejected"
+    assert status["launch_token"] == "a" * 64
+    assert decode_tool_error_rejection(status["rejection"]).message == rejection.message
+    manager.abandon_reserved_job_id.assert_called_once_with("job_rejected")
+    server.shutdown.assert_awaited_once()
 
 
 def _make_recording_handler(sink: queue.Queue[bytes]) -> type[http.server.BaseHTTPRequestHandler]:

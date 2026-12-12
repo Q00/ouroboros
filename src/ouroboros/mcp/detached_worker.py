@@ -255,6 +255,9 @@ async def run_worker(request_path: Path) -> int:
                                 else {}
                             ),
                         )
+                        # The accepting process owns this pre-acceptance receipt
+                        # until it observes the rejection and removes artifacts.
+                        cleanup_artifacts = False
                         return 1
                 await _compensate_unaccepted_start_failure(
                     manager,
