@@ -1,6 +1,6 @@
 """MCP envelope inspection shared by the VM transport parser."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -37,7 +37,9 @@ def _stable_envelope(raw: Any) -> Any:
     """Materialize one-shot content so payload and error checks see the same items."""
     mapped = _mapping(raw)
     content = mapped.get("content") if mapped else getattr(raw, "content", None)
-    if not isinstance(content, Iterator):
+    if not isinstance(content, Iterable) or isinstance(content, (str, bytes, Mapping)):
+        return raw
+    if type(content) in (list, tuple):
         return raw
     if mapped:
         return {**mapped, "content": tuple(content)}

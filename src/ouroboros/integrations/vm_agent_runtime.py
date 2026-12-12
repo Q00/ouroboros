@@ -1577,6 +1577,13 @@ def _payload(value: Any, *, normalized: bool = False) -> dict[str, Any]:
         payload.update(meta)
     if isinstance(structured, Mapping):
         payload.update(structured)
+    # Negative error flags alone do not replace a text result.
+    if (
+        normalized
+        and payload.keys() <= {"isError", "is_error"}
+        and all(flag is False for flag in payload.values())
+    ):
+        payload.clear()
     if not payload:
         content_texts = _text_content_items(mapping.get("content"))
         for text in content_texts:

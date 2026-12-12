@@ -220,3 +220,65 @@ async def test_structured_aliases_cannot_hide_each_others_errors(
     )
     receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
     assert receipt.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_single_cursor_iterable_cannot_hide_prior_error(tmp_path: Path) -> None:
+    from ouroboros.mcp.types import ContentType, MCPContentItem, MCPToolResult
+
+    class SingleCursor:
+        def __init__(self) -> None:
+            self.cursor = iter(
+                [
+                    MCPContentItem(type=ContentType.TEXT, text='{"isError":true}'),
+                    MCPContentItem(type=ContentType.TEXT, text='{"isError":false,"stdout":"ok"}'),
+                ]
+            )
+
+        def __iter__(self):
+            return self.cursor
+
+    async def fake(_name: str, _arguments: dict[str, Any]) -> Any:
+        return MCPToolResult(content=SingleCursor())  # type: ignore[arg-type]
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(fake), workspace=VMWorkspaceMapper(tmp_path, "/workspace")
+    )
+    receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
+    assert receipt.status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["isError", "is_error"])
+@pytest.mark.parametrize("text", ["ok", '{"status":"completed","stdout":"ok"}'])
+async def test_flag_only_metadata_preserves_text(tmp_path: Path, flag: str, text: str) -> None:
+    from ouroboros.mcp.types import ContentType, MCPContentItem, MCPToolResult
+
+    async def fake(_name: str, _arguments: dict[str, Any]) -> Any:
+        return MCPToolResult(
+            content=(MCPContentItem(type=ContentType.TEXT, text=text),), meta={flag: False}
+        )
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(fake), workspace=VMWorkspaceMapper(tmp_path, "/workspace")
+    )
+    receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
+    assert receipt.status == "completed"
+    assert receipt.stdout == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["isError", "is_error"])
+async def test_true_metadata_flag_still_fails(tmp_path: Path, flag: str) -> None:
+    from ouroboros.mcp.types import ContentType, MCPContentItem, MCPToolResult
+
+    async def fake(_name: str, _arguments: dict[str, Any]) -> Any:
+        return MCPToolResult(
+            content=(MCPContentItem(type=ContentType.TEXT, text="ok"),), meta={flag: True}
+        )
+
+    runtime = VMPersonalAgentRuntime(
+        MCPVMTransport(fake), workspace=VMWorkspaceMapper(tmp_path, "/workspace")
+    )
+    receipt = await runtime.execute_command("echo test", dispatch_id="d", session_id="s")
+    assert receipt.status == "failed"
