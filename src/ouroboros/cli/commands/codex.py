@@ -1059,7 +1059,26 @@ async def _list_stdio_mcp_tool_names_with_framing(
             if isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
         )
     finally:
+        cleanup = asyncio.create_task(_cleanup_stdio_mcp_process(proc, stderr_task))
+        cancelled: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+        await cleanup
+        if cancelled is not None:
+            raise cancelled
+
+
+async def _cleanup_stdio_mcp_process(
+    proc: asyncio.subprocess.Process, stderr_task: asyncio.Task[None] | None
+) -> None:
+    """Finish owned process and stderr cleanup before propagating cancellation."""
+    try:
         await _terminate_stdio_mcp_process(proc)
+    finally:
         if stderr_task is not None:
             try:
                 await asyncio.wait_for(stderr_task, timeout=0.2)
