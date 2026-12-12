@@ -53,6 +53,13 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
+_CLAUDE_SDK_NOT_INSTALLED_MESSAGE = (
+    "Claude Agent SDK is not installed for the 'claude' runtime. "
+    "Install the claude extra of ouroboros-ai (claude-agent-sdk) in an "
+    "MCP 1.x environment separate from the MCP 2 server. For the native worker, "
+    "use --runtime claude-cli with the Claude Code CLI installed."
+)
+
 
 # =============================================================================
 # Tool Detail Extraction
@@ -1208,11 +1215,7 @@ class ClaudeAgentAdapter:
         actionable configuration error instead.
         """
         if importlib.util.find_spec("claude_agent_sdk") is None:
-            return (
-                "Claude Agent SDK is not installed for the 'claude' runtime. "
-                "Install it (pip install claude-agent-sdk, or the ouroboros-ai[claude] "
-                "extra) or use the dependency-free CLI worker: --runtime claude-cli."
-            )
+            return _CLAUDE_SDK_NOT_INSTALLED_MESSAGE
         return None
 
     # -- AgentRuntime protocol properties ----------------------------------
@@ -1589,7 +1592,7 @@ class ClaudeAgentAdapter:
             )
             yield AgentMessage(
                 type="result",
-                content="Claude Agent SDK is not installed. Run: pip install claude-agent-sdk",
+                content=_CLAUDE_SDK_NOT_INSTALLED_MESSAGE,
                 data={"subtype": "error"},
             )
             return

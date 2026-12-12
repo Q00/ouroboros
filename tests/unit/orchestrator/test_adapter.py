@@ -1118,13 +1118,18 @@ class TestClaudeAgentAdapter:
         """Test handling when SDK is not installed."""
         adapter = ClaudeAgentAdapter(api_key="test")
 
-        with patch.dict("sys.modules", {"claude_agent_sdk": None}):
+        with (
+            patch.dict("sys.modules", {"claude_agent_sdk": None}),
+            patch("ouroboros.orchestrator.adapter.importlib.util.find_spec", return_value=None),
+        ):
             messages = [msg async for msg in adapter.execute_task("test prompt")]
+            reason = adapter.preflight()
 
         assert len(messages) == 1
+        assert reason is not None
         assert messages[0] == AgentMessage(
             type="result",
-            content="Claude Agent SDK is not installed. Run: pip install claude-agent-sdk",
+            content=reason,
             data={"subtype": "error"},
         )
 

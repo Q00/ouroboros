@@ -8,8 +8,12 @@ same configuration fact. ``preflight_agent_runtime`` asks the runtime up front.
 
 from __future__ import annotations
 
+from io import StringIO
 from unittest.mock import patch
 
+from rich.console import Console
+
+from ouroboros.cli.formatters import panels
 from ouroboros.core.retry import NON_TRANSIENT_OVERRIDE_PATTERNS, is_transient_error
 from ouroboros.orchestrator.adapter import ClaudeAgentAdapter
 from ouroboros.orchestrator.runtime_factory import preflight_agent_runtime
@@ -23,8 +27,31 @@ class TestClaudeAdapterPreflight:
             assert preflight_agent_runtime(adapter) == reason
 
         assert reason is not None
+        assert reason.startswith("Claude Agent SDK is not installed")
         assert "claude-agent-sdk" in reason
+        assert "claude extra of ouroboros-ai" in reason
+        assert "MCP 1.x environment" in reason
+        assert "separate from" in reason
+        assert "MCP 2 server" in reason
         assert "--runtime claude-cli" in reason
+        assert "Claude Code CLI installed" in reason
+        assert "pip install claude-agent-sdk" not in reason
+        assert is_transient_error(reason) is False
+
+    def test_missing_sdk_remedies_survive_cli_error_panel_rendering(self) -> None:
+        adapter = ClaudeAgentAdapter(cwd="/tmp/project")
+        with patch("ouroboros.orchestrator.adapter.importlib.util.find_spec", return_value=None):
+            reason = adapter.preflight()
+        assert reason is not None
+
+        output = StringIO()
+        with patch.object(panels, "console", Console(file=output, width=400, color_system=None)):
+            panels.print_error(f"Runtime 'claude' cannot execute: {reason}")
+
+        rendered = output.getvalue()
+        assert "claude extra of ouroboros-ai (claude-agent-sdk)" in rendered
+        assert "MCP 1.x environment separate from the MCP 2 server" in rendered
+        assert "--runtime claude-cli with the Claude Code CLI installed" in rendered
 
     def test_installed_sdk_passes_preflight(self) -> None:
         adapter = ClaudeAgentAdapter(cwd="/tmp/project")
