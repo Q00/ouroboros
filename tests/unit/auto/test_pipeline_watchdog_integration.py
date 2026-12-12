@@ -385,6 +385,89 @@ async def test_pipeline_blocks_when_prior_watchdog_cancel_event_exists(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale_phase", [AutoPhase.CREATED, AutoPhase.FAILED])
+async def test_pipeline_reused_watchdog_blocks_pre_cancellation_state_copy(
+    tmp_path, monkeypatch, stale_phase: AutoPhase
+) -> None:
+    """A stale state copy must not bypass cancellation on the same watchdog."""
+    calls: list[str] = []
+
+    async def start(goal: str, cwd: str) -> InterviewTurn:  # noqa: ARG001
+        calls.append("start")
+        return InterviewTurn("done", "interview_repeated_watchdog", seed_ready=True, completed=True)
+
+    async def answer(session_id: str, text: str) -> InterviewTurn:  # noqa: ARG001
+        calls.append("answer")
+        return InterviewTurn("done", session_id, seed_ready=True, completed=True)
+
+    async def generate_seed(_session_id: str) -> Seed:
+        calls.append("generate_seed")
+        return _seed()
+
+    state = AutoPipelineState(goal="Build a CLI", cwd=str(tmp_path))
+    ledger = SeedDraftLedger.from_goal(state.goal)
+    _fill_ready(ledger)
+    state.ledger = ledger.to_dict()
+    before_cancellation = state.to_dict()
+    started = datetime.fromisoformat(state.created_at)
+    appender = _CapturingAppender()
+    watchdog = Watchdog(
+        controls=RuntimeControls(session_wall_clock_seconds=60),
+        event_appender=appender,
+        now=lambda: started + timedelta(seconds=120),
+    )
+    pipeline = AutoPipeline(
+        AutoInterviewDriver(
+            FunctionInterviewBackend(start, answer),
+            store=AutoStore(tmp_path),
+            max_rounds=1,
+        ),
+        generate_seed,
+        store=AutoStore(tmp_path),
+        skip_run=True,
+        watchdog=watchdog,
+    )
+
+    first = await pipeline.run(state)
+    assert first.status == "blocked"
+    assert first.stop_reason_code == WATCHDOG_STOP_REASON_CODE
+    assert calls == []
+    assert len(appender.events) == 1
+
+    # Model a stale persisted snapshot, not the mutated BLOCKED state.
+    stored = AutoStore(tmp_path).path_for(state.auto_session_id)
+    original = stored.read_bytes()
+    restored = AutoPipelineState.from_dict(before_cancellation)
+    assert restored.auto_session_id == state.auto_session_id
+    restored.phase = stale_phase
+    restored.last_authoring_backend = "stale"
+    snapshot = restored.to_dict()
+
+    async def unexpected_terminal_hook(*args, **kwargs):
+        pytest.fail("a stale observer must not publish a terminal transition")
+
+    monkeypatch.setattr(
+        "ouroboros.auto.pipeline.best_effort_export_trace", unexpected_terminal_hook
+    )
+    monkeypatch.setattr(
+        "ouroboros.auto.pipeline.emit_blocked_session_event", unexpected_terminal_hook
+    )
+    second = await pipeline.run(restored)
+
+    assert (second.status, second.stop_reason_code, calls, len(appender.events)) == (
+        "blocked",
+        WATCHDOG_STOP_REASON_CODE,
+        [],
+        1,
+    )
+    assert second.phase == "blocked"
+    assert second.resume_capability.value == "none"
+    assert stored.read_bytes() == original
+    assert second.last_authoring_backend is None
+    assert restored.to_dict() == snapshot
+
+
+@pytest.mark.asyncio
 async def test_pipeline_with_disabled_watchdog_never_fires(tmp_path) -> None:
     """A watchdog with ``session_wall_clock_seconds=0`` is the opt-out
     knob — the pipeline must run normally even when the wall-clock has
