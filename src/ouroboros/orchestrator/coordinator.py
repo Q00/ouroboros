@@ -1124,7 +1124,12 @@ def _build_review_prompt(
 
     integration_text = ""
     verdict_field = ""
+    output_instruction = "Respond with the JSON block after completing your review and any fixes."
     if integration_context:
+        output_instruction = (
+            "Return exactly one JSON object, either bare or in one fenced block labeled json. "
+            "Do not add prose before or after it, or any additional blocks."
+        )
         verdict_field = '  "integration_passed": false,\n'
         integration_text = f"""
 ## Whole Product Integration Contract
@@ -1164,7 +1169,7 @@ Explain the decision in review_summary.
 }}
 ```
 
-Respond with the JSON block after completing your review and any fixes.
+{output_instruction}
 """
 
 

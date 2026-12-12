@@ -187,6 +187,9 @@ async def test_coordinator_failure_becomes_failed_review(
         "{malformed",
         '{"integration_passed":false,' + _review_output()[1:],
         _review_output() + _review_output(),
+        f"Review completed.\n```json\n{_review_output()}\n```",
+        f"```json\n{_review_output()}\n```\nDone.",
+        f"```json\n{_review_output()}\n```\n" * 2,
     ],
 )
 async def test_unparseable_coordinator_output_fails_closed(
@@ -225,7 +228,17 @@ async def test_unparseable_coordinator_output_fails_closed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "final_output",
+    [
+        _review_output(),
+        f"```json\n{_review_output()}\n```",
+        f"```json\r\n{_review_output()}\r\n```",
+    ],
+    ids=["bare", "fenced", "fenced-crlf"],
+)
 async def test_conflict_free_product_still_receives_assembled_review(
+    final_output: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -233,7 +246,7 @@ async def test_conflict_free_product_still_receives_assembled_review(
 
     async def coordinator_review(**kwargs: object) -> CoordinatorReview:
         seen.append(kwargs["conflicts"])
-        return CoordinatorReview(level_number=2, final_output=f"```json\n{_review_output()}\n```")
+        return CoordinatorReview(level_number=2, final_output=final_output)
 
     async def observe(*_args: object, **_kwargs: object) -> None:
         return None

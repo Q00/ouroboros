@@ -854,6 +854,7 @@ class TestBuildReviewPrompt:
         prompt = _build_review_prompt(conflicts, level_ctx, 1)
 
         assert "integration_passed" not in prompt
+        assert "Respond with the JSON block after completing your review and any fixes." in prompt
         assert "Level 1" in prompt
         assert "src/app.py" in prompt
         assert "AC 1" in prompt
@@ -1016,6 +1017,9 @@ class TestRunReview:
 
         assert len(runtime.calls) == 1
         prompt = str(runtime.calls[0]["prompt"])
+        assert "exactly one JSON object" in prompt
+        assert "one fenced block labeled json" in prompt
+        assert "Do not add prose before or after it, or any additional blocks." in prompt
         block = prompt.split("## Whole Product Integration Contract\n", 1)[1].split(
             "\n\n## Integration Review", 1
         )[0]
