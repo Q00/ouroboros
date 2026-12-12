@@ -38,9 +38,9 @@ class IntegrationContract:
     expected_experience: tuple[str, ...]
 
     def to_prompt_text(self) -> str:
-        """Render the complete bounded contract for the integration reviewer."""
+        """Give every populated section a share of the bounded review prompt."""
 
-        sections = [f"Goal\n{self.goal}"]
+        sections: list[tuple[str, tuple[str, ...]]] = [("Goal", (self.goal,))]
         for title, values in (
             ("Constraints", self.constraints),
             ("Acceptance criteria", self.acceptance_criteria),
@@ -49,8 +49,45 @@ class IntegrationContract:
             ("Expected experience", self.expected_experience),
         ):
             if values:
-                sections.append(f"{title}\n" + "\n".join(f"- {value}" for value in values))
-        return _truncate("\n\n".join(sections), _MAX_CONTRACT_CHARS)
+                sections.append((title, tuple(f"- {value}" for value in values)))
+
+        sizes = [len(title) + sum(len(line) + 1 for line in lines) for title, lines in sections]
+        limits = _share_budget(sizes, _MAX_CONTRACT_CHARS - 2 * (len(sections) - 1))
+        return "\n\n".join(
+            _render_section(title, lines, limit)
+            for (title, lines), limit in zip(sections, limits, strict=True)
+        )
+
+
+def _share_budget(sizes: list[int], remaining: int) -> list[int]:
+    """Reserve space for every entry, redistributing unused space from short entries."""
+    limits = sizes.copy()
+    pending = len(sizes)
+    for index in sorted(range(pending), key=sizes.__getitem__):
+        limits[index] = min(sizes[index], remaining // pending)
+        remaining -= limits[index]
+        pending -= 1
+    return limits
+
+
+def _render_section(title: str, lines: tuple[str, ...], limit: int) -> str:
+    if len(title) + sum(len(line) + 1 for line in lines) <= limit:
+        return "\n".join((title, *lines))
+
+    marker = "[section truncated]"
+    available = limit - len(title) - len(marker) - 1
+    # If even short previews cannot fit, keep both ends in their original order.
+    # Each preview includes its bullet and needs one additional newline.
+    min_preview = 16
+    marker_index = len(lines)
+    if sum(min(len(line), min_preview) + 1 for line in lines) > available:
+        keep = available // (min_preview + 1)
+        marker_index = (keep + 1) // 2
+        lines = lines[:marker_index] + lines[-(keep // 2) :]
+    limits = _share_budget([len(line) for line in lines], available - len(lines))
+    clipped = [_truncate(line, n) for line, n in zip(lines, limits, strict=True)]
+    clipped.insert(marker_index, marker)
+    return "\n".join((title, *clipped))
 
 
 @dataclass(frozen=True, slots=True)

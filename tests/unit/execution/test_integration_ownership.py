@@ -8,6 +8,7 @@ import pytest
 
 from ouroboros.core.seed import Seed, SourcedScope
 from ouroboros.execution.integration_ownership import (
+    IntegrationContract,
     IntegrationOwnershipStatus,
     IntegrationReview,
     build_integration_contract,
@@ -143,3 +144,68 @@ def test_contract_uses_canonical_sourced_criterion_fallback() -> None:
     contract = build_integration_contract(seed)
 
     assert contract.acceptance_criteria == ("Resolve the request as stated in the goal.",)
+
+
+def test_short_contract_keeps_original_format() -> None:
+    contract = build_integration_contract(_seed())
+
+    assert contract.to_prompt_text() == (
+        "Goal\nBuild a cohesive application\n\n"
+        "Acceptance criteria\n- The shell works\n- The controls work"
+    )
+
+
+@pytest.mark.parametrize("crowd_all_sections", [False, True])
+def test_long_contract_preserves_later_sections(crowd_all_sections: bool) -> None:
+    long_items = ("가" * 4_000,) * 8
+    extra = long_items if crowd_all_sections else ()
+    contract = IntegrationContract(
+        goal="Review the assembly",
+        constraints=("Offline only", *long_items, "Keep my data"),
+        acceptance_criteria=("Works without a network", *extra),
+        assumptions=("Desktop", *extra),
+        requester_answers=("OS: Linux", *extra),
+        expected_experience=("Instant startup", *extra),
+    )
+
+    prompt = contract.to_prompt_text()
+
+    assert len(prompt) == 32_000
+    assert "- Keep my data" in prompt
+    assert prompt.count("[section truncated]") == (5 if crowd_all_sections else 1)
+    for field in (
+        "Goal\nReview the assembly",
+        "Constraints\n- Offline only",
+        "Acceptance criteria\n- Works without a network",
+        "Assumptions\n- Desktop",
+        "Requester answers\n- OS: Linux",
+        "Expected experience\n- Instant startup",
+    ):
+        assert field in prompt
+
+
+@pytest.mark.parametrize("length", [31_999, 32_000, 32_001])
+def test_contract_budget_counts_headings_and_separators(length: int) -> None:
+    prefix = "Goal\nG\n\nConstraints\n" + ("- " + "가" * 4_000 + "\n") * 7 + "- "
+    last = "끝" * (length - len(prefix))
+    contract = IntegrationContract("G", ("가" * 4_000,) * 7 + (last,), (), (), (), ())
+
+    prompt = contract.to_prompt_text()
+
+    assert len(prompt) == min(length, 32_000)
+    if length <= 32_000:
+        assert prompt == prefix + last
+    else:
+        assert "[section truncated]" in prompt
+        assert "끝" in prompt
+
+
+def test_oversubscribed_section_marks_omission_between_first_and_last_items() -> None:
+    items = ("FIRST",) + ("중간 제약" * 10,) * 5_000 + ("LAST",)
+    contract = IntegrationContract("G", items, ("Check the result",), (), (), ())
+
+    prompt = contract.to_prompt_text()
+
+    assert len(prompt) <= 32_000
+    assert prompt.index("- FIRST") < prompt.index("[section truncated]") < prompt.index("- LAST")
+    assert prompt.endswith("Acceptance criteria\n- Check the result")

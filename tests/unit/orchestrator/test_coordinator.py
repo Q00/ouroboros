@@ -971,6 +971,60 @@ class TestRunReview:
     """Tests for LevelCoordinator.run_review()."""
 
     @pytest.mark.asyncio
+    async def test_long_seed_keeps_all_sections_in_runtime_prompt(self) -> None:
+        from ouroboros.core.seed import Seed
+        from ouroboros.execution.integration_ownership import build_integration_contract
+
+        scope = {
+            "goal": "Review the assembly",
+            "constraints": ["가" * 4_001] * 8 + ["Keep local edits"],
+            "acceptance_criteria": ["The controls work", "The shell works"],
+            "assumptions": ["Desktop only"],
+            "expected_experience": ["Instant startup"],
+        }
+        seed = Seed.from_dict(
+            {
+                "goal": scope["goal"],
+                "constraints": scope["constraints"],
+                "acceptance_criteria": scope["acceptance_criteria"],
+                "sourced_scope": scope,
+                "requester_answers": [{"question": "OS?", "answer": "Linux"}],
+                "ontology_schema": {"name": "App", "description": "Test"},
+                "metadata": {"ambiguity_score": 0.1},
+            }
+        )
+        contract = build_integration_contract(seed)
+        assert contract.constraints[0] == "가" * 3_997 + "..."
+        runtime = _StubCoordinatorRuntime(
+            (
+                AgentMessage(
+                    type="result",
+                    content='{"review_summary":"OK","fixes_applied":[],"warnings_for_next_level":[],"conflicts_resolved":[]}',
+                    data={"subtype": "success"},
+                ),
+            )
+        )
+        await LevelCoordinator(runtime).run_review(
+            execution_id="exec_long_seed",
+            conflicts=[FileConflict(file_path="(assembled product)", ac_indices=(0, 1))],
+            level_context=LevelContext(level_number=2, completed_acs=()),
+            level_number=2,
+            integration_context=contract.to_prompt_text(),
+        )
+
+        assert len(runtime.calls) == 1
+        prompt = str(runtime.calls[0]["prompt"])
+        block = prompt.split("## Whole Product Integration Contract\n", 1)[1].split(
+            "\n\n## Integration Review", 1
+        )[0]
+        assert len(block) == 32_000
+        assert "- Keep local edits" in block
+        assert "Acceptance criteria\n- The controls work\n- The shell works" in block
+        assert "Assumptions\n- Desktop only" in block
+        assert "Requester answers\n- OS?: Linux" in block
+        assert "Expected experience\n- Instant startup" in block
+
+    @pytest.mark.asyncio
     async def test_review_usage_is_included_in_generation_total(
         self,
         monkeypatch: pytest.MonkeyPatch,
