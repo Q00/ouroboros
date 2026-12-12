@@ -227,7 +227,10 @@ class TestRunCommand:
             await asyncio.wait_for(spawned_event.wait(), timeout=5)
             assert spawned is not None
             child_pid = spawned.pid
-            task.cancel()
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done(), "caller abandoned the pending spawn"
             release_event.set()
 
             with pytest.raises(asyncio.CancelledError):
@@ -243,7 +246,8 @@ class TestRunCommand:
                 with pytest.raises(asyncio.CancelledError):
                     await task
             if spawned is not None and _process_is_running(spawned.pid):
-                os.kill(spawned.pid, signal.SIGKILL)
+                spawned.kill()
+                await asyncio.wait_for(spawned.wait(), timeout=5)
 
     @pytest.mark.asyncio
     async def test_cancellation_during_failed_process_creation_is_preserved(
@@ -411,10 +415,121 @@ class TestRunCommand:
         assert group_kills == ([] if windows else [(StuckProcess.pid, signal.SIGKILL)])
 
     @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+    async def test_repeated_cancellation_during_timeout_cleanup_still_reaps(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Caller cancellation must wait for an already selected timeout's cleanup."""
+        original_create = asyncio.create_subprocess_exec
+        spawned: asyncio.subprocess.Process | None = None
+        original_wait = None
+        reap_started = asyncio.Event()
+        release_reap = asyncio.Event()
+        reaped = asyncio.Event()
+
+        async def track_spawn(*args, **kwargs):
+            nonlocal spawned, original_wait
+            spawned = await original_create(*args, **kwargs)
+            wait = spawned.wait
+            original_wait = wait
+
+            async def delayed_wait() -> int:
+                reap_started.set()
+                await release_reap.wait()
+                code = await wait()
+                reaped.set()
+                return code
+
+            monkeypatch.setattr(spawned, "wait", delayed_wait)
+            return spawned
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", track_spawn)
+        task = asyncio.create_task(
+            run_command((sys.executable, "-c", "import time; time.sleep(60)"), timeout=0)
+        )
+        try:
+            await asyncio.wait_for(reap_started.wait(), timeout=5)
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done(), "caller completed before the child was reaped"
+            release_reap.set()
+            done, _ = await asyncio.wait((task,), timeout=5)
+            assert task in done, "caller did not finish after cleanup was released"
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert reaped.is_set()
+            assert spawned is not None
+            assert spawned.returncode == -signal.SIGKILL
+        finally:
+            release_reap.set()
+            if spawned is not None and original_wait is not None:
+                if spawned.returncode is None:
+                    spawned.kill()
+                await asyncio.wait_for(original_wait(), timeout=5)
+            done, _ = await asyncio.wait((task,), timeout=5)
+            assert task in done
+            if not task.cancelled():
+                task.exception()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_error_does_not_replace_caller_cancellation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep cancellation as the outcome and retain the cleanup failure as its cause."""
+        communicate_started = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cleanup_error = OSError("synthetic cleanup error")
+
+        class FakeProcess:
+            async def communicate(self):
+                communicate_started.set()
+                await asyncio.Event().wait()
+
+        async def create_process(*_args, **_kwargs):
+            return FakeProcess()
+
+        async def fail_cleanup(_process):
+            cleanup_started.set()
+            await release_cleanup.wait()
+            raise cleanup_error
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
+        monkeypatch.setattr(mechanical_module, "_kill_and_reap", fail_cleanup)
+        task = asyncio.create_task(run_command(("test-command",), timeout=60))
+        try:
+            await asyncio.wait_for(communicate_started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release_cleanup.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await asyncio.wait_for(task, timeout=5)
+            assert cancelled.value.__cause__ is cleanup_error
+        finally:
+            release_cleanup.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_failed_command(self) -> None:
         """Run failing command."""
         result = await run_command((sys.executable, "-c", "raise SystemExit(7)"), timeout=5)
         assert result.return_code == 7
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal exit codes")
+    async def test_signalled_command_reports_actual_exit_code(self) -> None:
+        result = await run_command(
+            (sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"),
+            timeout=5,
+        )
+        assert result.return_code == -signal.SIGTERM
+        assert result.timed_out is False
 
     @pytest.mark.asyncio
     async def test_command_not_found(self) -> None:
