@@ -33,9 +33,10 @@ def isolated_worktrees(
     yield repo, root
 
 
+@pytest.mark.parametrize("operation", ["prepare", "restore"])
 @pytest.mark.parametrize("branch_elsewhere", [False, True])
-def test_prepare_preserves_nonempty_unregistered_path(
-    isolated_worktrees: tuple[Path, Path], branch_elsewhere: bool
+def test_recovery_preserves_nonempty_unregistered_path(
+    isolated_worktrees: tuple[Path, Path], branch_elsewhere: bool, operation: str
 ) -> None:
     repo, root = isolated_worktrees
     durable_id = "orch_interrupted"
@@ -49,7 +50,12 @@ def test_prepare_preserves_nonempty_unregistered_path(
     workspace = None
     try:
         with pytest.raises(worktree.WorktreeError):
-            workspace = worktree.prepare_task_workspace(repo, durable_id)
+            if operation == "restore":
+                workspace = worktree.restore_task_workspace(
+                    durable_id, None, fallback_source_cwd=repo
+                )
+            else:
+                workspace = worktree.prepare_task_workspace(repo, durable_id)
         assert saved_file.read_bytes() == b"work that is not in Git\x00\xff\n"
         assert not (root / ".locks" / repo.name / f"{durable_id}.json").exists()
         assert not (destination / ".git").exists()
@@ -81,7 +87,8 @@ def test_prepare_recovers_registered_checkout_after_interruption(
     durable_id = "orch_retry"
     original_record = worktree._record_task_provenance
 
-    def interrupt_record(_path: Path) -> None:
+    def interrupt_record(path: Path) -> None:
+        original_record(path)
         raise KeyboardInterrupt("interrupted after checkout creation")
 
     monkeypatch.setattr(worktree, "_record_task_provenance", interrupt_record)
@@ -105,6 +112,8 @@ def test_restore_retains_dirty_work_after_interrupted_owner(
     isolated_worktrees: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, _root = isolated_worktrees
+    (repo / "tracked.txt").write_text("caller tracked edit\n", encoding="utf-8")
+    (repo / "caller-work.bin").write_bytes(b"caller untracked work\x00\xff")
     workspace = worktree.prepare_task_workspace(repo, "orch_resume")
     persisted = worktree.TaskWorkspace.from_progress_dict(workspace.to_progress_dict())
     assert persisted is not None
@@ -124,4 +133,6 @@ def test_restore_retains_dirty_work_after_interrupted_owner(
     assert (destination / "tracked.txt").read_text(encoding="utf-8") == "unfinished tracked edit\n"
     assert (destination / "user-work.txt").read_bytes() == b"unfinished untracked work\x00\xff"
     assert _git(repo, "status", "--porcelain") == source_status
+    assert (repo / "tracked.txt").read_text(encoding="utf-8") == "caller tracked edit\n"
+    assert (repo / "caller-work.bin").read_bytes() == b"caller untracked work\x00\xff"
     assert worktree.cleanup_task_workspace(restored, policy="prune-merged") is False
