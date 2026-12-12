@@ -27,6 +27,7 @@ from typing import Any, Protocol
 import unicodedata
 
 from ouroboros.core.file_lock import file_lock
+from ouroboros.integrations import _receipt_locks
 from ouroboros.integrations._keyed_locks import KeyedAsyncLockPool
 
 
@@ -596,7 +597,7 @@ class MemoryVMReceiptStore:
         return matches[0] if matches else None
 
 
-class JsonVMReceiptStore:
+class JsonVMReceiptStore(_receipt_locks.CooperativeReceiptStore):
     """Atomic JSON receipt store that survives host process restarts."""
 
     def __init__(self, directory: str | Path) -> None:
@@ -614,11 +615,12 @@ class JsonVMReceiptStore:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return self.directory / f"{digest}.json"
 
-    def execution_lock(self, key: str) -> AbstractContextManager[None]:
+    def execution_lock(self, key: str, *, blocking: bool = True) -> AbstractContextManager[None]:
         """Return a cross-process lock for one remote resume operation."""
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return file_lock(
             self.directory / f"{digest}.resume",
+            blocking=blocking,
             stable_parent_authority=True,
         )
 
@@ -637,9 +639,11 @@ class JsonVMReceiptStore:
     def put(self, receipt: VMExecutionReceipt) -> None:
         self.put_monotonic(receipt)
 
-    def put_monotonic(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
+    def put_monotonic(
+        self, receipt: VMExecutionReceipt, *, blocking: bool = True
+    ) -> VMExecutionReceipt:
         path = self._path(receipt.idempotency_key)
-        with file_lock(path, stable_parent_authority=True):
+        with file_lock(path, blocking=blocking, stable_parent_authority=True):
             existing = self.get(receipt.idempotency_key)
             if existing is not None and existing.is_terminal:
                 return existing
@@ -663,10 +667,12 @@ class JsonVMReceiptStore:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def put_if_absent(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
+    def put_if_absent(
+        self, receipt: VMExecutionReceipt, *, blocking: bool = True
+    ) -> VMExecutionReceipt | None:
         """Create a receipt without allowing concurrent runtimes to overwrite a claim."""
         path = self._path(receipt.idempotency_key)
-        with file_lock(path, stable_parent_authority=True):
+        with file_lock(path, blocking=blocking, stable_parent_authority=True):
             if path.exists():
                 existing = self.get(receipt.idempotency_key)
                 if existing is None:
@@ -1181,9 +1187,8 @@ class VMPersonalAgentRuntime:
                     artifact_paths=request.artifact_paths,
                     started_at=started,
                 )
-                claim = getattr(self.receipt_store, "put_if_absent", None)
-                existing_after_claim = (
-                    claim(running) if callable(claim) else self._put_without_claim(running)
+                existing_after_claim = await _receipt_locks.claim_receipt(
+                    self.receipt_store, running, timeout_error=VMRuntimeError
                 )
                 if existing_after_claim is not None:
                     self._validate_receipt_match(existing_after_claim, transport_request)
@@ -1191,11 +1196,6 @@ class VMPersonalAgentRuntime:
                         return existing_after_claim
                     return await self._resume_or_recover(existing_after_claim, transport_request)
                 return await self._call_and_store(running, transport_request, resume=False)
-
-    def _put_without_claim(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt | None:
-        """Keep compatibility with third-party stores predating atomic claims."""
-        self.receipt_store.put(receipt)
-        return None
 
     @staticmethod
     def _validate_receipt_match(receipt: VMExecutionReceipt, request: VMExecutionRequest) -> None:
@@ -1219,15 +1219,17 @@ class VMPersonalAgentRuntime:
         request: VMExecutionRequest,
     ) -> VMExecutionReceipt:
         async with _RESUME_LOCKS.hold(request.correlation_key):
-            durable_lock = getattr(self.receipt_store, "execution_lock", None)
-            if callable(durable_lock):
-                with durable_lock(request.correlation_key):
-                    current = self.receipt_store.get(request.correlation_key) or receipt
-                    self._validate_receipt_match(current, request)
-                    if current.is_terminal:
-                        return current
-                    return await self._resume_or_recover_unlocked(current, request)
-            return await self._resume_or_recover_unlocked(receipt, request)
+            async with _receipt_locks.execution_lock(
+                self.receipt_store,
+                request.correlation_key,
+                request.timeout_seconds,
+                timeout_error=VMRuntimeError,
+            ):
+                current = self.receipt_store.get(request.correlation_key) or receipt
+                self._validate_receipt_match(current, request)
+                if current.is_terminal:
+                    return current
+                return await self._resume_or_recover_unlocked(current, request)
 
     async def _resume_or_recover_unlocked(
         self,
@@ -1235,13 +1237,13 @@ class VMPersonalAgentRuntime:
         request: VMExecutionRequest,
     ) -> VMExecutionReceipt:
         if receipt.execution_id is None:
-            return self._store_recovery(
+            return await self._store_recovery(
                 receipt,
                 "The VM accepted no resumable execution id; refusing to replay the command.",
             )
         resume = getattr(self.transport, "resume", None)
         if not callable(resume):
-            return self._store_recovery(
+            return await self._store_recovery(
                 receipt,
                 "The VM transport cannot resume the accepted execution id; refusing replay.",
             )
@@ -1283,7 +1285,7 @@ class VMPersonalAgentRuntime:
                 error=str(exc),
                 recovery_required=True,
             )
-            return self._store_receipt(updated)
+            return await self._store_receipt(updated)
         except asyncio.CancelledError:
             updated = replace(
                 receipt,
@@ -1291,7 +1293,7 @@ class VMPersonalAgentRuntime:
                 error="VM execution task was cancelled before completion; refusing replay.",
                 recovery_required=True,
             )
-            self._store_receipt(updated)
+            await self._store_receipt(updated)
             raise
         except ProcessLookupError as exc:
             updated = replace(
@@ -1301,15 +1303,15 @@ class VMPersonalAgentRuntime:
                 error=f"VM subprocess disappeared: {exc}; refusing replay.",
                 recovery_required=True,
             )
-            return self._store_receipt(updated)
+            return await self._store_receipt(updated)
         except (ConnectionError, BrokenPipeError, EOFError) as exc:
             updated = replace(
                 receipt, status="disconnected", error=str(exc), recovery_required=True
             )
-            return self._store_receipt(updated)
+            return await self._store_receipt(updated)
         except Exception as exc:  # transport errors are evidence in the receipt
             updated = replace(receipt, status="failed", error=str(exc), finished_at=_now())
-            return self._store_receipt(updated)
+            return await self._store_receipt(updated)
 
         try:
             updated = await self._receipt_from_response(receipt, request, raw)
@@ -1321,7 +1323,7 @@ class VMPersonalAgentRuntime:
                 recovery_required=False,
                 finished_at=_now(),
             )
-        return self._store_receipt(updated)
+        return await self._store_receipt(updated)
 
     async def _store_timeout(
         self,
@@ -1356,7 +1358,7 @@ class VMPersonalAgentRuntime:
             recovery_required=True,
             finished_at=_now(),
         )
-        return self._store_receipt(updated)
+        return await self._store_receipt(updated)
 
     def _prepare_request(self, request: VMExecutionRequest) -> VMExecutionRequest:
         host_workspace = request.host_workspace or str(self.workspace.host_root)
@@ -1442,20 +1444,15 @@ class VMPersonalAgentRuntime:
             raw=bounded_raw,
         )
 
-    def _store_recovery(self, receipt: VMExecutionReceipt, error: str) -> VMExecutionReceipt:
+    async def _store_recovery(self, receipt: VMExecutionReceipt, error: str) -> VMExecutionReceipt:
         updated = replace(receipt, status="recovery_required", error=error, recovery_required=True)
-        return self._store_receipt(updated)
+        return await self._store_receipt(updated)
 
-    def _store_receipt(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
+    async def _store_receipt(self, receipt: VMExecutionReceipt) -> VMExecutionReceipt:
         """Keep a terminal receipt from being regressed by a stale writer."""
-        put_monotonic = getattr(self.receipt_store, "put_monotonic", None)
-        if callable(put_monotonic):
-            return put_monotonic(receipt)
-        existing = self.receipt_store.get(receipt.idempotency_key)
-        if existing is not None and existing.is_terminal:
-            return existing
-        self.receipt_store.put(receipt)
-        return receipt
+        return await _receipt_locks.store_receipt(
+            self.receipt_store, receipt, timeout_error=VMRuntimeError
+        )
 
 
 async def _await_if_needed(value: Any) -> Any:
