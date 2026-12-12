@@ -1,5 +1,6 @@
 """Unit tests for ouroboros.providers.litellm_adapter module."""
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -254,13 +255,14 @@ class TestLiteLLMAdapterBuildCompletionKwargs:
 
         assert kwargs["response_format"] == {"type": "json_object"}
 
-    def test_wraps_bare_json_schema_response_format(self) -> None:
+    @pytest.mark.parametrize("model", ["gpt-4", "together_ai/deepseek-ai/DeepSeek-R1"])
+    def test_wraps_bare_json_schema_response_format(self, model: str) -> None:
         """A bare json_schema is sent in the name/schema wrapper LiteLLM expects."""
         adapter = LiteLLMAdapter()
         messages = [Message(role=MessageRole.USER, content="Hello")]
         schema = {"type": "object", "properties": {"approved": {"type": "boolean"}}}
         response_format = {"type": "json_schema", "json_schema": schema}
-        config = CompletionConfig(model="gpt-4", response_format=response_format)
+        config = CompletionConfig(model=model, response_format=response_format)
 
         with patch.dict("os.environ", {}, clear=True):
             kwargs = adapter._build_completion_kwargs(messages, config)
@@ -269,6 +271,7 @@ class TestLiteLLMAdapterBuildCompletionKwargs:
             "type": "json_schema",
             "json_schema": {"name": "response", "schema": schema},
         }
+        assert kwargs["messages"] == [message.to_dict() for message in messages]
         # The caller's dict is left as it was.
         assert response_format == {"type": "json_schema", "json_schema": schema}
 
@@ -292,7 +295,13 @@ class TestLiteLLMAdapterBuildCompletionKwargs:
         assert kwargs["response_format"] == response_format
 
     @pytest.mark.parametrize(
-        "model", ["deepseek/deepseek-chat", "openrouter/deepseek/deepseek-chat"]
+        "model",
+        [
+            "deepseek/deepseek-chat",
+            "deepseek/deepseek-reasoner",
+            "openrouter/deepseek/deepseek-chat",
+            "openrouter/deepseek/deepseek-r1",
+        ],
     )
     def test_downgrades_deepseek_json_schema_to_json_object(self, model: str) -> None:
         """DeepSeek accepts JSON mode but rejects the json_schema wire format."""
@@ -310,7 +319,7 @@ class TestLiteLLMAdapterBuildCompletionKwargs:
 
         assert kwargs["response_format"] == {"type": "json_object"}
         assert kwargs["messages"][-1]["role"] == "system"
-        assert schema["type"] in kwargs["messages"][-1]["content"]
+        assert json.loads(kwargs["messages"][-1]["content"].split("Schema: ", 1)[1]) == schema
 
     def test_claude_5_5_json_schema_uses_instruction_not_response_format(self) -> None:
         """The Claude 5.5 instruction path is not affected by the wrapper."""

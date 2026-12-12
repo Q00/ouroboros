@@ -1202,7 +1202,8 @@ class LiteLLMAdapter:
 
         if config.response_format:
             deepseek_json_schema = (
-                "deepseek" in model_lower and config.response_format.get("type") == "json_schema"
+                model_lower.startswith(("deepseek/", "openrouter/deepseek/"))
+                and config.response_format.get("type") == "json_schema"
             )
             if (
                 native_claude
