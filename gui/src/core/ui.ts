@@ -16,17 +16,31 @@ export function toggleSidebar(): void {
 export const paletteOpen = createStore<boolean>(false);
 
 export interface NewChatDraft {
-  goal: string;
-  cwd: string;
+  readonly goal: string;
+  readonly cwd: string | null;
 }
 
-/** Keeps an unsent New Chat draft while the console page changes. */
-export const newChatDraft = createStore<NewChatDraft>({ goal: "", cwd: "" });
+// A null cwd follows the console default until the user edits the folder.
+const emptyNewChatDraft: NewChatDraft = { goal: "", cwd: null };
+export const newChatDraft = createStore(emptyNewChatDraft);
+export const pendingNewChatDrafts = createStore<ReadonlySet<NewChatDraft>>(new Set());
 
-export function rememberNewChatDraft(goal: string, cwd: string): void {
-  newChatDraft.set({ goal, cwd });
+/** Claim this version of the draft until its request settles. */
+export function claimNewChatDraft(submitted: NewChatDraft): boolean {
+  const pending = pendingNewChatDrafts.get();
+  if (pending.has(submitted)) return false;
+  pendingNewChatDrafts.set(new Set([...pending, submitted]));
+  return true;
 }
 
-export function clearNewChatDraft(): void {
-  newChatDraft.set({ goal: "", cwd: "" });
+export function releaseNewChatDraft(submitted: NewChatDraft): void {
+  const pending = new Set(pendingNewChatDrafts.get());
+  if (pending.delete(submitted)) pendingNewChatDrafts.set(pending);
+}
+
+export function clearNewChatDraft(submitted: NewChatDraft): boolean {
+  // A response only owns the draft that went with its request.
+  if (newChatDraft.get() !== submitted) return false;
+  newChatDraft.set(emptyNewChatDraft);
+  return true;
 }

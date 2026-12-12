@@ -31,7 +31,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import type { Key, Translator } from "../i18n";
 import { useT } from "../i18n";
-import { useAction } from "../core/action";
+import { explain, useAction } from "../core/action";
 import { ApiFailure, del, get, post } from "../core/api";
 import { backendName, timeAgo } from "../core/format";
 import { adoptRunningJobs } from "../core/jobs";
@@ -39,8 +39,10 @@ import { askModelHint, listedModels } from "../core/modelChoices";
 import { useShortPath } from "../core/paths";
 import { invalidate, useResource } from "../core/resource";
 import { href, navigate } from "../core/router";
+import { useStore } from "../core/store";
 import { useSnapshotStream } from "../core/stream";
-import { clearNewChatDraft, newChatDraft, rememberNewChatDraft } from "../core/ui";
+import { toast } from "../core/toast";
+import { claimNewChatDraft, clearNewChatDraft, newChatDraft, pendingNewChatDrafts, releaseNewChatDraft } from "../core/ui";
 import type { AutoView, BackendChoice, ChatDefaults, ChatMessage, ChatMode, ChatProject, ChatSession, ChatSessionRow, ChatSessionsView, ChatStatus, FolderProbe, ModelRejection, Readiness, RunTile } from "../core/types";
 import type { Tone } from "../ui/bits";
 import { Chip, CopyButton, Empty, Field, LoadError, LogView, Notice, Skeleton } from "../ui/bits";
@@ -50,6 +52,7 @@ import { Modal } from "../ui/Modal";
 import { Picker } from "../ui/Picker";
 import { Segmented } from "../ui/Segmented";
 import { AutoInterview, AutoLog, AutoStepper, autoActivity, autoEnding } from "./AutoView";
+import { CompletionPassView } from "./CompletionPass";
 import { Progress, RunStatus, activityLabel, phaseLabel, runPreparing } from "./Runs";
 import { EASE_OUT, GLIDE, SETTLE } from "../core/motion";
 
@@ -222,45 +225,60 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
   const { t, tx } = useT();
   const shortPath = useShortPath();
   const ids = useId();
-  const savedDraft = newChatDraft.get();
-  const [goal, setGoal] = useState(savedDraft.goal);
+  const draft = useStore(newChatDraft);
+  const { goal, cwd: draftCwd } = draft;
+  const draftPending = useStore(pendingNewChatDrafts).has(draft);
+  const defaultCwd = defaults?.cwd ?? "";
+  const cwd = draftCwd ?? defaultCwd;
   const [mode, setMode] = useState<ChatMode>("interview");
   // A new project by default: the console's launch folder says nothing about
   // what the user is building, so reading it as the project must be a choice.
   const [project, setProject] = useState<ChatProject>("new");
-  const [cwd, setCwd] = useState(savedDraft.cwd);
   const [backend, setBackend] = useState(FOLLOW);
   const [model, setModel] = useState("");
   const goalRef = useRef<HTMLTextAreaElement>(null);
+  const mounted = useRef(true);
   const probe = useFolderProbe(mode === "ask" ? "" : cwd);
 
   useEffect(() => {
-    if (defaults && !cwd) setCwd(defaults.cwd);
-  }, [defaults, cwd]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   // An agent that cannot serve the new mode falls back to the settings default.
   const pool: BackendChoice[] = (mode === "ask" ? defaults?.llm : defaults?.agents) ?? [];
   useEffect(() => {
     if (backend !== FOLLOW && !pool.some((item) => item.id === backend)) setBackend(FOLLOW);
   }, [backend, pool]);
 
-  const [start, starting] = useAction(
-    async () => {
+  const start = async () => {
+    const submitted = newChatDraft.get();
+    if (!claimNewChatDraft(submitted)) return;
+    const hash = window.location.hash;
+    let navigated = false;
+    const onNavigation = () => { navigated = true; };
+    window.addEventListener("hashchange", onNavigation);
+    try {
       const session = await post<ChatSession>("/api/chat/sessions", {
-        goal,
+        goal: submitted.goal,
         mode,
-        cwd,
+        cwd: submitted.cwd ?? defaultCwd,
         ...(mode === "interview" ? { project } : {}),
         backend: backend === FOLLOW ? "" : backend,
         model: mode === "ask" ? model : "",
       });
-      clearNewChatDraft();
+      const cleared = clearNewChatDraft(submitted);
       invalidate("/api/chat/sessions");
       // Auto runs as a console job: list it in Activity with the others.
       if (mode === "auto") void adoptRunningJobs();
-      navigate("chat", session.id);
-    },
-    { tx, failTitle: t("chat.new.failed") },
-  );
+      if (cleared && mounted.current && !navigated && window.location.hash === hash) navigate("chat", session.id);
+    } catch (failure) {
+      toast({ tone: "fail", title: t("chat.new.failed"), body: explain(failure, tx) });
+    } finally {
+      window.removeEventListener("hashchange", onNavigation);
+      releaseNewChatDraft(submitted);
+    }
+  };
 
   const chosen = pool.find((item) => item.id === backend);
   const labels = chosen?.model_labels ?? {};
@@ -271,6 +289,10 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
   ];
   const modelHint = askModelHint(backend, chosen?.default_model);
   const followed = mode === "ask" ? undefined : defaults?.default_runtime;
+
+  function setGoal(value: string) {
+    newChatDraft.set((current) => ({ ...current, goal: value }));
+  }
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -302,11 +324,7 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
           rows={4}
           value={goal}
           placeholder={t(`chat.new.placeholder.${mode}`)}
-          onChange={(event) => {
-            const value = event.target.value;
-            setGoal(value);
-            rememberNewChatDraft(value, cwd);
-          }}
+          onChange={(event) => setGoal(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && goal.trim()) {
               event.preventDefault();
@@ -316,7 +334,7 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
         />
         <div className="composer-bar">
           <span className="composer-hint">{t("chat.new.shortcut")}</span>
-          <Button type="submit" variant="primary" pending={starting} disabled={!goal.trim()} trailing={<ArrowRight size={15} aria-hidden />}>
+          <Button type="submit" variant="primary" pending={draftPending} disabled={!goal.trim()} trailing={<ArrowRight size={15} aria-hidden />}>
             {t(`chat.new.start.${mode}`)}
           </Button>
         </div>
@@ -329,9 +347,7 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
               type="button"
               className="starter"
               onClick={() => {
-                const value = t(`chat.new.starter.${key}`);
-                setGoal(value);
-                rememberNewChatDraft(value, cwd);
+                setGoal(t(`chat.new.starter.${key}`));
                 goalRef.current?.focus();
               }}
             >
@@ -371,8 +387,7 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
                 autoComplete="off"
                 onChange={(event) => {
                   const value = event.target.value;
-                  setCwd(value);
-                  rememberNewChatDraft(goal, value);
+                  newChatDraft.set((current) => ({ ...current, cwd: value }));
                 }}
               />
             </div>
@@ -442,7 +457,7 @@ function Tile({ tile }: { tile: RunTile }) {
   );
 }
 
-function RunCard({ message }: { message: ChatMessage }) {
+function RunCard({ message, chatId, live }: { message: ChatMessage; chatId: string | null; live: boolean }) {
   const { t } = useT();
   const progress = message.progress;
   const status = message.run_status ?? "running";
@@ -480,6 +495,7 @@ function RunCard({ message }: { message: ChatMessage }) {
               ))}
             </ul>
           ) : null}
+          {progress.completion ? <CompletionPassView pass={progress.completion} chatId={chatId} live={live} /> : null}
         </>
       ) : (
         <p className="run-card-activity">
@@ -741,7 +757,7 @@ function AnswerProvenance({ message, onCorrect }: { message: ChatMessage; onCorr
   );
 }
 
-function MessageView({ message, running, questionNumber, onCorrect, auto, onRetry, retrying }: { message: ChatMessage; running: boolean; questionNumber: number; onCorrect?: (message: ChatMessage) => void; auto?: AutoView | null; onRetry?: () => void; retrying?: boolean }) {
+function MessageView({ message, running, questionNumber, onCorrect, auto, onRetry, retrying, chatId }: { message: ChatMessage; running: boolean; questionNumber: number; onCorrect?: (message: ChatMessage) => void; auto?: AutoView | null; onRetry?: () => void; retrying?: boolean; chatId?: string }) {
   const { t, tx } = useT();
   let body: ReactNode;
   let shape = "left";
@@ -772,7 +788,7 @@ function MessageView({ message, running, questionNumber, onCorrect, auto, onRetr
       body = <SeedCard message={message} />;
       break;
     case "run":
-      body = <RunCard message={message} />;
+      body = <RunCard message={message} chatId={chatId ?? null} live={running} />;
       break;
     case "result":
       body = <ResultCard message={message} />;
@@ -1221,6 +1237,7 @@ function Thread({ id }: { id: string }) {
                 running={status === "running"}
                 questionNumber={questionNumber}
                 auto={auto}
+                chatId={session.id}
                 onRetry={retryable && message === lastMessage ? () => void run("retry_default") : undefined}
                 retrying={busyAction("retry_default")}
                 onCorrect={canType ? (target) => {
