@@ -6,8 +6,6 @@ This audit covers the latest checked-out `main` snapshot available in this workt
 
 The requested surfaces were local and remote execution boundaries, workspace traversal, command/file/network permissions, secret and telemetry handling, installer/update paths, validation, cancellation, retries, persistence, recovery, CLI/console/agent UX, offline/error/restart feedback, and architecture ownership, lifecycle, concurrency, storage consistency, and test boundaries.
 
-The worktree supplied by the execution runtime is on `ooo/auto/cc5ddc15e49a`, while the request names `audit/security-ux-architecture-20261121`. I preserved the supplied branch and did not rename or overwrite it.
-
 ## Findings and dispositions
 
 ### F-001 — No confirmed security contract violation
@@ -28,11 +26,11 @@ The worktree supplied by the execution runtime is on `ooo/auto/cc5ddc15e49a`, wh
 
 **Contract result.** No violation reproduced. **Disposition: no change.**
 
-### F-004 — No confirmed installer, updater, validation, cancellation, retry, or recovery violation
+### F-004 — No further confirmed installer, updater, validation, cancellation, retry, or recovery violation
 
-**Reproduction.** Update tests cover constrained package-manager invocations, preview behavior, plugin version updates, and recovery. Cancellation tests cover linked subprocess termination and persisted cancellation. Retry, recoverable-failure, runner-cancellation, job-drain, and detached-worker tests cover bounded retry and terminal-state behavior. The focused suite passed for cancellation and telemetry, and the complete repository gate below covers all tests.
+**Reproduction.** Update tests cover constrained package-manager invocations, preview behavior, plugin version updates, and recovery. Cancellation tests cover linked subprocess termination and persisted cancellation. Retry, recoverable-failure, runner-cancellation, job-drain, and detached-worker tests cover bounded retry and terminal-state behavior. The focused suite passed for cancellation and telemetry. The full repository gate was not completed, as recorded below.
 
-**Contract result.** No violation reproduced. **Disposition: no change.**
+**Contract result.** No additional violation reproduced in this group; F-006 records the cancellation cleanup defect. **Disposition: no further change.**
 
 ### F-005 — No confirmed CLI, console, agent UX, or architecture contract violation
 
@@ -56,7 +54,6 @@ These observations did not meet the Review Boundary Contract threshold for a pat
 - Installer and self-update supply-chain behavior depends on package-index, shell, and platform state that is unavailable in this isolated run. The repository tests cover command construction and policy controls. Owner: release maintainers.
 - Vendor-agent approval behavior depends on each installed vendor CLI and its local configuration. The repository tests cover Ouroboros’ adapter policy wiring. Owner: provider adapter maintainers.
 - Offline and restart UX can be fully assessed only with an interrupted live process and an actual persisted user database. The repository tests cover recovery and restart state transitions. Owner: orchestration and console maintainers.
-- Cross-device execution and the requested protected audit branch were not changed because this runtime supplied a separate auto worktree. No remote branch, PR, issue, comment, or message was published.
 - The full serial suite was not independently cleared. Its failures were outside the changed cancellation helper and disappeared when `tests/unit/core/test_project_identity.py` ran in a fresh process. Maintainer follow-up should isolate the fixture or test-order dependency before treating the serial gate as green.
 
 ## Regression and quality-gate evidence
@@ -80,14 +77,11 @@ Required repository gates from `AGENTS.md` were run. Ruff format/check and mypy 
 ## Changed-file summary
 
 - `src/ouroboros/boundary/base_regression.py` — cancellation-safe cleanup waits and explicit result retrieval for throwaway-copy tasks.
+- `tests/unit/boundary/test_base_regression.py` — additional exception-ownership regression coverage.
+- `docs/contributing/testing-guide.md` and `docs/security/audit-2026-11-21.md` — MCP test-group guidance and follow-up evidence limits.
+- `docs/security/audits/2026-11-22-f001-independent-review.md` — independent review of that guidance.
 - `docs/security/audits/2026-11-21-security-usability-architecture.md` — audit scope, reproductions, dispositions, evidence, unverified areas, and rollback steps.
-- `docs/security/audits/2026-11-21-pr-body.md` — draft PR description. It explicitly declares the review boundary and records the cancellation-cleanup fix in `c70db9a`.
-- `STATUS.md` — project execution status for this audit.
-
-## Commit and publication status
-
-The audit change commit is `c70db9a`. A follow-up documentation commit records this SHA in the report. No external publication was performed. The supplied worktree branch remains unchanged.
 
 ## Rollback steps
 
-Revert the audit commit recorded in the final evidence receipt. This removes the audit artifacts and the one cancellation-cleanup fix. No credentials, databases, or remote state were modified.
+Revert the merged audit change to remove the audit artifacts and cancellation-cleanup fix.

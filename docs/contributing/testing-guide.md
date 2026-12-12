@@ -34,8 +34,8 @@ Run the full suite with the test group enabled:
 uv run --group mcp-test pytest
 ```
 
-Running `uv run pytest` without that group skips collection of MCP 2 tests and
-fails during collection when those modules import the optional `mcp` package.
+Without that group, `uv run pytest` can fail during collection when MCP 2 test
+modules import the optional `mcp` package.
 
 ### All Unit Tests
 
