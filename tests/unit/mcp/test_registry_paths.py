@@ -95,14 +95,15 @@ def test_diagnostic_collection_reads_only_path_and_home_location(tmp_path, monke
     environment = ScopedEnvironment(
         HOME=str(home), PATH="", PRIVATE_CREDENTIAL="SECRET_CREDENTIAL_SENTINEL"
     )
-    monkeypatch.setattr(os, "environ", environment)
-    snapshot = machine_runtime.collect_runtime_snapshot(
-        registry_dir=registry_paths.diagnostic_mcp_pid_registry_dir()
-    )
+    with monkeypatch.context() as diagnostic_patch:
+        diagnostic_patch.setattr(os, "environ", environment)
+        snapshot = machine_runtime.collect_runtime_snapshot(
+            registry_dir=registry_paths.diagnostic_mcp_pid_registry_dir()
+        )
+        serialized = json.dumps(snapshot.to_dict())
 
     assert reads == {"PATH", "HOME"}
     assert snapshot.registry.status == "available"
-    serialized = json.dumps(snapshot.to_dict())
     assert str(home) not in serialized
     assert "SECRET_CREDENTIAL_SENTINEL" not in serialized
 
