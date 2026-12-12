@@ -49,6 +49,7 @@ import { Modal } from "../ui/Modal";
 import { Picker } from "../ui/Picker";
 import { Segmented } from "../ui/Segmented";
 import { AutoInterview, AutoLog, AutoStepper, autoActivity, autoEnding } from "./AutoView";
+import { CompletionPassView } from "./CompletionPass";
 import { Progress, RunStatus, activityLabel, phaseLabel, runPreparing } from "./Runs";
 import { EASE_OUT, GLIDE, SETTLE } from "../core/motion";
 
@@ -422,7 +423,7 @@ function Tile({ tile }: { tile: RunTile }) {
   );
 }
 
-function RunCard({ message }: { message: ChatMessage }) {
+function RunCard({ message, chatId, live }: { message: ChatMessage; chatId: string | null; live: boolean }) {
   const { t } = useT();
   const progress = message.progress;
   const status = message.run_status ?? "running";
@@ -460,6 +461,7 @@ function RunCard({ message }: { message: ChatMessage }) {
               ))}
             </ul>
           ) : null}
+          {progress.completion ? <CompletionPassView pass={progress.completion} chatId={chatId} live={live} /> : null}
         </>
       ) : (
         <p className="run-card-activity">
@@ -721,7 +723,7 @@ function AnswerProvenance({ message, onCorrect }: { message: ChatMessage; onCorr
   );
 }
 
-function MessageView({ message, running, questionNumber, onCorrect, auto, onRetry, retrying }: { message: ChatMessage; running: boolean; questionNumber: number; onCorrect?: (message: ChatMessage) => void; auto?: AutoView | null; onRetry?: () => void; retrying?: boolean }) {
+function MessageView({ message, running, questionNumber, onCorrect, auto, onRetry, retrying, chatId }: { message: ChatMessage; running: boolean; questionNumber: number; onCorrect?: (message: ChatMessage) => void; auto?: AutoView | null; onRetry?: () => void; retrying?: boolean; chatId?: string }) {
   const { t, tx } = useT();
   let body: ReactNode;
   let shape = "left";
@@ -752,7 +754,7 @@ function MessageView({ message, running, questionNumber, onCorrect, auto, onRetr
       body = <SeedCard message={message} />;
       break;
     case "run":
-      body = <RunCard message={message} />;
+      body = <RunCard message={message} chatId={chatId ?? null} live={running} />;
       break;
     case "result":
       body = <ResultCard message={message} />;
@@ -1054,11 +1056,6 @@ function Thread({ id }: { id: string }) {
   type Action = "seed" | "run" | "suggest" | "accept" | "dismiss" | "stop" | "retry_default";
   const [act, acting] = useAction(
     async (action: Action, extra: Record<string, unknown> = {}) => {
-      if (action === "run") {
-        // Remove a stale preparation offer as soon as this hand-off starts.
-        // A needs_git refusal below restores the offer with its new reason.
-        setGitOffer(null);
-      }
       try {
         const next = await post<ChatSession>(`${path}/actions`, { action, ...extra });
         setSession(next);
@@ -1071,6 +1068,7 @@ function Thread({ id }: { id: string }) {
         throw failure;
       }
       if (action === "run") {
+        setGitOffer(null);
         invalidate("/api/runs", "/api/overview");
       }
     },
@@ -1127,6 +1125,7 @@ function Thread({ id }: { id: string }) {
   const seedReady = !!session.seed_ready || status === "seed_ready_to_write";
   const canRun = mode === "interview" && !!session.seed_yaml && status !== "running" && status !== "thinking" && status !== "done";
   const busyAction = (name: string) => acting && lastAction === name;
+  const showGitOffer = canRun && gitOffer && !busyAction("run");
   let questionNumber = 0;
   const auto = mode === "auto" ? (session.auto ?? null) : null;
   const autoLog = auto ? session.messages.find((message) => message.kind === "log") : undefined;
@@ -1205,6 +1204,7 @@ function Thread({ id }: { id: string }) {
                 running={status === "running"}
                 questionNumber={questionNumber}
                 auto={auto}
+                chatId={session.id}
                 onRetry={retryable && message === lastMessage ? () => void run("retry_default") : undefined}
                 retrying={busyAction("retry_default")}
                 onCorrect={canType ? (target) => {
@@ -1300,6 +1300,19 @@ function Thread({ id }: { id: string }) {
           ) : null}
         </AnimatePresence>
 
+        {/* Hide the offer immediately during hand-off. Keep its reason for retry on a transient failure. */}
+        {showGitOffer ? (
+          <div className="next-step" role="alert">
+            <div>
+              <strong>{gitOffer === "no_commits" ? t("chat.git.noCommits.title") : t("chat.git.notRepo.title")}</strong>
+              <span>{gitOffer === "no_commits" ? t("chat.git.noCommits.body") : t("chat.git.notRepo.body")}</span>
+            </div>
+            <Button variant="primary" icon={<FolderGit2 size={15} aria-hidden />} onClick={() => void run("run", { prepare_git: true })}>
+              {gitOffer === "no_commits" ? t("chat.git.prepare.noCommits") : t("chat.git.prepare.notRepo")}
+            </Button>
+          </div>
+        ) : null}
+
         <AnimatePresence initial={false} mode="popLayout">
           {canWriteSeed && seedReady ? (
             <motion.div key="seed" className="next-step" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
@@ -1312,17 +1325,7 @@ function Thread({ id }: { id: string }) {
               </Button>
             </motion.div>
           ) : null}
-          {canRun && gitOffer ? (
-            <motion.div key="run-git" className="next-step" role="alert" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-              <div>
-                <strong>{gitOffer === "no_commits" ? t("chat.git.noCommits.title") : t("chat.git.notRepo.title")}</strong>
-                <span>{gitOffer === "no_commits" ? t("chat.git.noCommits.body") : t("chat.git.notRepo.body")}</span>
-              </div>
-              <Button variant="primary" icon={<FolderGit2 size={15} aria-hidden />} pending={busyAction("run")} onClick={() => void run("run", { prepare_git: true })}>
-                {gitOffer === "no_commits" ? t("chat.git.prepare.noCommits") : t("chat.git.prepare.notRepo")}
-              </Button>
-            </motion.div>
-          ) : canRun ? (
+          {canRun && !showGitOffer ? (
             <motion.div key="run" className="next-step" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
               <div>
                 <strong>{t("chat.next.run.title")}</strong>
