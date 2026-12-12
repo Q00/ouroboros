@@ -33,12 +33,16 @@ owns the behavior being changed rather than adding another execution layer.
 |----------|----------|----------------|
 | Entry points | `cli/`, `mcp/`, `skills/` | User commands, tool schemas, and skill dispatch |
 | Authoring | `bigbang/`, `auto/`, `interview_adapters/`, `pm/` | Requirements interviews, automatic authoring, and product requirements |
-| Execution | `orchestrator/`, `execution/`, `strategies/`, `evolution/` | Runtime adapters, scheduling, workflow execution, and refinement loops |
-| Runtime integrations | `codex/`, `copilot/`, `gjc/`, `hermes/`, `kiro/`, `opencode/`, `plugin/`, `runtime/` | Host bridges, worker transports, and runtime lifecycle |
+| Execution | `orchestrator/` | Runtime adapters, scheduling, workflow execution, and session control |
+| Evolution | `evolution/` | Refinement and generation loops for workflows that support them |
+| Legacy execution package | `execution/` | Deprecated package marker. Active execution lives in `orchestrator/` and `mcp/tools/`. |
+| Runtime integrations | `codex/`, `copilot/`, `gjc/`, `gjc_bridge/`, `hermes/`, `kiro/`, `opencode/`, `plugin/`, `runtime/` | Host bridges, worker transports, and runtime lifecycle. The GJC extension bridges host input to CLI dispatch. |
 | Backend selection | `backends/`, `providers/`, `router/`, `profiles/`, `config/` | Capability registry, LLM adapters, model routing, profiles, and configuration |
-| Verification | `evaluation/`, `verification/`, `resilience/` | Mechanical/semantic/consensus evaluation, evidence, and recovery helpers |
+| Verification | `evaluation/`, `verification/`, `strategies/`, `resilience/` | Evaluation stages, verification evidence, the Devil's Advocate consensus strategy, and recovery helpers |
+| Run evidence | `harness/` | Run and stage projections over the event store, journal-to-evidence manifests, and delivery evidence checks |
+| Candidate probes | `examples/` | Run and compare probes across baseline and candidate trees to identify clarifying examples |
 | Boundaries and observability | `boundary/`, `events/`, `observability/` | Workspace isolation, event contracts, and diagnostics |
-| Shared contracts | `core/`, `agents/`, `examples/` | Seed/result types, agent metadata, and example integrations |
+| Shared contracts | `core/`, `agents/` | Seed and result types, and agent definitions |
 | Durable state | `persistence/` | Events, checkpoints, and state reconstruction |
 | User interfaces | `tui/`, `dashboard/`, `dashboard_web/`, `gui/`, `config_tui/` | Terminal, web dashboard, console, and settings views |
 
