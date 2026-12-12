@@ -46,19 +46,13 @@ from ouroboros.orchestrator.rate_limit import (
     estimate_runtime_request_tokens,
 )
 from ouroboros.orchestrator.runtime_handle_aliases import RUNTIME_HANDLE_BACKEND_ALIASES
+from ouroboros.package_profiles import CLAUDE_SDK_NOT_INSTALLED_MESSAGE
 from ouroboros.router.types import Resolved
 
 if TYPE_CHECKING:
     from ouroboros.providers.base import CompletionConfig, CompletionResponse, Message
 
 log = get_logger(__name__)
-
-_CLAUDE_SDK_NOT_INSTALLED_MESSAGE = (
-    "Claude Agent SDK is not installed for the 'claude' runtime. "
-    "Install the claude extra of ouroboros-ai (claude-agent-sdk) in an "
-    "MCP 1.x environment separate from the MCP 2 server. For the native worker, "
-    "use --runtime claude-cli with the Claude Code CLI installed."
-)
 
 
 # =============================================================================
@@ -1215,7 +1209,7 @@ class ClaudeAgentAdapter:
         actionable configuration error instead.
         """
         if importlib.util.find_spec("claude_agent_sdk") is None:
-            return _CLAUDE_SDK_NOT_INSTALLED_MESSAGE
+            return CLAUDE_SDK_NOT_INSTALLED_MESSAGE
         return None
 
     # -- AgentRuntime protocol properties ----------------------------------
@@ -1592,7 +1586,7 @@ class ClaudeAgentAdapter:
             )
             yield AgentMessage(
                 type="result",
-                content=_CLAUDE_SDK_NOT_INSTALLED_MESSAGE,
+                content=CLAUDE_SDK_NOT_INSTALLED_MESSAGE,
                 data={"subtype": "error"},
             )
             return
