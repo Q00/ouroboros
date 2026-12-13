@@ -20,7 +20,10 @@ The Antigravity runtime extends the Gemini runtime (Antigravity is Google's Gemi
 | Ouroboros (base)  | `pip install ouroboros-ai` — no provider-specific extras         |
 
 > Antigravity runs on the **base** Ouroboros package. It does **not** require
-> the `[claude]` extra.
+> the `[claude]` extra. The Claude SDK profile (`[claude]` or `[claude-sdk]`)
+> uses MCP 1.x and cannot share an interpreter with `[mcp]` (MCP 2). For an
+> MCP host, launch `[mcp]` in a separate environment/process; use
+> `[claude-cli,mcp]` when that server also needs a Claude CLI worker.
 
 ## Quick start
 
@@ -29,7 +32,7 @@ The Antigravity runtime extends the Gemini runtime (Antigravity is Google's Gemi
 agy            # first launch opens the sign-in flow
 
 # 2. Point Ouroboros at Antigravity (config.yaml or the settings GUI)
-ouroboros config           # GUI: set Execute/Evaluate/... runtime to "antigravity"
+ouroboros setup --runtime antigravity --non-interactive
 # or set OUROBOROS_ANTIGRAVITY_CLI_PATH / orchestrator.antigravity_cli_path
 
 # 3. Run a workflow
@@ -44,6 +47,13 @@ The runtime looks for the binary in this order:
 2. `OUROBOROS_ANTIGRAVITY_CLI_PATH` environment variable
 3. `orchestrator.antigravity_cli_path` in `~/.ouroboros/config.yaml`
 4. `agy` on `$PATH`
+5. executable `~/.local/bin/agy`
+
+Setup configures the execution runtime only. It does not install or inspect
+Ouroboros skills or MCP registration inside agy, and the console's runtime
+status is not a claim that those host integrations are present. Use a supported
+host for Ouroboros skills and MCP tools, and configure a separate supported
+completion backend for workflows that require one.
 
 ## Configuration
 
