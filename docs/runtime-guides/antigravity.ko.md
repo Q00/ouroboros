@@ -20,7 +20,7 @@ Antigravity 런타임은 Gemini 런타임을 확장합니다(Gemini CLI의 후�
 
 ```bash
 # 1. Authenticate the Antigravity CLI (one-time browser OAuth)
-agy            # first launch opens the sign-in flow
+~/.local/bin/agy  # first launch opens the sign-in flow; use your installed path if different
 
 # 2. Point Ouroboros at Antigravity (config.yaml or the settings GUI)
 ouroboros setup --runtime antigravity --non-interactive

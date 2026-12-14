@@ -29,7 +29,7 @@ The Antigravity runtime extends the Gemini runtime (Antigravity is Google's Gemi
 
 ```bash
 # 1. Authenticate the Antigravity CLI (one-time browser OAuth)
-agy            # first launch opens the sign-in flow
+~/.local/bin/agy  # first launch opens the sign-in flow; use your installed path if different
 
 # 2. Point Ouroboros at Antigravity (config.yaml or the settings GUI)
 ouroboros setup --runtime antigravity --non-interactive
