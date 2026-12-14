@@ -811,3 +811,88 @@ async def test_start_evaluate_zero_deadline_waits_without_timeout(event_store) -
 
     assert snapshot.status == JobStatus.COMPLETED
     assert snapshot.result_meta["final_approved"] is True
+
+
+@pytest.mark.parametrize("execute_type", [_SuccessfulExecuteHandler, _FailedExecuteHandler])
+@pytest.mark.parametrize("in_place", [None, False, True, "true", 1])
+async def test_background_in_place_run_reaches_chained_ralph(
+    event_store,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    execute_type,
+    in_place,
+) -> None:
+    """The automatic marker must survive the actual background run result."""
+    monkeypatch.setattr(execution_handlers, "get_auto_evaluate_enabled", lambda: True)
+    monkeypatch.setattr(execution_handlers, "get_auto_evolve_enabled", lambda: True)
+    monkeypatch.setattr(evaluation_handlers, "get_auto_evolve_enabled", lambda: True)
+    evaluate_calls: list[dict[str, Any]] = []
+    ralph_calls: list[dict[str, Any]] = []
+
+    class RejectedEvaluateHandler:
+        async def handle(
+            self, arguments: dict[str, Any], **_kwargs: Any
+        ) -> Result[MCPToolResult, Any]:
+            evaluate_calls.append(dict(arguments))
+            return Result.ok(
+                MCPToolResult(
+                    content=(MCPContentItem(type=ContentType.TEXT, text="REJECTED"),),
+                    meta={
+                        "session_id": arguments["session_id"],
+                        "final_approved": False,
+                        "highest_stage": 2,
+                        "failure_reason": "output remains incomplete",
+                    },
+                )
+            )
+
+    class FakeStartRalphHandler:
+        async def handle(self, arguments: dict[str, Any]) -> Result[MCPToolResult, Any]:
+            ralph_calls.append(dict(arguments))
+            return Result.ok(MCPToolResult(meta={"job_id": "job_in_place_ralph"}))
+
+    manager = JobManager(event_store)
+    execute_handler = execute_type()
+    handler = StartExecuteSeedHandler(
+        execute_handler=execute_handler,
+        event_store=event_store,
+        job_manager=manager,
+        start_evaluate_handler=StartEvaluateHandler(
+            evaluate_handler=RejectedEvaluateHandler(),
+            event_store=event_store,
+            job_manager=manager,
+            start_ralph_handler=FakeStartRalphHandler(),
+        ),
+    )
+    seed_content = (
+        "goal: Repair the product in the evaluated directory\n"
+        "acceptance_criteria:\n  - output.json exists\n"
+        "ontology_schema:\n  name: Output\n  description: Output domain\n"
+        "metadata:\n  seed_id: seed-in-place-chain\n  ambiguity_score: 0.1\n"
+    )
+    arguments = {"seed_content": seed_content, "cwd": str(tmp_path)}
+    if in_place is not None:
+        arguments["_auto_in_place"] = in_place
+    original_arguments = dict(arguments)
+    started = await handler.handle(arguments)
+    assert started.is_ok
+    run_snapshot = await _wait_terminal(manager, started.value.meta["job_id"])
+    evaluation_snapshot = await _wait_terminal(
+        manager, run_snapshot.result_meta["chained_evaluate_job_id"]
+    )
+
+    assert run_snapshot.status == (
+        JobStatus.COMPLETED if execute_type is _SuccessfulExecuteHandler else JobStatus.FAILED
+    )
+    assert evaluation_snapshot.result_meta["chained_ralph_job_id"] == "job_in_place_ralph"
+    assert len(evaluate_calls) == len(ralph_calls) == 1
+    assert evaluate_calls[0]["working_dir"] == str(tmp_path)
+    assert ralph_calls[0]["project_dir"] == str(tmp_path)
+    if in_place is True:
+        assert evaluate_calls[0].get("_auto_in_place") is True
+        assert ralph_calls[0].get("_allow_dirty_in_place") is True
+    else:
+        assert "_auto_in_place" not in evaluate_calls[0]
+        assert "_allow_dirty_in_place" not in ralph_calls[0]
+    assert "auto_in_place" not in execute_handler.returned_meta
+    assert arguments == original_arguments
