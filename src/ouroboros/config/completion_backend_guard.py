@@ -7,8 +7,10 @@ from ouroboros.config.models import OuroborosConfig
 from ouroboros.core.errors import ConfigError
 
 
-def _supports_llm(name: str | None) -> bool:
-    """Whether a backend can serve LLM completions rather than runtime calls."""
+def _valid_completion_selection(name: str | None) -> bool:
+    """Deferral is a deliberate stop, never a reason to try another provider."""
+    if name == "deferred":
+        return True
     if not name:
         return False
     capability = get_backend_capability(name)
@@ -28,18 +30,18 @@ def guard_completion_backend(
     even after rejecting a runtime-only explicit backend. In that case prefer
     the configured LLM backend, then the documented ``claude_code`` default.
     """
-    if _supports_llm(resolved):
+    if _valid_completion_selection(resolved):
         return resolved
     override = explicit_override()
-    if override and _supports_llm(override):
+    if override and _valid_completion_selection(override):
         return override
     fallback = get_llm_backend()
-    if _supports_llm(fallback):
+    if _valid_completion_selection(fallback):
         return fallback
     try:
         configured_backend = load_config().llm.backend
     except ConfigError:
         configured_backend = None
-    if _supports_llm(configured_backend):
+    if _valid_completion_selection(configured_backend):
         return configured_backend
     return "claude_code"

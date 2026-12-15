@@ -125,6 +125,7 @@ class LLMConfig(BaseModel, frozen=True):
     """
 
     backend: Literal[
+        "deferred",
         "claude",
         "claude_code",
         "litellm",

@@ -100,6 +100,8 @@ class _LLMAdapterRequest:
 def resolve_llm_backend(backend: str | None = None) -> str:
     """Resolve and validate the LLM adapter backend name."""
     candidate = (backend or get_llm_backend()).strip().lower()
+    if candidate == "deferred":
+        return candidate
     try:
         resolved = resolve_llm_backend_name(candidate)
     except ValueError as exc:
@@ -433,6 +435,10 @@ def create_llm_adapter(
     flows retain their existing retry and timeout policies.
     """
     resolved_backend = resolve_llm_backend(backend)
+    if resolved_backend == "deferred":
+        from ouroboros.providers.deferred import DeferredCompletion
+
+        return DeferredCompletion()
     # Backends in ``_BACKENDS_WITH_SOFT_TOOL_ENFORCEMENT`` accept the
     # envelope but enforce it via prompt injection + post-hoc detection
     # rather than a hard runtime flag.  The session role's UX stays
