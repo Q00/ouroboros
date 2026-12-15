@@ -671,9 +671,25 @@ def _bootstrap_environment(command_env: Mapping[str, str]) -> dict[str, str]:
 
 
 _PROBE = Path(__file__).with_name("_sandbox_probe.py")
+_WINDOWS_PROBE_DIAGNOSTIC = "OUROBOROS_SANDBOX_PROBE_DIAGNOSTIC"
+_WINDOWS_PROBE_STAGES = frozenset(
+    {b"initialization", b"profile", b"grants", b"launch", b"resume", b"wait", b"cleanup"}
+)
 
 
-def _probe_matrix(argv_prefix: Sequence[str] | None, root: Path) -> dict[str, Any] | None:
+def _windows_probe_stage(stderr: bytes | None) -> str | None:
+    """Extract only a known marker; never expose launcher or command output."""
+    stage = None
+    for line in (stderr or b"").splitlines():
+        prefix = b"ouroboros-probe-stage:"
+        if line.startswith(prefix) and line[len(prefix) :] in _WINDOWS_PROBE_STAGES:
+            stage = line[len(prefix) :].decode("ascii")
+    return stage
+
+
+def _probe_matrix(
+    argv_prefix: Sequence[str] | None, root: Path, *, diagnose_windows: bool = False
+) -> dict[str, Any] | None:
     """Run ``_sandbox_probe.py`` on a fresh layout under ``root``; None on failure.
 
     ``argv_prefix`` None runs it unconfined; otherwise it is the backend argv
@@ -686,21 +702,26 @@ def _probe_matrix(argv_prefix: Sequence[str] | None, root: Path) -> dict[str, An
     before = probe_module.snapshot(str(outside))
     command = (_interpreter(), "-I", "-S", "-B", str(_PROBE), str(inside), str(outside))
     argv = command if argv_prefix is None else (*argv_prefix, *command)
+    env = _bootstrap_environment(build_environment(str(inside), source={"PATH": os.defpath}))
+    if diagnose_windows:
+        env[_WINDOWS_PROBE_DIAGNOSTIC] = "1"
     try:
         result = subprocess.run(  # noqa: S603 - fixed argv, no shell
             argv,
             # The probe command gets the environment a real command would.
-            env=_bootstrap_environment(build_environment(str(inside), source={"PATH": os.defpath})),
+            env=env,
             capture_output=True,
             timeout=_PROBE_TIMEOUT_SECONDS,
             check=False,
         )
         report = json.loads(result.stdout) if result.returncode == 0 else None
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        stage = _windows_probe_stage(exc.stderr) if diagnose_windows else None
         log.info(
             "exec_sandbox.probe_error",
             phase="baseline" if argv_prefix is None else "confined",
             reason="timeout",
+            **({"stage": stage} if stage is not None else {}),
         )
         return None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -764,7 +785,11 @@ def filesystem_backend() -> SandboxBackend | None:
         if candidate is SandboxBackend.APPCONTAINER:
             readable = _windows_read_paths((inside[0],), (str(_PROBE.parent),))
         prefix = _backend_argv(candidate, (), (inside,), NetworkPlan.ALLOW, readable)
-        confined = _probe_matrix(prefix, probe_root / "confined")
+        confined = _probe_matrix(
+            prefix,
+            probe_root / "confined",
+            diagnose_windows=candidate is SandboxBackend.APPCONTAINER,
+        )
         if not _matrix_confines(baseline, confined):
             log.info(
                 "exec_sandbox.backend_unavailable",
