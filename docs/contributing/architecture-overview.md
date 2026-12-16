@@ -32,13 +32,19 @@ owns the behavior being changed rather than adding another execution layer.
 | Boundary | Packages | Responsibility |
 |----------|----------|----------------|
 | Entry points | `cli/`, `mcp/`, `skills/` | User commands, tool schemas, and skill dispatch |
-| Authoring | `bigbang/`, `auto/`, `pm/` | Interactive requirements, bounded automatic interview, and product requirements |
+| Authoring | `bigbang/`, `auto/`, `interview_adapters/`, `pm/` | Requirements interviews, automatic authoring, and product requirements |
 | Execution | `orchestrator/` | Runtime adapters, scheduling, workflow execution, and session control |
-| Backend selection | `backends/`, `providers/`, `router/`, `config/` | Capability registry, LLM adapters, model routing, and configuration |
-| Verification | `evaluation/`, `resilience/` | Mechanical/semantic/consensus evaluation and recovery helpers |
-| Shared contracts | `core/` | Seed, result/error types, and shared domain contracts |
+| Evolution | `evolution/` | Refinement and generation loops for workflows that support them |
+| Legacy execution package | `execution/` | Deprecated package marker. Active execution lives in `orchestrator/` and `mcp/tools/`. |
+| Runtime integrations | `codex/`, `copilot/`, `gjc/`, `gjc_bridge/`, `hermes/`, `kiro/`, `opencode/`, `plugin/`, `runtime/` | Host bridges, worker transports, and runtime lifecycle. The GJC extension bridges host input to CLI dispatch. |
+| Backend selection | `backends/`, `providers/`, `router/`, `profiles/`, `config/` | Capability registry, LLM adapters, model routing, profiles, and configuration |
+| Verification | `evaluation/`, `verification/`, `strategies/`, `resilience/` | Evaluation stages, verification evidence, the Devil's Advocate consensus strategy, and recovery helpers |
+| Run evidence | `harness/` | Run and stage projections over the event store, journal-to-evidence manifests, and delivery evidence checks |
+| Candidate probes | `examples/` | Run and compare probes across baseline and candidate trees to identify clarifying examples |
+| Boundaries and observability | `boundary/`, `events/`, `observability/` | Workspace isolation, event contracts, and diagnostics |
+| Shared contracts | `core/`, `agents/` | Seed and result types, and agent definitions |
 | Durable state | `persistence/` | Events, checkpoints, and state reconstruction |
-| Observation | `tui/` | Terminal views of execution state |
+| User interfaces | `tui/`, `dashboard/`, `dashboard_web/`, `gui/`, `config_tui/` | Terminal, web dashboard, console, and settings views |
 
 The runtime and LLM backend are distinct configuration surfaces. The registry
 and factories decide supported capabilities; this map does not promise equal
