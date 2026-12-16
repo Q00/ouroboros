@@ -86,7 +86,10 @@ Load `ouroboros_generate_seed` before choosing a path: if it is callable, use **
    Tool: ouroboros_generate_seed
    Arguments:
      session_id: <interview session ID>
+     client_gates: [seed_ready_acceptance_guard, restate_goal_approved]
+     approved_constraints: <optional list of the exact constraints explicitly approved at Restate>
    ```
+   Acknowledge only gates that ran. Send `approved_constraints` only when the tool supports it, Seed generation is server-side, and the completed interview has no reference cues. Use the constraints as shown and approved at Restate. Keep delegated defaults and suggestions that the user did not confirm out of this list. The server preserves these entries verbatim in Seed constraints. Verify their coverage in the generated acceptance criteria before execution.
    The tool extracts requirements from persisted interview state, scores ambiguity (must be <= 0.2), and returns Seed YAML.
 
 3. If no Seed YAML results, stop and ask the user to resume generation or supply the artifact. Never fabricate a Seed.
