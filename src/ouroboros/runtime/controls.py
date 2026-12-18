@@ -51,6 +51,13 @@ class RuntimeControls:
     session_wall_clock_seconds: int = DEFAULT_SESSION_WALL_CLOCK_SECONDS
 
     def __post_init__(self) -> None:
+        if isinstance(self.session_wall_clock_seconds, bool) or not isinstance(
+            self.session_wall_clock_seconds, int
+        ):
+            raise ValueError(
+                "RuntimeControls.session_wall_clock_seconds must be an integer; "
+                f"got {type(self.session_wall_clock_seconds).__name__}"
+            )
         if self.session_wall_clock_seconds < 0:
             msg = (
                 "RuntimeControls.session_wall_clock_seconds must be >= 0; "
