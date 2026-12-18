@@ -186,7 +186,7 @@ block (pipeline, command table, agent catalog) to the project's CLAUDE.md. On
 
 ````markdown
 <!-- ooo:START -->
-<!-- ooo:VERSION:0.65.8 -->
+<!-- ooo:VERSION:0.65.9 -->
 # Ouroboros — Specification-First AI Development
 
 > Before telling AI what to build, define what should be built.
