@@ -1,5 +1,9 @@
 # Grok Build CLI Runtime
 
+This guide is for the local Grok Build CLI subprocess runtime. It is **not**
+the Grok Bot personal-agent host. For the latter, see the [Grok Bot host
+guide](grok-bot.md) and the reusable [personal-agent host contract](personal-agent-host.md).
+
 Run Ouroboros workflows on top of the locally installed xAI **Grok Build** CLI
 (the `grok` binary).
 
