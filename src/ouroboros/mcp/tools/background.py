@@ -281,6 +281,8 @@ async def start_background_tool_job(
                     job_id=exc.job_id,
                     worker_pid=exc.worker_pid,
                     timeout_seconds=exc.timeout_seconds,
+                    request_tool_name=exc.request_tool_name,
+                    launch_token_digest=exc.launch_token_digest,
                 )
             settle_external_acceptance = getattr(
                 job_manager, "settle_external_job_acceptance", None

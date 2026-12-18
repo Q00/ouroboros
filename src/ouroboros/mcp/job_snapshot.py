@@ -12,7 +12,7 @@ what makes the resumable fold sound.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -68,6 +68,14 @@ class JobSnapshot:
             JobStatus.CANCELLED,
             JobStatus.INTERRUPTED,
         }
+
+
+async def terminal_retry_blocked(
+    get_snapshot: Callable[[str], Awaitable[JobSnapshot]], job_id: str
+) -> bool:
+    """Return whether a terminal retry must yield to a newer job boundary."""
+    snapshot = await get_snapshot(job_id)
+    return snapshot.is_terminal or snapshot.status is JobStatus.CANCEL_REQUESTED
 
 
 @dataclass(slots=True)

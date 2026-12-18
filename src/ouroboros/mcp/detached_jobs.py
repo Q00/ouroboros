@@ -15,8 +15,9 @@ create the durable ``mcp.job.created`` event.
 from __future__ import annotations
 
 import asyncio
-import contextlib
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+import hashlib
 import hmac
 import json
 import logging
@@ -28,9 +29,11 @@ import sys
 import threading
 from typing import Any
 
+from ouroboros.mcp import _detached_artifacts
 from ouroboros.mcp.errors import MCPToolError
 from ouroboros.mcp.job_manager import JobManager, JobSnapshot
 from ouroboros.persistence.event_store import EventStore
+from ouroboros.runtime.child_env import build_child_env
 
 _STARTUP_TIMEOUT_SECONDS = 20.0
 _POLL_INTERVAL_SECONDS = 0.05
@@ -118,10 +121,21 @@ class DetachedJobRequest:
 class DetachedJobAcceptanceTimeout(TimeoutError):
     """A live worker did not persist acceptance before the client deadline."""
 
-    def __init__(self, *, job_id: str, worker_pid: int, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        worker_pid: int,
+        timeout_seconds: float,
+        request_tool_name: str | None = None,
+        launch_token_digest: str | None = None,
+    ) -> None:
         self.job_id = job_id
         self.worker_pid = worker_pid
         self.timeout_seconds = timeout_seconds
+        # Private observation context is never copied into the public receipt.
+        self.request_tool_name = request_tool_name
+        self.launch_token_digest = launch_token_digest
         self.receipt: dict[str, Any] = {
             "status": "acceptance_pending",
             "job_id": job_id,
@@ -147,13 +161,26 @@ def _optional_string(value: object) -> str | None:
 def detached_jobs_dir() -> Path:
     """Return the private request/status directory, creating it if needed."""
     path = Path.home() / ".ouroboros" / _STATE_DIR_NAME
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        path.chmod(0o700)
+    try:
+        _detached_artifacts.ensure_private_directory(path)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise RuntimeError("Detached job state is not a safe private directory") from exc
     return path
 
 
 def request_path_for(job_id: str) -> Path:
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or job_id in {".", ".."}
+        or any(
+            character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+            for character in job_id
+        )
+    ):
+        raise ValueError("Detached job request path requires a safe job_id filename")
     return detached_jobs_dir() / f"{job_id}.json"
 
 
@@ -161,31 +188,41 @@ def status_path_for(request_path: Path) -> Path:
     return request_path.with_suffix(".status.json")
 
 
-def write_private_json(path: Path, payload: dict[str, Any], *, exclusive: bool) -> None:
-    """Write JSON with owner-only permissions and atomic replacement."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    if exclusive:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _write_all(fd: int, encoded: bytes) -> None:
+    """Write every encoded byte even when the OS accepts only a short write."""
+    remaining = memoryview(encoded)
+    while remaining:
         try:
-            os.write(fd, encoded)
-        finally:
-            os.close(fd)
-        return
+            written = os.write(fd, remaining)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError("private JSON write made no progress")
+        remaining = remaining[written:]
 
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, encoded)
-    finally:
-        os.close(fd)
-    os.replace(temp, path)
+
+def write_private_json(path: Path, payload: dict[str, Any], *, exclusive: bool) -> None:
+    """Write standard JSON with owner-only permissions and atomic replacement."""
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    _detached_artifacts.write(path, encoded, exclusive=exclusive, write_all=_write_all)
+
+
+def read_private_json(
+    path: Path, *, consume: bool = False, validate: Callable[[Any], Any] | None = None
+) -> Any:
+    """Read one regular artifact under held directory authority, optionally consuming it."""
+    return _detached_artifacts.read_json(path, consume=consume, validate=validate)
 
 
 def read_status(path: Path) -> dict[str, Any] | None:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        payload = read_private_json(path)
+    except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -320,29 +357,63 @@ def _preacceptance_rejection(
         raise RuntimeError(f"Malformed detached worker rejection: {exc}") from exc
 
 
+def read_pending_rejection(
+    *, job_id: str, request_tool_name: str, worker_pid: int, launch_token_digest: str
+) -> MCPToolError | None:
+    """Authenticate a late receipt against a private launch-token digest."""
+    if not _valid_launch_token(launch_token_digest):
+        return None
+    status = read_status(status_path_for(request_path_for(job_id)))
+    if status is None:
+        return None
+    token = status.get("launch_token")
+    if not _valid_launch_token(token) or not hmac.compare_digest(
+        hashlib.sha256(str(token).encode("ascii")).hexdigest(), launch_token_digest
+    ):
+        return None
+    try:
+        return _preacceptance_rejection(
+            status,
+            job_id=job_id,
+            request_tool_name=request_tool_name,
+            worker_pid=worker_pid,
+            launch_token=str(token),
+        )
+    except RuntimeError:
+        # An unbound or malformed artifact cannot change an observation or authorize removal.
+        return None
+
+
 def _spawn_worker(request_path: Path, *, cwd: str) -> subprocess.Popen[bytes]:
-    env = os.environ.copy()
+    env = build_child_env(base_env=os.environ, depth_error_factory=RuntimeError)
     env["OUROBOROS_DETACHED_JOB_WORKER"] = "1"
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "cwd": cwd,
-        "env": env,
-        "close_fds": True,
-    }
     if os.name == "posix":
-        kwargs["start_new_session"] = True
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
+            [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+        )
     else:  # pragma: no cover - exercised on Windows CI/hosts only
         # A detached venv launcher lets its Python child allocate a console.
         # Use a windowless console without changing the configured interpreter.
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
             subprocess, "CREATE_NO_WINDOW", 0
         )
-    process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
-        [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
-        **kwargs,
-    )
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter/module argv
+            [sys.executable, "-m", "ouroboros.mcp.detached_worker", str(request_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            env=env,
+            close_fds=True,
+            creationflags=creationflags,
+        )
     # Reap the child if this MCP process remains alive.  If the MCP process
     # exits first, the detached worker is reparented and the OS reaps it.
     try:
@@ -376,6 +447,7 @@ async def launch_detached_job(
     """Spawn a durable owner and wait for its persisted acceptance receipt."""
     request_path: Path | None = None
     status_path: Path | None = None
+    request_created = False
     try:
         if request.database_url != event_store.database_url:
             raise ValueError(
@@ -385,22 +457,13 @@ async def launch_detached_job(
         request = replace(request, launch_token=secrets.token_hex(32))
         request_path = request_path_for(request.job_id)
         status_path = status_path_for(request_path)
-        for stale in (request_path, status_path):
-            try:
-                stale.unlink()
-            except FileNotFoundError:
-                pass
         write_private_json(request_path, asdict(request), exclusive=True)
+        request_created = True
         process = _spawn_worker(request_path, cwd=request.cwd)
     except BaseException:
         job_manager.abandon_reserved_job_id(request.job_id)
-        for artifact in (request_path, status_path):
-            if artifact is None:
-                continue
-            try:
-                artifact.unlink()
-            except OSError:
-                pass
+        if request_created and request_path is not None:
+            cleanup_worker_artifacts(request_path)
         raise
 
     # From successful Popen onward, the worker may accept independently. No
@@ -479,6 +542,10 @@ async def launch_detached_job(
                 job_id=request.job_id,
                 worker_pid=process.pid,
                 timeout_seconds=startup_timeout_seconds,
+                request_tool_name=request.tool_name,
+                launch_token_digest=hashlib.sha256(
+                    str(request.launch_token).encode("ascii")
+                ).hexdigest(),
             )
         await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
@@ -487,7 +554,7 @@ def cleanup_worker_artifacts(request_path: Path) -> None:
     """Best-effort cleanup after a worker reaches a terminal state."""
     for artifact in (request_path, status_path_for(request_path)):
         try:
-            artifact.unlink()
+            _detached_artifacts.remove(artifact)
         except OSError:
             pass
 
@@ -500,6 +567,8 @@ __all__ = [
     "encode_tool_error_rejection",
     "launch_detached_job",
     "read_status",
+    "read_private_json",
+    "read_pending_rejection",
     "request_path_for",
     "status_path_for",
     "write_private_json",
