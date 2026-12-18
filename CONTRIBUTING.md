@@ -53,14 +53,19 @@ uv run pytest tests/unit/ -q # run tests
 
 **Requirements**: Python >= 3.12, [uv](https://github.com/astral-sh/uv). LiteLLM-bearing profiles support Python 3.12-3.13.
 
-This repository's `.python-version` defaults source checkouts to **stable Python 3.14** for local development. Core and non-LiteLLM contributor environments support Python 3.12-3.14. LiteLLM-bearing environments, including `--all-extras`, support Python 3.12-3.13; examples prefer Python 3.13 without making it the minimum.
+This repository's `.python-version` defaults source checkouts to **stable Python 3.14** for local development. Core and non-LiteLLM contributor environments support Python 3.12-3.14. LiteLLM-bearing environments support Python 3.12-3.13; examples prefer Python 3.13 without making it the minimum.
+
+For the CI contributor profile, select the MCP 2 server and LiteLLM test groups explicitly:
 
 ```bash
-uv sync --python 3.13                  # base dependencies on the preferred current interpreter
-uv sync --python 3.13 --all-extras     # include optional backends/extras, including LiteLLM
-uv run --python 3.13 ouroboros --version
-uv run --python 3.13 pytest tests/unit/ -q
+uv sync --python 3.13 --dev --group mcp-test --group litellm-test
+uv run --python 3.13 --no-sync ouroboros --version
+uv run --python 3.13 --no-sync pytest tests/unit/test_dependencies_configured.py -q
 ```
+
+The last command is a dependency-profile smoke test; run the relevant test modules from the development workflow before submitting a change. `--no-sync` keeps subsequent commands in the selected profile.
+
+Do not use `--all-extras`: it selects the intentionally conflicting MCP 1.x application and MCP 2 server profiles together. Claude SDK tests use `--extra claude-sdk` in a separate environment, without `--group mcp-test` or `--extra mcp`. Python 3.14 contributor environments can use `--group mcp-test` but must omit `--group litellm-test`.
 
 ---
 
@@ -466,7 +471,7 @@ uv run ruff check src/ tests/
 - **Minimum supported**: Python 3.12
 - **Test matrix**: Python 3.12, 3.13, and 3.14 for core/non-LiteLLM profiles; Python 3.12 and 3.13 for LiteLLM-bearing profiles
 - **Source-checkout default**: `.python-version` selects stable Python 3.14 for local development
-- Use `uv sync --python 3.13 --all-extras` before `uv run --python 3.13 ...` for current LiteLLM-bearing contributor environments. Python 3.12 remains supported for lower-bound validation.
+- Use `uv sync --python 3.13 --dev --group mcp-test --group litellm-test` before `uv run --python 3.13 --no-sync ...` for the LiteLLM-bearing CI contributor profile. Keep the Claude SDK profile separate. Python 3.12 remains supported for lower-bound validation.
 - Use modern Python features (type unions `|`, match statements, etc.)
 
 ---
