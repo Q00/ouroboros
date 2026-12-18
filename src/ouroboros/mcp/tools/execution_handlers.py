@@ -7,7 +7,7 @@ This module contains handlers for seed execution:
 
 import asyncio
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -2679,17 +2679,14 @@ class StartExecuteSeedHandler:
                     auto_evaluate=auto_evaluate,
                 ),
             }
-            # Cache for idempotent replay: a second handle() with the same
-            # key must NOT re-dispatch (no second subagent_dispatched event)
-            # but MUST return an identical response_shape — same contract as
+            # Cache identical replay responses without redispatch, matching
             # the non-plugin path's ``_idempotency_meta`` short-circuit.
             if idempotency_key:
                 self._idempotency_plugin_payload[idempotency_key] = {
                     "payload": payload,
                     "response_shape": dict(response_shape),
                 }
-            # The shared helper initializes the store first so the audit
-            # event persists, then emits and builds the envelope.
+            # Initialize the store, persist the audit event, then build the envelope.
             return await dispatch_plugin_terminal(
                 self._event_store,
                 session_id=plugin_session_id,
@@ -2697,8 +2694,7 @@ class StartExecuteSeedHandler:
                 response_shape=response_shape,
             )
 
-        # Background execution re-enters ExecuteSeedHandler through _runner
-        # in the owning process; only the plugin branch consumes a subagent payload.
+        # Only plugins consume subagent payloads; _runner re-enters ExecuteSeedHandler locally.
         await self._event_store.initialize()
 
         session_id = arguments.get("session_id")
@@ -2759,6 +2755,10 @@ class StartExecuteSeedHandler:
             )
             evaluable = run_evaluate_chain.is_evaluable_run_result(run_result)
             if auto_evaluate_enabled and run_session_id and evaluable:
+                if arguments.get("_auto_in_place") is True:
+                    run_result = replace(
+                        run_result, meta={**run_result.meta, "auto_in_place": True}
+                    )
                 return await run_evaluate_chain.enqueue_chained_evaluation(
                     run_result,
                     session_id=run_session_id,
