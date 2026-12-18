@@ -20,10 +20,10 @@ Antigravity 런타임은 Gemini 런타임을 확장합니다(Gemini CLI의 후�
 
 ```bash
 # 1. Authenticate the Antigravity CLI (one-time browser OAuth)
-agy            # first launch opens the sign-in flow
+~/.local/bin/agy  # first launch opens the sign-in flow; use your installed path if different
 
 # 2. Point Ouroboros at Antigravity (config.yaml or the settings GUI)
-ouroboros config           # GUI: set Execute/Evaluate/... runtime to "antigravity"
+ouroboros setup --runtime antigravity --non-interactive
 # or set OUROBOROS_ANTIGRAVITY_CLI_PATH / orchestrator.antigravity_cli_path
 
 # 3. Run a workflow
@@ -38,6 +38,14 @@ ouroboros run workflow seed.yaml --runtime antigravity
 2. `OUROBOROS_ANTIGRAVITY_CLI_PATH` 환경 변수
 3. `~/.ouroboros/config.yaml`의 `orchestrator.antigravity_cli_path`
 4. `$PATH`의 `agy`
+5. 실행 가능한 `~/.local/bin/agy`
+
+이 설정은 실행 런타임만 구성하며 agy에 Ouroboros 스킬이나 MCP 연결을
+설치하거나 검사하지 않습니다. 스킬과 MCP 도구에는 지원되는 호스트가,
+완성 단계에는 별도의 지원되는 완성 백엔드가 필요할 수 있습니다. Claude SDK
+프로필(`[claude]`/`[claude-sdk]`)은 MCP 1.x를 사용하므로 MCP 2인 `[mcp]`와
+서로 다른 환경과 프로세스에서 실행하세요. MCP 서버에서 Claude CLI 작업도
+필요하면 `[claude-cli,mcp]`를 사용할 수 있습니다.
 
 ## 설정
 

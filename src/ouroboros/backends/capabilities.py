@@ -647,8 +647,8 @@ _CAPABILITIES: tuple[BackendCapability, ...] = (
         # Antigravity is Google's successor to the Gemini CLI (the ``agy``
         # binary). Gemini CLI stops serving the Pro/Ultra/free consumer tiers
         # on 2026-06-18 and migrates those users to Antigravity. Runtime-only:
-        # ``agy -p`` prints a plain-text response (no ``--output-format``), so
-        # it drives the agentic orchestrator runtime but does not back
+        # ``agy -p`` supports structured runtime events, but this adapter
+        # drives the agentic orchestrator runtime and does not back
         # structured LLM completions or auto-interview answering.
         name="antigravity",
         aliases=("agy",),

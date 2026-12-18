@@ -708,6 +708,8 @@ class TestRuntimeHelperLookups:
         """Stale env var that doesn't point to an executable is treated as missing."""
         stale = tmp_path / "missing-agy"
         monkeypatch.setenv("OUROBOROS_ANTIGRAVITY_CLI_PATH", str(stale))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("PATH", str(tmp_path))
         with patch(
             "ouroboros.config.loader.load_config",
             return_value=OuroborosConfig(orchestrator=OrchestratorConfig()),
@@ -721,6 +723,7 @@ class TestRuntimeHelperLookups:
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         with (
             patch.dict(os.environ, {}, clear=True),
+            patch("pathlib.Path.home", return_value=tmp_path),
             patch(
                 "ouroboros.config.loader.load_config",
                 return_value=OuroborosConfig(
@@ -735,6 +738,7 @@ class TestRuntimeHelperLookups:
         stale = tmp_path / "ghost-agy"
         with (
             patch.dict(os.environ, {}, clear=True),
+            patch("pathlib.Path.home", return_value=tmp_path),
             patch(
                 "ouroboros.config.loader.load_config",
                 return_value=OuroborosConfig(
@@ -742,6 +746,26 @@ class TestRuntimeHelperLookups:
                 ),
             ),
         ):
+            assert get_antigravity_cli_path() is None
+
+    def test_get_antigravity_cli_path_discovers_local_bin_after_path(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        local = tmp_path / ".local" / "bin" / "agy"
+        local.parent.mkdir(parents=True)
+        local.write_text("#!/bin/sh\n")
+        local.chmod(0o755)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        monkeypatch.delenv("OUROBOROS_ANTIGRAVITY_CLI_PATH", raising=False)
+        with patch("ouroboros.config.loader.load_config", return_value=OuroborosConfig()):
+            assert get_antigravity_cli_path() == str(local)
+            path_cli = tmp_path / "agy"
+            path_cli.write_text("#!/bin/sh\n")
+            path_cli.chmod(0o755)
+            assert get_antigravity_cli_path() == str(path_cli)
+            path_cli.unlink()
+            local.chmod(0o644)
             assert get_antigravity_cli_path() is None
 
     def test_get_grok_cli_path_returns_executable_env(

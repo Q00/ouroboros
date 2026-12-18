@@ -446,7 +446,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     # Ouroboros console (`ouroboros gui`): every child is a code-owned argv run on
     # the user's behalf from the local console, so it needs the user's PATH/HOME
     # and agent logins exactly as a terminal invocation would.
-    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 402, 15): (
+    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 410, 15): (
         "implicit inherit; `claude auth status` / `codex login status` read-only probes."
     ),
     ("src/ouroboros/gui/daemon.py", "count_stdio_servers", "subprocess.run", 248, 14): (

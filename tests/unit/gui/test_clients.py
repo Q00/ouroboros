@@ -44,6 +44,10 @@ def test_runtime_only_tools(isolated_home: Path, monkeypatch) -> None:
     cards = _cards(monkeypatch, {})
     assert cards["goose"]["integration"]["state"] == "runtime"
     assert cards["goose"]["installed"] is False
+    antigravity = _cards(monkeypatch, {"antigravity": "/home/user/.local/bin/agy"})["antigravity"]
+    assert antigravity["installed"] is True
+    assert antigravity["integration"]["state"] == "runtime"
+    assert antigravity["integration"]["code"] == "antigravity_runtime"
 
 
 def test_default_runtime_is_flagged(isolated_home: Path, monkeypatch) -> None:
