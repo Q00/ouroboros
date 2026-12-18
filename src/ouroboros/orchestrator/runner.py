@@ -44,7 +44,6 @@ from ouroboros.backends import backend_supports_tool_envelope, get_backend_capab
 from ouroboros.config import (
     MAX_USAGE_LIMIT_PAUSE_SECONDS,
     get_llm_model_for_role,
-    get_usage_limit_pause_seconds,
 )
 from ouroboros.config.exec_sandbox import exec_sandbox_enabled
 from ouroboros.config.models import EconomicsConfig
@@ -93,7 +92,6 @@ from ouroboros.orchestrator.adapter import (
     RuntimeHandle,
     resolve_worker_cwd,
 )
-from ouroboros.orchestrator.adaptive_concurrency import adaptive_concurrency_policy
 from ouroboros.orchestrator.atomic_prompt_builder import install_sourced_scope
 from ouroboros.orchestrator.backend_limits import (
     BackendConcurrencyLimits,
@@ -281,7 +279,10 @@ from ouroboros.orchestrator.execution_runtime_scope import (
     build_ac_runtime_scope,
 )
 from ouroboros.orchestrator.execution_semantics import (
-    CURRENT_EXECUTION_SEMANTICS_VERSION,
+    CURRENT_EXECUTION_SEMANTICS_VERSION as CURRENT_EXECUTION_SEMANTICS_VERSION,
+)
+from ouroboros.orchestrator.execution_semantics import (
+    build_execution_semantics_contract,
     migrated_pre_exec_sandbox_execution_semantics,
     migrated_pre_transcript_verifier_execution_semantics,
     migrated_pre_verify_shell_execution_semantics,
@@ -1046,6 +1047,7 @@ class OrchestratorRunner:
         self._run_verify_commands = _execution_config.run_verify_commands
         # Sealed in the execution-semantics contract; a resume uses the run's own mode.
         self._transcript_verifier = _execution_config.transcript_verifier
+        self._enable_integration_ownership = True
         # Sealed in the execution-semantics contract; replay confines with it.
         self._exec_sandbox_enabled = exec_sandbox_enabled()
         self._verify_command_timeout_seconds = _execution_config.verify_command_timeout_seconds
@@ -1264,6 +1266,9 @@ class OrchestratorRunner:
         def set_transcript_verifier(value: Literal["decide", "record"]) -> None:
             self._transcript_verifier = value
 
+        def set_integration_ownership(value: bool) -> None:
+            self._enable_integration_ownership = value
+
         def set_verify_shell_identity(value: dict[str, str] | None) -> None:
             self._verify_shell_identity = value
 
@@ -1290,6 +1295,9 @@ class OrchestratorRunner:
                 ),
                 _transcript_verifier=ContractStateCell(
                     lambda: self._transcript_verifier, set_transcript_verifier
+                ),
+                _enable_integration_ownership=ContractStateCell(
+                    lambda: self._enable_integration_ownership, set_integration_ownership
                 ),
                 _verify_shell_identity=ContractStateCell(
                     lambda: self._verify_shell_identity, set_verify_shell_identity
@@ -3720,48 +3728,26 @@ class OrchestratorRunner:
 
     def _execution_semantics_contract(self) -> dict[str, object]:
         """Return every scalar setting that can change resumed AC effects."""
-        backend_limits = resolve_backend_limits(self._adapter.runtime_backend)
-        effective_parallel_workers = plan_fan_out_concurrency(
-            self._max_parallel_workers,
-            backend_limits,
+        return build_execution_semantics_contract(
+            adapter=self._adapter,
+            run_verify_commands=self._run_verify_commands,
+            exec_sandbox_enabled=self._exec_sandbox_enabled,
+            verify_command_timeout_seconds=self._verify_command_timeout_seconds,
+            verify_shell_identity=self._verify_shell_identity,
+            ac_retry_attempts=self._ac_retry_attempts,
+            cross_harness_redispatch_enabled=self._cross_harness_redispatch_enabled,
+            enable_decomposition=self._enable_decomposition,
+            decomposition_mode=self._decomposition_mode,
+            max_decomposition_depth=self._max_decomposition_depth,
+            max_parallel_workers=self._max_parallel_workers,
+            fat_harness_mode=self._fat_harness_mode,
+            transcript_verifier=self._transcript_verifier,
+            enable_integration_ownership=self._enable_integration_ownership,
+            shadow_replay_enabled=self._shadow_replay_enabled,
+            checkpoint_store_enabled=self._checkpoint_store is not None,
+            session_signal_hub_enabled=self._session_signal_hub is not None,
+            context_pack_enabled=self._context_pack_enabled,
         )
-        return {
-            "version": CURRENT_EXECUTION_SEMANTICS_VERSION,
-            "run_verify_commands": self._run_verify_commands,
-            "exec_sandbox_enabled": self._exec_sandbox_enabled,
-            "verify_command_timeout_seconds": self._verify_command_timeout_seconds,
-            "verify_shell_identity": (
-                dict(self._verify_shell_identity)
-                if self._verify_shell_identity is not None
-                else None
-            ),
-            "ac_retry_attempts": self._ac_retry_attempts,
-            "cross_harness_redispatch": self._cross_harness_redispatch_enabled,
-            "enable_decomposition": self._enable_decomposition,
-            "decomposition_mode": self._decomposition_mode,
-            "max_decomposition_depth": self._max_decomposition_depth,
-            "max_parallel_workers": self._max_parallel_workers,
-            "effective_parallel_workers": effective_parallel_workers,
-            "adaptive_concurrency_policy": adaptive_concurrency_policy(
-                initial_limit=effective_parallel_workers,
-                max_limit=self._max_parallel_workers,
-            ),
-            "fat_harness_mode": self._fat_harness_mode,
-            "transcript_verifier": self._transcript_verifier,
-            "shadow_replay_enabled": self._shadow_replay_enabled,
-            "checkpoint_store_enabled": self._checkpoint_store is not None,
-            "session_signal_hub_enabled": self._session_signal_hub is not None,
-            "context_pack_enabled": self._context_pack_enabled,
-            "backend_limits_backend": backend_limits.backend,
-            "backend_max_concurrency": backend_limits.max_concurrency,
-            "backend_requests_per_minute": backend_limits.requests_per_minute,
-            "backend_tokens_per_minute": backend_limits.tokens_per_minute,
-            "backend_self_governs_rate_limit": bool(
-                getattr(self._adapter, "self_governs_rate_limit", False)
-            ),
-            "usage_limit_pause_seconds": get_usage_limit_pause_seconds(),
-            "runtime_effect_capabilities": runtime_effect_capabilities_contract(self._adapter),
-        }
 
     _valid_execution_semantics_contract = staticmethod(valid_execution_semantics_contract)
     _valid_legacy_preflight_execution_semantics_contract = staticmethod(
@@ -5070,12 +5056,16 @@ class OrchestratorRunner:
                 message="Cannot start a session without a resolved project identity",
                 details={"invalid": "project_identity"},
             )
-        contract = self._build_execution_contract(
-            seed=seed,
-            authority_generation=authority_generation,
-            project_identity=project_identity,
-            runtime_handle=runtime_handle,
-        )
+        # A prior resume may have restored a pre-integration policy. Seal the
+        # new run under the same lock used to snapshot restored contracts.
+        with self._execution_contract_restore_lock:
+            self._enable_integration_ownership = True
+            contract = self._build_execution_contract(
+                seed=seed,
+                authority_generation=authority_generation,
+                project_identity=project_identity,
+                runtime_handle=runtime_handle,
+            )
         return contract, project_identity
 
     async def _emit_run_configuration_resolved(
@@ -8226,6 +8216,7 @@ class OrchestratorRunner:
             render_parallel_completion_message,
             render_parallel_verification_report,
         )
+        from ouroboros.orchestrator.parallel_reports import render_parallel_failure_message
 
         log.info(
             "orchestrator.runner.parallel_mode_enabled",
@@ -8412,6 +8403,7 @@ class OrchestratorRunner:
             execution_profile=execution_profile,
             fat_harness_mode=execution_semantics["fat_harness_mode"],
             transcript_verifier=execution_semantics["transcript_verifier"],
+            enable_integration_ownership=execution_semantics["enable_integration_ownership"],
             reasoning_effort=self._reasoning_effort,
             # Legacy model selection predates Routing D and remains active when
             # durable route ownership is unavailable (for example, configured
@@ -8687,12 +8679,7 @@ class OrchestratorRunner:
                 session_id=tracker.session_id,
                 execution_id=exec_id,
                 requested_status=SessionStatus.FAILED,
-                error_message=(
-                    "Partial failure: "
-                    f"{parallel_result.failure_count} failed, "
-                    f"{parallel_result.blocked_count} blocked, "
-                    f"{parallel_result.invalid_count} invalid"
-                ),
+                error_message=render_parallel_failure_message(parallel_result),
                 messages_processed=parallel_result.total_messages,
                 acceptance_finalizations=acceptance_finalizations,
             )
