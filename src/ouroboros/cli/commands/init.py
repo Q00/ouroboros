@@ -1100,7 +1100,8 @@ def _load_pm_seed_as_context(seed_path: Path) -> str:
     """
     result = _load_pm_seed_as_context_result(seed_path)
     if result.is_err:
-        raise ValueError(str(result.error))
+        print_error(str(result.error))
+        raise typer.Exit(1)
     return result.value
 
 

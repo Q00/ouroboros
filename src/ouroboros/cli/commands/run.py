@@ -183,6 +183,9 @@ def _load_seed_from_yaml(seed_file: Path) -> dict[str, Any]:
         with open(seed_file, encoding="utf-8") as f:
             data: dict[str, Any] = yaml.safe_load(f)
             return data
+    except UnicodeDecodeError as e:
+        print_error(f"Cannot read {seed_file}: save the file as UTF-8 and try again.")
+        raise typer.Exit(1) from e
     except Exception as e:
         print_error(f"Failed to load seed file: {e}")
         raise typer.Exit(1) from e
