@@ -17,6 +17,7 @@ import json
 
 import pytest
 
+from ouroboros.interview_calibration import InterviewCalibration
 from ouroboros.mcp.tools.subagent import (
     SubagentPayload,
     build_evaluate_subagent,
@@ -729,9 +730,19 @@ class TestBuildInterviewSubagent:
         assert "answer_simplifier" in p.prompt
         assert p.context["question_advisory_strategy"] == "plugin_child_question_first_advisory"
 
-    def test_plugin_interview_prompt_preserves_hard_facts_closure_contract(self) -> None:
-        p = build_interview_subagent(session_id="sess-123", action="start")
+    @pytest.mark.parametrize("level", [None, "foundational", "working", "fluent"])
+    def test_plugin_interview_prompt_preserves_hard_facts_closure_contract(self, level) -> None:
+        calibration = (
+            InterviewCalibration(level=level, confidence="high", evidence="user preference")
+            if level
+            else None
+        )
+        p = build_interview_subagent(
+            session_id="sess-123", action="start", language_calibration=calibration
+        )
 
+        assert "invent concrete options" in p.prompt
+        assert "Keep proposals distinct from user decisions" in p.prompt
         assert "## HARD FACTS BEFORE CLOSURE" in p.prompt
         assert "What is the exact path?" in p.prompt
         assert "Every external service the work touches has its access story stated" in p.prompt
@@ -801,6 +812,8 @@ class TestBuildInterviewQuestionAdvisorySubagents:
         assert payloads[0].context["lane_id"] == "code_context"
         assert payloads[0].context["user_question_first"] is True
         assert payloads[1].context["persona"] == "contrarian"
+        assert "Explore distinct approaches" in payloads[2].prompt
+        assert "keep proposals separate from user decisions" in payloads[2].prompt
 
     def test_requires_question_identity(self) -> None:
         with pytest.raises(ValueError, match="question_identity"):
@@ -828,6 +841,8 @@ class TestBuildGenerateSeedSubagent:
     def test_prompt_references_seed_generation(self) -> None:
         p = build_generate_seed_subagent(session_id="sess-123")
         assert "seed" in p.prompt.lower()
+        assert "design options tied to existing criteria in assumptions only" in p.prompt
+        assert "Omit it from YAML" in p.prompt
 
     def test_context_has_session_id(self) -> None:
         p = build_generate_seed_subagent(

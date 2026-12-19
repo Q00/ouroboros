@@ -254,7 +254,8 @@ def _lane_instructions(
         return (
             "Turn the question into an easy response surface: 2-3 concrete "
             "answer options or one recommended draft the user can approve or edit.",
-            "Prefer concise choices over a broad essay.",
+            "Explore distinct approaches within the user's goal, constraints and non-goals. "
+            "Show the trade-off briefly and keep proposals separate from user decisions.",
         )
     if lane_id == "architecture_implications":
         return (

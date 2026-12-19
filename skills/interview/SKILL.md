@@ -34,6 +34,12 @@ Socratic interview that turns a vague request into the goals, constraints, and a
 
 The server names the last two `seed_ready_acceptance_guard` and `restate_goal_approved` in `required_client_gates`.
 
+## Design space
+
+Use the existing ledger to separate fixed outcomes, constraints and exclusions from open choices. Clarify an uncertain boundary before relying on it. Within those limits, invent ways to make the result better, even ones the user never named. Preserve the requested ambition and, in an existing project, leave unrelated behavior alone.
+
+When a decision matters, offer distinct options with a concrete trade-off in the current question or its advisory. Respect exact server questions and stored choices. If the user delegated the choice, recommend a direction without adding a confirmation round. Record the delegation or the user's actual choice in their answer. Keep your proposal and unselected alternatives out of user decisions and Restate constraints.
+
 ## Usage
 
 ```

@@ -70,6 +70,23 @@ does not evaluate `client_gates` or include this metadata, even when
 `OUROBOROS_REQUIRE_CLIENT_GATES=1`. Do not rely on that setting to enforce
 client-gate acknowledgements on this path.
 
+### Planning within the user's constraints
+
+Suppose the user says, “Build a personal reading list. I need to see my saved
+titles offline. No network calls or sharing. You choose the layout.”
+The interviewer can compare compact rows with a shelf of locally drawn book
+spines. Rows fit more titles on screen, while spines make the list easier to
+browse visually. Fetching cover art online would break the network constraint.
+
+If acceptance criterion 1 is “I can see my saved titles offline,” the server's
+LLM can recommend compact rows and explain the trade-off in its
+optional internal `DESIGN_PLAN` array. Each entry refers to an existing criterion
+by number, starting at 1. The recommendation goes into `Seed.assumptions` as
+non-binding guidance. Neither layout becomes a requirement without user approval.
+
+This adds no interview turn, approval gate, or public Seed field. Deterministic
+generation from `session_context` or confirmed references stays unchanged.
+
 ## Fallback behavior for new runtimes without generated artifacts
 
 When adding a new runtime that does not yet have a durable instruction surface
