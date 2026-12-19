@@ -142,7 +142,7 @@ print("disposition:", mechanical.disposition.value)
 print("executed:", check.executed, "passed:", check.passed, "details:", check.details)
 ```
 
-Run this snippet with `python` in that environment. In a **temporary project**, create `tests/test_probe.py` containing the following, run the snippet once, change `2` to `1`, remove the temporary project’s `tests/__pycache__` directory to avoid stale bytecode, and run it again:
+In a **temporary project**, create a directory named `tests` and save the following code in it as `test_probe.py`. Run the diagnostic snippet above with `python` from the project root in that environment. Change `2` to `1`, remove the `__pycache__` directory inside the temporary test directory to avoid stale bytecode, and run the diagnostic again.
 
 ```python
 import unittest
