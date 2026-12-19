@@ -910,3 +910,61 @@ class TestRecoveryManager:
         assert result.is_ok
         assert result.value is not None
         assert result.value.phase == "phase1"  # Rolled back to older checkpoint
+
+    @pytest.mark.parametrize("valid_level", [2, 3])
+    async def test_recover_skips_multiple_corrupt_generations(
+        self, checkpoint_store: CheckpointStore, valid_level: int
+    ) -> None:
+        """Recovery skips a truncated current file and corrupted rollback files."""
+        seed_id = "multiple-corrupt"
+        checkpoints = [
+            CheckpointData.create(seed_id, f"phase-{step}", {"step": step})
+            for step in range(valid_level + 1)
+        ]
+        for checkpoint in checkpoints:
+            assert checkpoint_store.save(checkpoint).is_ok
+
+        paths = [
+            checkpoint_store._get_checkpoint_path(seed_id, level)
+            for level in range(valid_level + 1)
+        ]
+        paths[0].write_text('{"seed_id":')
+        for path in paths[1:valid_level]:
+            payload = json.loads(path.read_text())
+            payload["state"] = {"step": "invalid"}
+            path.write_text(json.dumps(payload))
+        before = {path: path.read_bytes() for path in paths}
+
+        result = await RecoveryManager(checkpoint_store).recover(seed_id)
+
+        assert result.is_ok
+        assert result.value == checkpoints[0]
+        assert result.value.validate_integrity().is_ok
+        assert {path: path.read_bytes() for path in paths} == before
+
+    async def test_recover_all_corrupt_generations_returns_no_payload(
+        self, checkpoint_store: CheckpointStore
+    ) -> None:
+        """All corrupt generations yield no checkpoint and remain untouched."""
+        seed_id = "all-corrupt"
+        for step in range(checkpoint_store.MAX_ROLLBACK_DEPTH + 1):
+            assert checkpoint_store.save(
+                CheckpointData.create(seed_id, f"phase-{step}", {"step": step})
+            ).is_ok
+
+        paths = [
+            checkpoint_store._get_checkpoint_path(seed_id, level)
+            for level in range(checkpoint_store.MAX_ROLLBACK_DEPTH + 1)
+        ]
+        paths[0].write_text('{"seed_id":')
+        for path in paths[1:]:
+            payload = json.loads(path.read_text())
+            payload["hash"] = "0" * 64
+            path.write_text(json.dumps(payload))
+        before = {path: path.read_bytes() for path in paths}
+
+        result = await RecoveryManager(checkpoint_store).recover(seed_id)
+
+        assert result.is_ok
+        assert result.value is None
+        assert {path: path.read_bytes() for path in paths} == before
