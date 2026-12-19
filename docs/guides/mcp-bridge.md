@@ -62,6 +62,8 @@ The child agent now has access to all upstream MCP tools during execution.
 ### MCPBridge
 
 ```python
+from pathlib import Path
+
 from ouroboros.mcp.bridge import MCPBridge, MCPBridgeConfig
 
 # Async context manager
