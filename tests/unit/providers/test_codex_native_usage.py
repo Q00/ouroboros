@@ -44,8 +44,8 @@ class _CommunicateProcess:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("process_type", [_StreamingProcess, _CommunicateProcess])
-@pytest.mark.parametrize("final_repetitions", [1, 2], ids=["single-final", "repeat-final"])
-async def test_native_usage_survives_success_paths(process_type, final_repetitions) -> None:
+@pytest.mark.parametrize("trailing_event", ["none", "repeat", "sparse"], ids=str)
+async def test_native_usage_survives_success_paths(process_type, trailing_event) -> None:
     # Official Usage/TurnCompletedEvent: openai/codex@26ad281fd1ca712e4f0c7920a6273cf18c961b8a.
     event = {
         "type": "turn.completed",
@@ -57,7 +57,12 @@ async def test_native_usage_survives_success_paths(process_type, final_repetitio
             "reasoning_output_tokens": 7,
         },
     }
-    text = "\n".join(json.dumps(event) for _ in range(final_repetitions))
+    events = [event]
+    if trailing_event == "repeat":
+        events.append(event)
+    elif trailing_event == "sparse":
+        events.append({"type": "turn.completed", "usage": {"output_tokens": 20}})
+    text = "\n".join(json.dumps(item) for item in events)
 
     async def create(*command: str, **kwargs: object):
         Path(command[command.index("--output-last-message") + 1]).write_text("Answer")

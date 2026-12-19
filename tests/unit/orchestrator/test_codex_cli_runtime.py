@@ -3071,6 +3071,42 @@ class TestCodexCliRuntime:
         assert messages[1].data["execution_id"] == "exec-router"
 
     @pytest.mark.asyncio
+    async def test_execute_task_nonzero_exit_after_partial_progress_is_error(self) -> None:
+        """A failed process preserves streamed progress and cannot report success."""
+        runtime = CodexCliRuntime(cli_path="codex", cwd="/tmp/project")
+
+        async def fake_create_subprocess_exec(*command: str, **kwargs: Any) -> _FakeProcess:
+            del command, kwargs
+            return _FakeProcess(
+                stdout_lines=[
+                    json.dumps({"type": "thread.started", "thread_id": "thread-123"}),
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {
+                                "type": "agent_message",
+                                "content": [{"text": "Working..."}],
+                            },
+                        }
+                    ),
+                ],
+                stderr_lines=[],
+                returncode=1,
+            )
+
+        with patch(
+            "ouroboros.orchestrator.codex_cli_runtime.asyncio.create_subprocess_exec",
+            side_effect=fake_create_subprocess_exec,
+        ):
+            messages = [message async for message in runtime.execute_task("Do the work")]
+
+        assert [message.type for message in messages] == ["system", "assistant", "result"]
+        assert messages[1].content == "Working..."
+        assert messages[-1].is_error
+        assert messages[-1].data["subtype"] == "error"
+        assert messages[-1].data["returncode"] == 1
+
+    @pytest.mark.asyncio
     async def test_execute_task_streams_messages_and_final_result(self) -> None:
         """Streams parsed JSON events and returns the final output file content."""
         runtime = CodexCliRuntime(cli_path="codex", cwd="/tmp/project")
