@@ -1385,6 +1385,21 @@ def workflow(
     # and whichever runs first wins.
     configure_cli_logging(debug=debug)
 
+    if dry_run:
+        from ouroboros.core.seed import Seed
+
+        seed_data = _load_seed_from_yaml(seed_file)
+        try:
+            Seed.from_dict(seed_data)
+        except Exception as e:
+            print_error(f"Invalid seed format: {e}")
+            raise typer.Exit(1) from e
+        print_info(f"Would execute workflow from: {seed_file}")
+        console.print("[muted]Dry run mode - no changes will be made[/]")
+        if debug:
+            console.print("[muted]Debug mode enabled[/]")
+        return
+
     # Validate MCP config requires orchestrator mode
     if mcp_config and not orchestrator and not resume_session:
         print_warning("--mcp-config requires --orchestrator flag. Enabling orchestrator mode.")
@@ -1428,8 +1443,6 @@ def workflow(
     else:
         # Standard workflow (placeholder)
         print_info(f"Would execute workflow from: {seed_file}")
-        if dry_run:
-            console.print("[muted]Dry run mode - no changes will be made[/]")
         if debug:
             console.print("[muted]Debug mode enabled[/]")
 
