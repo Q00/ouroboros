@@ -61,6 +61,61 @@ def test_probe_timeout_reports_only_phase_and_category(
     ]
 
 
+def test_windows_probe_timeout_reports_only_known_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from structlog.testing import capture_logs
+
+    def timeout(*args: object, **kwargs: object) -> None:
+        assert kwargs["env"][exec_sandbox._WINDOWS_PROBE_DIAGNOSTIC] == "1"  # type: ignore[index]
+        raise subprocess.TimeoutExpired(
+            cmd="synthetic-secret",
+            timeout=10,
+            stderr=b"synthetic-secret\nouroboros-probe-stage:grants\n"
+            b"ouroboros-probe-stage:synthetic-secret\n",
+        )
+
+    monkeypatch.setattr(exec_sandbox.subprocess, "run", timeout)
+    with capture_logs() as events:
+        assert exec_sandbox._probe_matrix(("launcher",), tmp_path, diagnose_windows=True) is None
+    assert events == [
+        {
+            "event": "exec_sandbox.probe_error",
+            "phase": "confined",
+            "reason": "timeout",
+            "stage": "grants",
+            "log_level": "info",
+        }
+    ]
+
+
+def test_windows_probe_marker_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ouroboros.runtime import _confine_windows
+
+    monkeypatch.delenv(_confine_windows.PROBE_DIAGNOSTIC_VARIABLE, raising=False)
+    _confine_windows._probe_stage("profile")
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv(_confine_windows.PROBE_DIAGNOSTIC_VARIABLE, "1")
+    _confine_windows._probe_stage("profile")
+    assert capsys.readouterr().err == "ouroboros-probe-stage:profile\n"
+
+
+def test_windows_probe_marker_write_failure_does_not_interrupt_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ouroboros.runtime import _confine_windows
+
+    class BrokenStderr:
+        def write(self, text: str) -> None:
+            raise BrokenPipeError("closed")
+
+    monkeypatch.setenv(_confine_windows.PROBE_DIAGNOSTIC_VARIABLE, "1")
+    monkeypatch.setattr(_confine_windows.sys, "stderr", BrokenStderr())
+    _confine_windows._probe_stage("cleanup")
+
+
 def _require_backend(*, deny_network: bool = False) -> None:
     if _WINDOWS and os.environ.get("GITHUB_ACTIONS") == "true":
         from structlog.testing import capture_logs
@@ -71,7 +126,7 @@ def _require_backend(*, deny_network: bool = False) -> None:
             reason = exec_sandbox.sandbox_unavailable_reason(deny_network=deny_network)
         if reason is SandboxUnavailableReason.SANDBOX_UNAVAILABLE:
             diagnostics = [
-                (event.get("phase"), event.get("reason"))
+                (event.get("phase"), event.get("reason"), event.get("stage"))
                 for event in events
                 if event.get("event") == "exec_sandbox.probe_error"
             ]
@@ -84,13 +139,15 @@ def _require_backend(*, deny_network: bool = False) -> None:
 
 def test_windows_ci_failure_includes_safe_probe_diagnostic(monkeypatch: pytest.MonkeyPatch) -> None:
     def unavailable(*, deny_network: bool) -> SandboxUnavailableReason:
-        exec_sandbox.log.info("exec_sandbox.probe_error", phase="confined", reason="timeout")
+        exec_sandbox.log.info(
+            "exec_sandbox.probe_error", phase="confined", reason="timeout", stage="profile"
+        )
         return SandboxUnavailableReason.SANDBOX_UNAVAILABLE
 
     monkeypatch.setitem(globals(), "_WINDOWS", True)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(exec_sandbox, "sandbox_unavailable_reason", unavailable)
-    with pytest.raises(pytest.fail.Exception, match="confined.*timeout"):
+    with pytest.raises(pytest.fail.Exception, match="confined.*timeout.*profile"):
         _require_backend()
 
 
