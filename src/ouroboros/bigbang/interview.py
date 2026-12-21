@@ -5,7 +5,6 @@ clear requirements through iterative questioning. Users control when to stop.
 """
 
 import asyncio
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -896,12 +895,9 @@ class InterviewEngine:
     _MAX_INITIAL_CONTEXT_TOTAL_CHARS = MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS
     _INITIAL_CONTEXT_SUMMARY_QUESTION = INITIAL_CONTEXT_SUMMARY_QUESTION
     suppress_tool_use_prompt_cues: bool = False
-    # When True, ``ask_next_question`` generates three persona candidates
-    # (contrarian / architect / researcher) concurrently and deterministically
-    # selects the one targeting the worst-scoring ambiguity dimension. Defaults
-    # to False for ordinary question generation with one optional repeat retry.
-    # Requires a stored per-dimension ambiguity breakdown; falls back to the
-    # single call when no breakdown or no valid candidate is available.
+    # Generate contrarian, architect and researcher candidates concurrently and
+    # select the one targeting the weakest ambiguity dimension. Without a stored
+    # breakdown or a valid candidate, the panel falls back to one call, no retry.
     question_candidate_panel: bool = False
 
     def __post_init__(self) -> None:
@@ -1173,8 +1169,11 @@ class InterviewEngine:
             ]
             cost = self._message_budget_cost(retry_messages) + AGENT_SDK_CLI_FIXED_FRAMING_CHARS
             if cost <= self._MAX_TOTAL_PROMPT_CHARS:
-                with suppress(ProviderError, TimeoutError):
+                try:
                     retry = await adapter.complete(retry_messages, prepared.config)
+                except Exception as exc:
+                    log.warning("interview.repeat_retry_failed", error_type=type(exc).__name__)
+                else:
                     if retry.is_ok:
                         question = retry.value.content.strip() or question
         log.info(

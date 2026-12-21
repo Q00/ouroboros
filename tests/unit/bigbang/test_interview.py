@@ -1749,7 +1749,15 @@ async def test_near_match_and_panel_fallback_keep_single_completion(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reply", ["Who will use it?", "  ", ProviderError("offline"), TimeoutError()]
+    "reply",
+    [
+        "Who will use it?",
+        "  ",
+        ProviderError("offline"),
+        TimeoutError(),
+        ConnectionError("provider connection lost"),
+        RuntimeError("provider unavailable"),
+    ],
 )
 async def test_unsuccessful_retry_keeps_the_question_and_history(reply: str | Exception) -> None:
     question = "Who will use it?"
@@ -1776,6 +1784,20 @@ async def test_unsuccessful_retry_keeps_the_question_and_history(reply: str | Ex
     assert "skip" in retry.args[0][-1].content
     assert retry.args[1] == first.args[1]
     assert state.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_initial_completion_exception_is_not_a_retry_failure() -> None:
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(side_effect=ConnectionError("provider connection lost"))
+    state = InterviewState(
+        interview_id="initial-failure",
+        initial_context="A tool",
+        rounds=[InterviewRound(round_number=1, question="Who?", user_response="Teachers")],
+    )
+    with pytest.raises(ConnectionError, match="provider connection lost"):
+        await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    adapter.complete.assert_awaited_once()
 
 
 @pytest.mark.asyncio
