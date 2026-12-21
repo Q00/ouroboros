@@ -839,6 +839,13 @@ def _effective_llm_backend(data: dict) -> str:
 
 def _check_credentials(data: dict, config_path: Path) -> dict[str, str]:
     backend = _effective_llm_backend(data)
+    if backend == "deferred":
+        return _health_row(
+            "Credentials",
+            "warning",
+            "Completion provider deferred (execution only). Set llm.backend or "
+            "OUROBOROS_LLM_BACKEND (for example codex or gemini) before starting an interview.",
+        )
     try:
         canonical_backend = resolve_llm_backend_name(backend)
     except ValueError as exc:

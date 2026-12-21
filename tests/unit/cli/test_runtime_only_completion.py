@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 import yaml
 
-from ouroboros.cli.commands import mcp, setup
+from ouroboros.cli.commands import mcp, setup, status
 from ouroboros.config import get_llm_backend_for_role
 from ouroboros.mcp.server.adapter import create_ouroboros_server
 from ouroboros.orchestrator.command_dispatcher import CodexCommandDispatcher
@@ -58,6 +58,52 @@ def test_explicit_mixed_selection_survives_refresh(runtime, provider):
     assert get_llm_backend_for_role("interview") == provider
     assert get_llm_backend_for_role("semantic_evaluation", explicit_backend=runtime) == provider
     assert create_agent_runtime().llm_backend == provider
+
+
+def test_health_explains_deferred_without_reading_credentials(runtime, monkeypatch):
+    configure(runtime, "--non-interactive")
+    credentials = Path.home() / ".ouroboros/credentials.yaml"
+    credentials.write_bytes(b"\xff")
+    result = CliRunner().invoke(status.app, ["health"])
+    assert result.exit_code == 0, result.output
+    assert f"Runtime backend: ok - {runtime}" in result.output
+    detail = next(line for line in result.output.splitlines() if line.startswith("Credentials:"))
+    assert "warning" in detail and "deferred" in detail
+    assert "llm.backend" in detail and "OUROBOROS_LLM_BACKEND" in detail
+    assert "claude" not in detail.lower()
+    assert "Unsupported backend" not in result.output
+
+    # A real provider override must still run its own credential check.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("OUROBOROS_LLM_BACKEND", "claude_code")
+    explicit = CliRunner().invoke(status.app, ["health"])
+    assert explicit.exit_code == 1
+    assert "credentials.yaml is not valid UTF-8" in explicit.output
+
+
+def test_deferred_health_still_fails_for_missing_runtime_cli(runtime, tmp_path, monkeypatch):
+    monkeypatch.setattr(setup, "_detect_runtimes", lambda: {runtime: str(tmp_path / "missing")})
+    configure(runtime, "--non-interactive")
+    result = CliRunner().invoke(status.app, ["health"])
+    assert result.exit_code == 1
+    assert f"Runtime backend: error - {runtime} CLI not found" in result.output
+    assert "Credentials: warning - " in result.output
+
+
+def test_deferred_preserves_explicit_stage_environment_and_launch_precedence(runtime, monkeypatch):
+    configure(runtime, "--non-interactive")
+    config = saved()
+    config["orchestrator"]["runtime_profile"] = {
+        "stages": {"evaluate": "gemini", "reflect": runtime}
+    }
+    (Path.home() / ".ouroboros/config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert get_llm_backend_for_role("reflect") == "deferred"
+    assert get_llm_backend_for_role("qa") == "gemini"
+    monkeypatch.setenv("OUROBOROS_LLM_BACKEND", "codex")
+    assert get_llm_backend_for_role("interview") == "codex"
+    assert get_llm_backend_for_role("qa") == "gemini"
+    assert get_llm_backend_for_role("qa", explicit_backend="claude_code") == "claude_code"
+    assert saved()["llm"]["backend"] == "deferred"
 
 
 def test_invalid_provider_never_writes_defaults(runtime):
