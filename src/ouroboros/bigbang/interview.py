@@ -5,6 +5,7 @@ clear requirements through iterative questioning. Users control when to stop.
 """
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -898,7 +899,7 @@ class InterviewEngine:
     # When True, ``ask_next_question`` generates three persona candidates
     # (contrarian / architect / researcher) concurrently and deterministically
     # selects the one targeting the worst-scoring ambiguity dimension. Defaults
-    # to False so the single-call path — and every existing test — is preserved.
+    # to False for ordinary question generation with one optional repeat retry.
     # Requires a stored per-dimension ambiguity breakdown; falls back to the
     # single call when no breakdown or no valid candidate is available.
     question_candidate_panel: bool = False
@@ -1142,7 +1143,8 @@ class InterviewEngine:
             if candidate is not None:
                 return Result.ok(candidate)
 
-        result = await self._require_llm_adapter().complete(messages, prepared.config)
+        adapter = self._require_llm_adapter()
+        result = await adapter.complete(messages, prepared.config)
         if result.is_err:
             log.warning(
                 "interview.question_generation_failed",
@@ -1153,30 +1155,28 @@ class InterviewEngine:
             return Result.err(result.error)
 
         question = result.value.content.strip()
-        # A failed retry preserves the original; explicit repeats remain possible.
-        if any(
-            round_data.user_response and question == round_data.question.strip()
-            for round_data in state.rounds
-        ):
+        # A pending repeat takes precedence over an older answer to the same question.
+        answer = next(
+            (r.user_response for r in reversed(state.rounds) if r.question.strip() == question),
+            None,
+        )
+        if not self.question_candidate_panel and question and (answer or "").strip():
+            guidance = (
+                "If the user requested a repeat, return the same question. Respect a request "
+                "to skip it. Otherwise build on prior answers and ask one different question "
+                "about an unresolved decision in the user's language."
+            )
             retry_messages = [
                 *messages,
                 Message(role=MessageRole.ASSISTANT, content=question),
-                Message(
-                    role=MessageRole.USER,
-                    content=(
-                        "That question was asked before. If the user requested a repeat "
-                        "or left it unanswered, respect that. Otherwise use the answers "
-                        "already given and ask a different useful question."
-                    ),
-                ),
+                Message(role=MessageRole.USER, content=guidance),
             ]
-            if (
-                self._message_budget_cost(retry_messages) + AGENT_SDK_CLI_FIXED_FRAMING_CHARS
-                <= self._MAX_TOTAL_PROMPT_CHARS
-            ):
-                retry = await self._require_llm_adapter().complete(retry_messages, prepared.config)
-                if retry.is_ok and retry.value.content.strip():
-                    question = retry.value.content.strip()
+            cost = self._message_budget_cost(retry_messages) + AGENT_SDK_CLI_FIXED_FRAMING_CHARS
+            if cost <= self._MAX_TOTAL_PROMPT_CHARS:
+                with suppress(ProviderError, TimeoutError):
+                    retry = await adapter.complete(retry_messages, prepared.config)
+                    if retry.is_ok:
+                        question = retry.value.content.strip() or question
         log.info(
             "interview.question_generated",
             interview_id=state.interview_id,
