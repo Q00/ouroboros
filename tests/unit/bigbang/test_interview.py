@@ -1638,3 +1638,66 @@ class TestSystemPromptBrownfield:
         prompt = engine._build_system_prompt(state)
 
         assert len(prompt) <= engine._MAX_SYSTEM_PROMPT_CHARS
+
+
+@pytest.mark.asyncio
+async def test_exact_answered_question_gets_one_retry() -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        side_effect=[
+            Result.ok(create_mock_completion_response(question)),
+            Result.ok(create_mock_completion_response("What should teachers be able to do?")),
+        ]
+    )
+    state = InterviewState(interview_id="repeat", initial_context="A tool")
+    state.rounds.append(InterviewRound(round_number=1, question=question, user_response="Teachers"))
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == "What should teachers be able to do?"
+    assert adapter.complete.await_count == 2
+    assert "requested a repeat" in adapter.complete.call_args.args[0][-1].content
+
+
+@pytest.mark.asyncio
+async def test_repeat_retry_failure_preserves_original() -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        side_effect=[
+            Result.ok(create_mock_completion_response(question)),
+            Result.err(ProviderError("offline", provider="test")),
+        ]
+    )
+    state = InterviewState(interview_id="repeat", initial_context="A tool")
+    state.rounds.append(InterviewRound(round_number=1, question=question, user_response="Teachers"))
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == question
+    assert adapter.complete.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["Please repeat the question", "Skip this for now"])
+async def test_retry_can_preserve_requested_repeat_or_skip(answer: str) -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(return_value=Result.ok(create_mock_completion_response(question)))
+    state = InterviewState(interview_id="repeat", initial_context="A tool")
+    state.rounds.append(InterviewRound(round_number=1, question=question, user_response=answer))
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == question
+    assert adapter.complete.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_distinct_followup_without_goal_needs_no_retry() -> None:
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        return_value=Result.ok(create_mock_completion_response("What should teachers do?"))
+    )
+    state = InterviewState(interview_id="followup")
+    state.rounds.append(
+        InterviewRound(round_number=1, question="Who will use it?", user_response="Teachers")
+    )
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == "What should teachers do?"
+    assert adapter.complete.await_count == 1

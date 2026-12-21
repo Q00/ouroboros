@@ -1153,6 +1153,30 @@ class InterviewEngine:
             return Result.err(result.error)
 
         question = result.value.content.strip()
+        # A failed retry preserves the original; explicit repeats remain possible.
+        if any(
+            round_data.user_response and question == round_data.question.strip()
+            for round_data in state.rounds
+        ):
+            retry_messages = [
+                *messages,
+                Message(role=MessageRole.ASSISTANT, content=question),
+                Message(
+                    role=MessageRole.USER,
+                    content=(
+                        "That question was asked before. If the user requested a repeat "
+                        "or left it unanswered, respect that. Otherwise use the answers "
+                        "already given and ask a different useful question."
+                    ),
+                ),
+            ]
+            if (
+                self._message_budget_cost(retry_messages) + AGENT_SDK_CLI_FIXED_FRAMING_CHARS
+                <= self._MAX_TOTAL_PROMPT_CHARS
+            ):
+                retry = await self._require_llm_adapter().complete(retry_messages, prepared.config)
+                if retry.is_ok and retry.value.content.strip():
+                    question = retry.value.content.strip()
         log.info(
             "interview.question_generated",
             interview_id=state.interview_id,
