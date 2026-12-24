@@ -1770,6 +1770,11 @@ ouroboros status health
 
 `status health` exits with status `0` when no check is `error`; it exits with status `1` if any check is `error`. Warnings, such as a missing database file that will be created on first run or an empty template credential value, are rendered in the table but do not fail the command.
 
+For the `codex` runtime, a nonblank `OUROBOROS_CODEX_CLI_PATH` takes precedence
+over `orchestrator.codex_cli_path`. If the override points to a missing executable,
+the check reports that path and exits with status `1`. Unset the override or leave
+it blank to use the saved path.
+
 **Representative Output:**
 
 ```
