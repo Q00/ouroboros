@@ -1243,7 +1243,7 @@ def undo() -> None:
     keeps the previous file as config.yaml.bak; undo swaps it back in,
     so running undo twice redoes the change.
     """
-    from ouroboros.config.models import get_config_dir
+    from ouroboros.config.models import get_config_dir, resolve_event_store_path
 
     config_path = get_config_dir() / "config.yaml"
     backup_path = get_config_dir() / "config.yaml.bak"
@@ -1261,16 +1261,17 @@ def undo() -> None:
     except UnicodeError:
         print_error("Backup must be UTF-8 encoded — undo aborted.")
         raise typer.Exit(1) from None
-    config_path.write_bytes(backup_bytes)
     try:
         from ouroboros.config.loader import load_config
 
-        load_config()
+        load_config(backup_path)
+        # Both files share the same base directory for relative database paths.
+        resolve_event_store_path(backup_path)
     except Exception as exc:
-        config_path.write_bytes(current_bytes)
         print_error(f"Backup is not a valid config — undo aborted.\n{exc}")
         raise typer.Exit(1) from None
     # Swap: the replaced config becomes the new backup, so undo ↔ redo.
+    config_path.write_bytes(backup_bytes)
     backup_path.write_bytes(current_bytes)
     print_success("Restored previous configuration (run undo again to redo).")
 
