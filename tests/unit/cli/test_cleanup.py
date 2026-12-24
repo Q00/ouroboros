@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from ouroboros.cli.main import app
@@ -136,6 +137,33 @@ class TestCleanupCommand:
         assert result.exit_code == 0
         assert "Would remove" in result.output
         assert Path(workspace.worktree_path).exists()
+
+    @pytest.mark.parametrize(("phase", "flags"), [("complete", ()), ("blocked", ("--state-all",))])
+    def test_dry_run_lists_state_removed_with_worktree(
+        self, tmp_path: Path, phase: str, flags: tuple[str, ...]
+    ) -> None:
+        repo_root = tmp_path / "repo"
+        worktree_root = tmp_path / "worktrees"
+        _init_repo(repo_root)
+        workspace = _make_auto_workspace(repo_root, worktree_root, "auto_preview11111")
+        state = tmp_path / "data" / f"{workspace.durable_id}.json"
+        state.parent.mkdir()
+        state.write_text(json.dumps({"phase": phase}), encoding="utf-8")
+
+        with patch("ouroboros.cli.commands.cleanup.print_info") as info:
+            preview = self._run(worktree_root, state.parent, "--dry-run", *flags)
+        assert preview.exit_code == 0
+        info.assert_any_call(f"Would remove session state {state}")
+        assert "1 state file(s)" in preview.output
+        assert Path(workspace.worktree_path).exists()
+        assert workspace.branch in _git(repo_root, "branch", "--list", workspace.branch)
+        assert state.exists()
+
+        result = self._run(worktree_root, state.parent, *flags)
+        assert result.exit_code == 0
+        assert "1 state file(s)" in result.output
+        assert not Path(workspace.worktree_path).exists()
+        assert not state.exists()
 
     def test_keeps_unmerged_worktree_unless_forced(self, tmp_path: Path) -> None:
         repo_root = tmp_path / "repo"
@@ -344,7 +372,19 @@ class TestCleanupCommand:
         state = data_root / "auto_live11111111.json"
         state.write_text(json.dumps({"phase": "complete"}), encoding="utf-8")
 
+        # Removing the same session ID in another repo must not orphan this state.
+        other_repo = tmp_path / "other"
+        _init_repo(other_repo)
+        other = _make_auto_workspace(other_repo, worktree_root, workspace.durable_id)
+        preview = self._run(worktree_root, data_root, "--dry-run")
+        assert preview.exit_code == 0
+        assert "0 state file(s)" in preview.output
+        assert "Would remove session state" not in preview.output
+        assert state.exists()
+
         result = self._run(worktree_root, data_root)
 
         assert result.exit_code == 0
+        assert not Path(other.worktree_path).exists()
+        assert worktree_path.exists()
         assert state.exists()

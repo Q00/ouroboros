@@ -1060,6 +1060,9 @@ Safety rules:
 - Branches are only deleted via safe `git branch -d` (fully merged); unmerged branches always survive.
 - Without `--force`, only worktrees whose branch is fully merged are removed.
 - State files are pruned only when the session is terminal and its worktree is gone (default: `complete` only).
+- `--dry-run` also lists state files that would become eligible when the same
+  cleanup removes their worktrees. A worktree kept for the same session ID in
+  another repository still protects the state file.
 
 **Options:**
 
