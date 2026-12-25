@@ -853,6 +853,8 @@ class TestBuildReviewPrompt:
         )
         prompt = _build_review_prompt(conflicts, level_ctx, 1)
 
+        assert "integration_passed" not in prompt
+        assert "Respond with the JSON block after completing your review and any fixes." in prompt
         assert "Level 1" in prompt
         assert "src/app.py" in prompt
         assert "AC 1" in prompt
@@ -869,6 +871,20 @@ class TestBuildReviewPrompt:
         prompt = _build_review_prompt(conflicts, level_ctx, 2)
         assert "a.py" in prompt
         assert "b.py" in prompt
+
+    def test_integration_contract_adds_whole_product_review(self):
+        level_ctx = LevelContext(level_number=1, completed_acs=())
+        prompt = _build_review_prompt(
+            [],
+            level_ctx,
+            1,
+            integration_context="Goal\nBuild a cohesive application",
+        )
+
+        assert '"integration_passed": false' in prompt
+        assert "Whole Product Integration Contract" in prompt
+        assert "Build a cohesive application" in prompt
+        assert "end-to-end user flow" in prompt
 
 
 # =============================================================================
@@ -930,11 +946,11 @@ class TestParseReviewResponse:
     def test_invalid_json_fallback(self):
         response = "I couldn't parse anything, but here's my review."
         review = _parse_review_response(response, [], 1, 2.0, None)
-        assert review.review_summary == response
+        assert review.review_summary == "Coordinator review failed: unusable review output"
 
     def test_empty_response_fallback(self):
         review = _parse_review_response("", [], 1, 0.5, None)
-        assert review.review_summary == "No review output"
+        assert review.review_summary == "Coordinator review failed: unusable review output"
 
     def test_unresolved_conflicts_stay_unresolved(self):
         response = '```json\n{"review_summary": "x", "fixes_applied": [], "warnings_for_next_level": [], "conflicts_resolved": ["a.py"]}\n```'
@@ -956,6 +972,63 @@ class TestParseReviewResponse:
 
 class TestRunReview:
     """Tests for LevelCoordinator.run_review()."""
+
+    @pytest.mark.asyncio
+    async def test_long_seed_keeps_all_sections_in_runtime_prompt(self) -> None:
+        from ouroboros.core.seed import Seed
+        from ouroboros.execution.integration_ownership import build_integration_contract
+
+        scope = {
+            "goal": "Review the assembly",
+            "constraints": ["가" * 4_001] * 8 + ["Keep local edits"],
+            "acceptance_criteria": ["The controls work", "The shell works"],
+            "assumptions": ["Desktop only"],
+            "expected_experience": ["Instant startup"],
+        }
+        seed = Seed.from_dict(
+            {
+                "goal": scope["goal"],
+                "constraints": scope["constraints"],
+                "acceptance_criteria": scope["acceptance_criteria"],
+                "sourced_scope": scope,
+                "requester_answers": [{"question": "OS?", "answer": "Linux"}],
+                "ontology_schema": {"name": "App", "description": "Test"},
+                "metadata": {"ambiguity_score": 0.1},
+            }
+        )
+        contract = build_integration_contract(seed)
+        assert contract.constraints[0] == "가" * 3_997 + "..."
+        runtime = _StubCoordinatorRuntime(
+            (
+                AgentMessage(
+                    type="result",
+                    content='{"integration_passed":true,"review_summary":"OK","fixes_applied":[],"warnings_for_next_level":[],"conflicts_resolved":[]}',
+                    data={"subtype": "success"},
+                ),
+            )
+        )
+        await LevelCoordinator(runtime).run_review(
+            execution_id="exec_long_seed",
+            conflicts=[FileConflict(file_path="(assembled product)", ac_indices=(0, 1))],
+            level_context=LevelContext(level_number=2, completed_acs=()),
+            level_number=2,
+            integration_context=contract.to_prompt_text(),
+        )
+
+        assert len(runtime.calls) == 1
+        prompt = str(runtime.calls[0]["prompt"])
+        assert "exactly one JSON object" in prompt
+        assert "one fenced block labeled json" in prompt
+        assert "Do not add prose before or after it, or any additional blocks." in prompt
+        block = prompt.split("## Whole Product Integration Contract\n", 1)[1].split(
+            "\n\n## Integration Review", 1
+        )[0]
+        assert len(block) == 32_000
+        assert "- Keep local edits" in block
+        assert "Acceptance criteria\n- The controls work\n- The shell works" in block
+        assert "Assumptions\n- Desktop only" in block
+        assert "Requester answers\n- OS?: Linux" in block
+        assert "Expected experience\n- Instant startup" in block
 
     @pytest.mark.asyncio
     async def test_review_usage_is_included_in_generation_total(

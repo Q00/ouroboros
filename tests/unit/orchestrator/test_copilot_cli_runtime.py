@@ -96,10 +96,16 @@ def test_build_command_omits_model_flag_when_no_model_set() -> None:
 
 def test_build_command_maps_anthropic_hyphen_id_to_dotted_form() -> None:
     runtime = _make_runtime(model="claude-opus-4-6")
-    command = runtime._build_command(
-        output_last_message_path="/tmp/ignored",
-        prompt="task",
-    )
+    catalog = [CopilotModel(id="claude-opus-4.6", family="claude-opus-4.6")]
+
+    with patch(
+        "ouroboros.copilot.model_discovery.list_copilot_models",
+        return_value=catalog,
+    ):
+        command = runtime._build_command(
+            output_last_message_path="/tmp/ignored",
+            prompt="task",
+        )
     idx = command.index("--model")
     assert command[idx + 1] == "claude-opus-4.6"
 
