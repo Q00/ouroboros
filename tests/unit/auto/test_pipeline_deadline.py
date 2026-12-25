@@ -568,3 +568,63 @@ async def test_retired_phase_resume_explains_itself_even_when_the_deadline_expir
     assert "ouroboros_job_status" in result.blocker
     assert "pipeline_timeout" not in result.blocker
     assert state.last_tool_name == "retired_phase_migration"
+
+
+@pytest.mark.asyncio
+async def test_subsecond_budget_covers_multiple_interview_requests(tmp_path, monkeypatch) -> None:
+    """A fractional pipeline budget bounds the whole multi-request interview."""
+    from types import SimpleNamespace
+
+    import ouroboros.auto.pipeline as pipeline_module
+    import ouroboros.auto.state as state_module
+
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr(pipeline_module, "time", clock)
+    monkeypatch.setattr(state_module, "time", clock)
+    state = AutoPipelineState(goal="Build a CLI", cwd=str(tmp_path))
+    state.transition(AutoPhase.INTERVIEW, "starting interview")
+    state.deadline_at = now + 0.25
+    requests = []
+    cancelled = asyncio.Event()
+    timeouts = []
+    second_started = asyncio.Event()
+
+    async def record_wait(coro, timeout):
+        nonlocal now
+        timeouts.append(timeout)
+        driver_task = asyncio.create_task(coro)
+        await second_started.wait()
+        now += timeout + 0.01
+        driver_task.cancel()
+        await asyncio.gather(driver_task, return_exceptions=True)
+        raise TimeoutError
+
+    monkeypatch.setattr(pipeline_module, "wait_for_pausable", record_wait)
+
+    class Driver:
+        progress_callback = None
+
+        async def run(self, state, ledger):
+            requests.append("first")
+            requests.append("second")
+            second_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    pipeline = AutoPipeline(Driver(), _unused_seed_generator)
+    task = asyncio.create_task(pipeline.run(state))
+    try:
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        result = await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert timeouts == [pytest.approx(0.25)]
+    assert requests == ["first", "second"]
+    assert cancelled.is_set()
+    assert state.phase == AutoPhase.BLOCKED
+    assert "pipeline_timeout" in (result.blocker or "")
