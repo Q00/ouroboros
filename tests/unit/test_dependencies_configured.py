@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import shlex
 import tomllib
 
 import pytest
@@ -107,6 +108,33 @@ def test_dev_dependency_group_omits_litellm_extra():
     dev_deps = pyproject.get("dependency-groups", {}).get("dev", [])
 
     assert not any("ouroboros-ai[" in dep and "litellm" in dep for dep in dev_deps)
+
+
+def test_contributor_sync_examples_respect_declared_profile_conflicts() -> None:
+    """Setup commands must not select the mutually exclusive MCP profiles."""
+    root = Path(__file__).resolve().parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    guide = (root / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    commands = re.findall(r"\buv sync[^\n`]*", guide)
+    assert commands, "No contributor setup commands found"
+    for command in commands:
+        args = shlex.split(command, comments=True)
+        selected: set[tuple[str, str]] = set()
+        for index, arg in enumerate(args):
+            if arg == "--all-extras":
+                selected.update(
+                    ("extra", name) for name in project["project"]["optional-dependencies"]
+                )
+            for option, kind in (("--extra", "extra"), ("--group", "group")):
+                if arg == option:
+                    selected.add((kind, args[index + 1]))
+                elif arg.startswith(f"{option}="):
+                    selected.add((kind, arg.split("=", 1)[1]))
+        for conflict in project["tool"]["uv"]["conflicts"]:
+            incompatible = {next(iter(item.items())) for item in conflict}
+            assert not incompatible <= selected, (
+                f"Contributor setup command selects conflicting profiles: {command!r}: {conflict}"
+            )
 
 
 def test_litellm_test_dependency_group_uses_exact_pinned_public_extra():
