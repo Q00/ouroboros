@@ -66,6 +66,9 @@ from ouroboros.cli.commands.ooo_bridges import (
 )
 from ouroboros.cli.commands.setup_atomic_restore import restore_hermes, restore_hermes_receipt
 from ouroboros.cli.commands.setup_completion import print_setup_completion
+from ouroboros.cli.commands.setup_runtime_only import (
+    setup_runtime_only_backend as _setup_runtime_only_backend,
+)
 from ouroboros.cli.formatters import console
 from ouroboros.cli.formatters.panels import (
     print_error,
@@ -3833,54 +3836,6 @@ def _setup_gemini(gemini_path: str) -> None:
     _install_runtime_instruction_artifact("gemini")
 
 
-def _setup_runtime_only_backend(
-    backend: str, cli_path: str | None, cli_config_key: str | None
-) -> None:
-    """Configure runtime setup for Antigravity, Grok, Zcode, or host.
-
-    This setup path intentionally sets only ``orchestrator.runtime_backend`` and
-    (when applicable) the CLI path. Antigravity and Grok are runtime-only; Zcode
-    also supports explicit LLM-completion selection, but setup does not silently
-    move ``llm.backend`` because that changes authoring/evaluation traffic.
-    ``host`` has no CLI at all — pass ``cli_path=None, cli_config_key=None`` for
-    it. No setup-owned instruction artifact is installed yet — a documented gap
-    in ``docs/runtime-guides/skill-capability-guides.md``.
-    """
-    from ouroboros.config.loader import create_default_config, ensure_config_dir
-
-    config_dir = ensure_config_dir()
-    config_path = config_dir / "config.yaml"
-
-    if config_path.exists():
-        config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    else:
-        create_default_config(config_dir)
-        config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-
-    if not isinstance(config_dict, dict):
-        print_error(
-            f"~/.ouroboros/config.yaml top-level is not a mapping — aborting {backend} setup."
-        )
-        return
-
-    orch = config_dict.get("orchestrator")
-    if not isinstance(orch, dict):
-        orch = {}
-        config_dict["orchestrator"] = orch
-    orch["runtime_backend"] = backend
-    if cli_path is not None and cli_config_key is not None:
-        orch[cli_config_key] = cli_path
-
-    with config_path.open("w", encoding="utf-8") as f:
-        yaml.dump(config_dict, f, default_flow_style=False, sort_keys=False)
-
-    if cli_path is not None:
-        print_success(f"Configured {backend} runtime (CLI: {cli_path})")
-    else:
-        print_success(f"Configured {backend} runtime (no CLI — host-driven dispatch)")
-    print_info(f"Config saved to: {config_path}")
-
-
 def _setup_host() -> bool:
     """Configure the CLI-less host runtime and its setup-owned MCP launchers."""
     import sys
@@ -3890,14 +3845,26 @@ def _setup_host() -> bool:
     return setup_host(sys.modules[__name__])
 
 
-def _setup_antigravity(antigravity_path: str) -> None:
+def _setup_antigravity(
+    antigravity_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
+) -> None:
     """Configure Ouroboros for the Antigravity CLI (``agy``) runtime."""
-    _setup_runtime_only_backend("antigravity", antigravity_path, "antigravity_cli_path")
+    _setup_runtime_only_backend(
+        "antigravity",
+        antigravity_path,
+        "antigravity_cli_path",
+        llm_backend=llm_backend,
+        non_interactive=non_interactive,
+    )
 
 
-def _setup_grok(grok_path: str) -> None:
+def _setup_grok(
+    grok_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
+) -> None:
     """Configure Ouroboros for the Grok Build CLI (``grok``) runtime."""
-    _setup_runtime_only_backend("grok", grok_path, "grok_cli_path")
+    _setup_runtime_only_backend(
+        "grok", grok_path, "grok_cli_path", llm_backend=llm_backend, non_interactive=non_interactive
+    )
 
 
 def _setup_zcode(zcode_path: str) -> None:
@@ -4759,6 +4726,10 @@ def setup(
             help="Codex MCP config mode: auto preserves native-Windows safety and user entries; http explicitly writes the native-Windows loopback URL; preserve skips MCP changes; stdio replaces with the managed entry on supported hosts.",
         ),
     ] = "auto",
+    llm_backend: Annotated[
+        str | None,
+        typer.Option("--llm-backend", help="Grok/Antigravity completion provider or deferred."),
+    ] = None,
     preserve_existing_llm: Annotated[
         bool,
         typer.Option(
@@ -4877,6 +4848,15 @@ def setup(
                 "  • GJC CLI:     npm install -g gajae-code"
             )
             raise typer.Exit(1)
+
+    if llm_backend is not None and selected not in (
+        "antigravity",
+        "agy",
+        "grok",
+        "grok_cli",
+        "grok_build",
+    ):
+        raise typer.BadParameter("--llm-backend requires Grok or Antigravity setup.")
 
     # Validate selection
     if selected in ("claude", "claude_code"):
@@ -5033,7 +5013,9 @@ def setup(
                 "orchestrator.antigravity_cli_path."
             )
             raise typer.Exit(1)
-        _setup_antigravity(antigravity_path)
+        _setup_antigravity(
+            antigravity_path, llm_backend=llm_backend, non_interactive=non_interactive
+        )
     elif selected in ("grok", "grok_cli", "grok_build"):
         grok_path = available.get("grok")
         if not grok_path:
@@ -5043,7 +5025,7 @@ def setup(
                 "OUROBOROS_GROK_CLI_PATH, or configure orchestrator.grok_cli_path."
             )
             raise typer.Exit(1)
-        _setup_grok(grok_path)
+        _setup_grok(grok_path, llm_backend=llm_backend, non_interactive=non_interactive)
     elif selected in ("zcode", "zcode_cli"):
         zcode_path = available.get("zcode")
         if not zcode_path:

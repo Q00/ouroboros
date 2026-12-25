@@ -347,6 +347,24 @@ ouroboros setup [OPTIONS]
 | `--non-interactive` | Skip interactive prompts (for scripted installs) |
 | `--mcp-mode TEXT` | Codex MCP config mode: `auto` (default), `preserve`, `stdio`, or native-Windows-only explicit `http` |
 
+For Grok Build and Antigravity, setup asks which provider should handle
+interview questions, seed generation, semantic evaluation and reflection.
+Press Enter to keep the saved choice. With no saved choice, Enter or
+`--non-interactive` saves `llm.backend: deferred`. You can execute runtime
+tasks without a completion provider. A step that requests a completion will
+stop locally and explain how to configure one.
+
+Use `ouroboros setup --runtime grok --llm-backend codex --non-interactive`
+only if you want Codex to handle completions. Substitute `antigravity` for
+`grok` as needed. The setup option accepts the [configured backend values](config-reference.md#llm)
+including `deferred`. Existing files with `claude_code` may reflect an earlier
+default or a deliberate choice. To opt out, explicitly select `deferred`.
+
+Restart your MCP server with `ouroboros mcp serve` to inherit these settings.
+Check environment overrides and launcher arguments first. The repository
+`.mcp.json` passes `--runtime claude-cli --llm-backend claude_code`, which
+overrides the saved selection. Setup leaves host launchers unchanged.
+
 For Pi, setup also installs `~/.pi/agent/extensions/ouroboros-ooo-bridge.ts`.
 Restart Pi or run `/reload` and interactive Pi/roach-pi sessions can dispatch
 `ooo ...` commands into Ouroboros through the shared skill router.
@@ -1224,7 +1242,7 @@ ouroboros config show orchestrator
 
 ### `config backend`
 
-Show or switch the runtime backend by delegating to that backend's setup flow. The setup policy decides whether `llm.backend` also changes. Runtime-only backends such as Antigravity, Grok, and Zcode always update only the orchestrator runtime and preserve the existing completion backend.
+Show or switch the runtime backend by delegating to that backend's setup flow. The setup policy decides whether `llm.backend` also changes. Antigravity, Grok, and Zcode preserve an existing completion selection. With no saved selection, Grok and Antigravity defer completions.
 
 ```bash
 ouroboros config backend [BACKEND]
@@ -1758,6 +1776,11 @@ record; malformed CLI limits or workspace values return exit code `64`.
 ### `status health`
 
 Check local system health. The command validates configuration, checks the configured database path, verifies the effective runtime CLI is reachable after applying `OUROBOROS_AGENT_RUNTIME` / `OUROBOROS_RUNTIME` and runtime-specific `OUROBOROS_*_CLI_PATH` overrides, and confirms that credentials for the active LLM provider are present without printing key material. CLI-authenticated backends such as Copilot are reported as local CLI authentication rather than requiring an API key.
+
+When the effective completion selection is `deferred`, the credentials check
+reports an execution-only warning and skips the credentials file. Set
+`llm.backend` or `OUROBOROS_LLM_BACKEND` to a completion provider before
+starting an interview. Runtime and database errors still fail the command.
 
 For file-backed credentials, `status health` reads `credentials.yaml` as UTF-8.
 Invalid UTF-8, invalid YAML, and read failures produce fixed diagnostics without
