@@ -79,10 +79,11 @@ def render_assumptions_section(contract: SeedContract) -> str:
         return ""
     assumptions_text = "\n".join(f"- {assumption}" for assumption in contract.assumptions)
     return f"""## Assumptions (non-binding)
-Nobody confirmed these. They are guesses on the requester's behalf,
-not requirements. An assumption is a default only where the code itself settles nothing;
-follow the issue and the code over any assumption, and override the assumption when they
-say otherwise.
+Nobody confirmed these. An assumption is a default only where the code itself settles nothing.
+Always follow the issue and the code over any assumption, and override the assumption
+when they say otherwise. Design options suggest ways to meet existing criteria.
+Discard any option that conflicts with the goal, constraints or user decisions,
+or needs new permissions.
 {assumptions_text}"""
 
 

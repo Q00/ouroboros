@@ -22,9 +22,10 @@ OPENING_INSTRUCTION = (
     "Return only JSON with key interpretations containing exactly two distinct, "
     "competing interpretations of the user's request. Each object must contain "
     "interpretation, evidence, and uncertainty, all concise single-line strings. "
-    "Use the user's language. Evidence must refer only to the provided context; "
-    "mark any missing information as uncertainty. Do not recommend either one, "
-    "claim user confirmation, invent requirements, or include other keys."
+    "Use the user's language. Evidence must refer only to the provided context. "
+    "Explore different ways to meet the goal within stated constraints and exclusions. "
+    "Mark new ideas and missing information as uncertainty. Do not recommend either one, "
+    "claim user confirmation, or include other keys."
 )
 
 

@@ -112,12 +112,11 @@ AGENT_SDK_CLI_SAFE_PROMPT_CHARS = 14_000
 # that round: in a late round with a stored ambiguity snapshot, the response
 # format was silently dropped from the prompt that needed it most.
 RESPONSE_CONTRACT = (
-    "Response contract: emit exactly ONE question and end with it. "
-    "Never announce implementation work — another agent does that later."
+    "To reduce ambiguity, emit exactly ONE question and end with it. "
+    "Never announce implementation work."
 )
 
 _TOOLLESS_INTERVIEW_BASE_PROMPT = """## Role Boundaries
-- You are only an interviewer.
 - Generate exactly one Socratic question that reduces requirements ambiguity.
 - Do not explore files, commands, repositories, APIs, tools, or external systems.
 - Do not ask to inspect implementation details unless the caller already supplied those details.
@@ -1512,24 +1511,21 @@ class InterviewEngine:
         )
         prompt_initial_context = self._initial_context_for_system_prompt(context_for_prompt)
 
-        # For first round, add explicit instruction to start directly with a question
-        if effective_round_number == 1:
-            dynamic_header = (
-                f"You are an expert requirements engineer conducting a Socratic interview.\n\n"
-                f"CRITICAL: Start your FIRST response with a DIRECT QUESTION about the project. "
-                f'Do NOT introduce yourself. Do NOT say "I\'ll conduct" or "Let me ask". '
-                f"Just ask a specific, clarifying question immediately.\n\n"
-                f"This is {round_info}. Your ONLY job is to ask questions that reduce ambiguity.\n\n"
-                f"{RESPONSE_CONTRACT}\n\n"
-                f"Initial context: {prompt_initial_context}\n"
-            )
-        else:
-            dynamic_header = (
-                f"You are an expert requirements engineer conducting a Socratic interview.\n\n"
-                f"This is {round_info}. Your ONLY job is to ask questions that reduce ambiguity.\n\n"
-                f"{RESPONSE_CONTRACT}\n\n"
-                f"Initial context: {prompt_initial_context}\n"
-            )
+        # The base prompt can be trimmed entirely. Keep the design space next
+        # to the question contract for both standard and toolless interviews.
+        opening = (
+            "CRITICAL: Start your FIRST response with a DIRECT QUESTION about the project. "
+            "Skip introductions and preambles.\n\n"
+            if effective_round_number == 1
+            else ""
+        )
+        dynamic_header = (
+            f"You are an expert requirements engineer conducting a Socratic interview. {round_info}.\n"
+            f"{opening}{RESPONSE_CONTRACT}\n"
+            "Clarify limits first. Offer new options within the user's goal, constraints "
+            "and non-goals.\n\n"
+            f"Initial context: {prompt_initial_context}\n"
+        )
 
         if language_calibration is not None:
             dynamic_header += f"\n\n{language_calibration.prompt_guidance()}"

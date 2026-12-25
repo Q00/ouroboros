@@ -24,6 +24,12 @@ ooo seed [session_id]
 
 ## Instructions
 
+### Planning inside the agreed scope
+
+Keep the user's outcomes, constraints and exclusions fixed. For open or delegated choices, explore original ways to achieve those outcomes. Prefer a coherent design that preserves the requested ambition. Drop rejected ideas and any proposal that needs a change of scope or permission.
+
+When drafting YAML yourself, place recommendations only in `assumptions`, each tied to an existing acceptance criterion by number with its benefit and cost. When the server supplies the Seed, preserve it as returned. Present any design options separately from approved requirements. Never put a suggestion in `approved_constraints` or `session_context` as a user decision.
+
 ### Python Runtime (Required)
 
 Define this resolver in the same shell before running any shell snippet below, and call `ouroboros_python` with every argument quoted. It accepts only Python 3.12 or newer and falls back to uv.
