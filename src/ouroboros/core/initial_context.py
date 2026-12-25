@@ -102,6 +102,14 @@ def load_pm_seed_as_context(seed_path: Path) -> Result[str, ValidationError]:
     """Load a PMSeed artifact and convert it into dev-interview context."""
     try:
         raw_data = yaml.safe_load(seed_path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        return Result.err(
+            ValidationError(
+                f"Cannot read {seed_path}: save the file as UTF-8 and try again.",
+                field="initial_context",
+                value=str(seed_path),
+            )
+        )
     except (OSError, yaml.YAMLError) as exc:
         return Result.err(
             ValidationError(
@@ -166,6 +174,14 @@ def resolve_initial_context_input(
         if suffix in _PM_SEED_SUFFIXES:
             try:
                 raw_data = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
+            except UnicodeDecodeError:
+                return Result.err(
+                    ValidationError(
+                        f"Cannot read {candidate_path}: save the file as UTF-8 and try again.",
+                        field="initial_context",
+                        value=str(candidate_path),
+                    )
+                )
             except (OSError, yaml.YAMLError) as exc:
                 return Result.err(
                     ValidationError(

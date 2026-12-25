@@ -54,3 +54,111 @@ def test_invalid_utf8_seed_remains_a_cli_error(tmp_path: Path) -> None:
     seed.write_bytes(b"goal: \xff\n")
     with pytest.raises(typer.Exit):
         run._load_seed_from_yaml(seed)
+
+
+def test_workflow_ir_invalid_utf8_is_actionable_and_does_not_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from ouroboros.cli.commands import workflow_ir
+
+    seed = tmp_path / "broken.yaml"
+    seed.write_bytes(b"acceptance_criteria: \xff\n")
+    called = False
+
+    def project(*args: object, **kwargs: object) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(workflow_ir, "workflow_spec_from_seed", project)
+    result = CliRunner().invoke(workflow_ir.app, [str(seed)])
+    assert result.exit_code != 0
+    assert seed.name in result.output
+    assert "UTF-8" in result.output
+    assert "Traceback" not in result.output
+    assert not called
+
+
+def test_initial_context_invalid_utf8_is_actionable(tmp_path: Path) -> None:
+    from ouroboros.core.initial_context import resolve_initial_context_input
+
+    seed = tmp_path / "pm_seed_broken.yaml"
+    seed.write_bytes(b"acceptance_criteria: \xff\n")
+    result = resolve_initial_context_input(str(seed))
+    assert result.is_err
+    assert seed.name in result.error.message
+    assert "UTF-8" in result.error.message
+
+
+@pytest.mark.parametrize("reader", [init._load_pm_seed_as_context, run._load_seed_from_yaml])
+def test_invalid_seed_readers_report_utf8_and_stop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], reader: object
+) -> None:
+    seed = tmp_path / "broken.yaml"
+    seed.write_bytes(b"goal: \xff\n")
+    with pytest.raises(typer.Exit) as exc:
+        reader(seed)  # type: ignore[operator]
+    assert exc.value.exit_code != 0
+    output = capsys.readouterr().out
+    assert seed.name in output
+    assert "UTF-8" in output
+    assert "Traceback" not in output
+
+
+@pytest.mark.parametrize("select_broken", [False, True])
+def test_discovered_invalid_pm_seed_only_fails_when_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, select_broken: bool
+) -> None:
+    from typer.testing import CliRunner
+
+    monkeypatch.chdir(tmp_path)
+    broken = Path("pm_seed_broken.yaml")
+    broken.write_bytes(b"goal: \xff\n")
+    valid = Path("pm_seed_valid.yaml")
+    valid.write_text("product_name: Valid Product\ngoal: A valid goal\n", encoding="utf-8")
+    monkeypatch.setattr(init, "_has_dev_seed", lambda _: False)
+    monkeypatch.setattr(init, "_find_pm_seeds", lambda _: [broken, valid])
+    monkeypatch.setattr(init.Confirm, "ask", lambda *_args, **_kwargs: select_broken)
+    monkeypatch.setattr(init.Prompt, "ask", lambda *_args, **_kwargs: "1")
+    contexts: list[str] = []
+
+    async def interview(context: str, *args: object, **kwargs: object) -> None:
+        contexts.append(context)
+
+    monkeypatch.setattr(init, "_run_interview", interview)
+    result = CliRunner().invoke(init.app, ["start", "Build a useful application"])
+
+    assert "Valid Product" in result.output
+    if select_broken:
+        assert result.exit_code != 0
+        assert broken.name in result.output
+        assert "UTF-8" in result.output
+        assert "Traceback" not in result.output
+        assert contexts == []
+    else:
+        assert result.exit_code == 0, result.output
+        assert contexts == ["Build a useful application"]
+
+
+def test_init_rejects_invalid_context_before_interview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    seed = tmp_path / "broken.yaml"
+    seed.write_bytes(b"goal: \xff\n")
+    monkeypatch.setattr(init, "_has_dev_seed", lambda _: True)
+    called = False
+
+    async def interview(*args: object, **kwargs: object) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(init, "_run_interview", interview)
+    result = CliRunner().invoke(init.app, ["start", str(seed)])
+    assert result.exit_code != 0
+    assert seed.name in result.output
+    assert "UTF-8" in result.output
+    assert "Traceback" not in result.output
+    assert not called
