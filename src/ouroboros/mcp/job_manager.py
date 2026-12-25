@@ -182,8 +182,7 @@ def _drain_interrupted_data() -> dict[str, Any]:
     )
 
 
-logger = logging.getLogger(__name__)
-log = structlog.get_logger(__name__)
+logger, log = logging.getLogger(__name__), structlog.get_logger(__name__)
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -427,6 +426,7 @@ class JobManager:
         self._monitor_terminalized_jobs: set[str] = set()
         self._drained_job_ids: set[str] = set()
         self._recovery_locks: dict[str, asyncio.Lock] = {}
+        self._initialization_lock = asyncio.Lock()
         self._initialized = False
         self._known_job_ids: set[str] = set()
         self._reserved_job_ids: set[str] = set()
@@ -470,7 +470,6 @@ class JobManager:
                 links=links,
             )
             return
-
         links = existing.links
         if links_data:
             links = JobLinks(
@@ -504,7 +503,11 @@ class JobManager:
         )
 
     async def _ensure_initialized(self) -> None:
-        if not self._initialized:
+        if self._initialized:
+            return
+        async with self._initialization_lock:
+            if self._initialized:
+                return
             await self._event_store.initialize()
             self._initialized = True
 
@@ -605,7 +608,6 @@ class JobManager:
         intended_terminal: tuple[str, dict[str, Any]] | None = None
         try:
             await self.update_status(job_id, JobStatus.RUNNING, f"Running {job_type}")
-
             try:
                 result = await runner
             except asyncio.CancelledError:
@@ -653,6 +655,7 @@ class JobManager:
                 snapshot = await self.get_snapshot(job_id)
                 if snapshot.is_terminal:
                     return
+                cancel_context = snapshot.status is JobStatus.CANCEL_REQUESTED
                 failed_data = {
                     "status": JobStatus.FAILED.value,
                     "message": f"Job failed: {exc}",
@@ -827,15 +830,14 @@ class JobManager:
             if intended_terminal is not None:
                 event_type, data = intended_terminal
                 try:
-                    await self._append_event(event_type, job_id, data)
+                    if await self._append_event(event_type, job_id, data):
+                        return
                 except Exception:
                     logger.warning(
                         "mcp.job.backstop_intended_terminal_append_failed",
                         extra={"job_id": job_id, "event_type": event_type},
                         exc_info=True,
                     )
-                else:
-                    return
                 if await self._job_has_persisted_terminal_event(job_id):
                     return
             guard_status = await self._terminal_guard_status(job_id, cancel_context=cancel_context)
@@ -932,6 +934,7 @@ class JobManager:
                             self._append_progress_accounting_failed_event(
                                 job_id,
                                 progress_blocker,
+                                event_id=f"mcp-job-progress-accounting-failed-{job_id}",
                             )
                         )
                     except Exception:
@@ -1008,7 +1011,7 @@ class JobManager:
             message = "Execution complete; formal evaluation enqueued"
         elif merged_meta.get("evaluation_status") == "enqueue_failed":
             message = "Execution complete; formal evaluation enqueue failed"
-        await self._append_event(
+        return await self._append_event(
             "mcp.job.completed",
             job_id,
             {
@@ -1020,7 +1023,6 @@ class JobManager:
             },
             event_id=event_id,
         )
-        return True
 
     async def _append_execution_completed_event_with_fallback(
         self,
@@ -1230,26 +1232,29 @@ class JobManager:
     ) -> bool:
         """Persist durable job failure derived from terminal execution evidence."""
         if check_current:
-            snapshot = await self.get_snapshot(job_id)
-            if snapshot.is_terminal or snapshot.status == JobStatus.CANCEL_REQUESTED:
+            snapshot = await self._get_snapshot_tail(job_id, exact=True)
+            if snapshot.is_terminal or snapshot.status is JobStatus.CANCEL_REQUESTED:
                 return False
-        await self._append_event(
-            "mcp.job.failed",
-            job_id,
-            {
-                "status": JobStatus.FAILED.value,
-                "message": "Job failed: workflow progress accounting stalled",
-                "error": blocker,
-                "result_text": blocker,
-                "result_meta": {
-                    "failed_from_progress_accounting_stall": True,
-                    **dict(result_meta or {}),
-                },
-                "is_error": True,
+        data = {
+            "status": JobStatus.FAILED.value,
+            "message": "Job failed: workflow progress accounting stalled",
+            "error": blocker,
+            "result_text": blocker,
+            "result_meta": {
+                "failed_from_progress_accounting_stall": True,
+                **dict(result_meta or {}),
             },
-            event_id=event_id,
-        )
-        return True
+            "is_error": True,
+        }
+        try:
+            return await self._append_event("mcp.job.failed", job_id, data, event_id=event_id)
+        except Exception:
+            await asyncio.sleep(_TERMINAL_APPEND_RETRY_DELAY_SECONDS)
+            if check_current:
+                snapshot = await self._get_snapshot_tail(job_id, exact=True)
+                if snapshot.is_terminal or snapshot.status is JobStatus.CANCEL_REQUESTED:
+                    return False
+            return await self._append_event("mcp.job.failed", job_id, data, event_id=event_id)
 
     async def _append_linked_execution_failed_event(
         self,
@@ -1265,7 +1270,7 @@ class JobManager:
             snapshot = await self.get_snapshot(job_id)
             if snapshot.is_terminal or snapshot.status == JobStatus.CANCEL_REQUESTED:
                 return False
-        await self._append_event(
+        return await self._append_event(
             "mcp.job.failed",
             job_id,
             {
@@ -1281,7 +1286,6 @@ class JobManager:
             },
             event_id=event_id,
         )
-        return True
 
     async def _read_authoritative_session_acceptance(
         self,
@@ -1971,7 +1975,7 @@ class JobManager:
                 "job", job_id, last_row_id=fold.cursor
             )
             fold = fold_job_events(fold, events, cursor=cursor)  # no-op for an empty page
-        if fold is None or (exact and not fold.replay_equivalent):
+        if fold is None or not fold.replay_equivalent:
             return await self.get_snapshot(job_id)
         if exact:
             self.pending_receipts.discard(job_id)
@@ -2239,7 +2243,7 @@ class JobManager:
             snapshot = await self.get_snapshot(job_id)
             if snapshot.is_terminal or snapshot.status == JobStatus.CANCEL_REQUESTED:
                 return False
-        await self._append_event(
+        return await self._append_event(
             "mcp.job.interrupted",
             job_id,
             {
@@ -2252,7 +2256,6 @@ class JobManager:
             },
             event_id=event_id,
         )
-        return True
 
     async def _reconcile_stranded_started_job_snapshot(self, snapshot: JobSnapshot) -> JobSnapshot:
         """Terminalize a job THIS manager started whose tasks are gone with no terminal event.
@@ -2918,7 +2921,7 @@ class JobManager:
         data: dict[str, Any],
         *,
         event_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Persist one job event and observe its durable terminal boundary."""
         if event_type in _TERMINAL_JOB_EVENTS:
             status = data.get("status")
@@ -2931,7 +2934,7 @@ class JobManager:
                 tally = await derive_cancelled_job_ac_tally(self._event_store, job_id)
                 data["result_meta"].update(tally)
         await self._ensure_initialized()
-        cursor = await self._event_store.append_with_rowid(
+        cursor = await self._event_store.append_job_event_if_active(
             BaseEvent(
                 id=event_id or str(uuid4()),
                 type=event_type,
@@ -2940,5 +2943,8 @@ class JobManager:
                 data={**data, "timestamp": datetime.now(UTC).isoformat()},
             )
         )
+        if cursor is None:
+            return False
         self._merge_live_snapshot(job_id, data, cursor=cursor)
         self._telemetry.observe(event_type, job_id, data)
+        return True
