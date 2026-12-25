@@ -296,6 +296,10 @@ jobs:
 
       - name: Run targeted Windows detached worker regressions
         id: detached-worker-tests
+        # Always run after an earlier Windows step fails or the job is
+        # cancelled, so the report can distinguish a skipped test from missing
+        # evidence.
+        if: ${{ always() }}
         shell: pwsh
         env:
           HOME: ${{ runner.temp }}/ooo-detached-worker/home
@@ -378,6 +382,7 @@ jobs:
                       elif skip is not None:
                           status = "UNSUPPORTED / NOT VERIFIED"
                           detail = skip.get("message") or skip.text or "Observation unavailable."
+                          invalid = True
                           print(f"::warning::{label}: {status}: {detail}")
                       else:
                           status, detail = "PASS", "Legacy positive control and candidate assertions passed."
@@ -389,7 +394,7 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
               output.write(text)
           print(text)
-          if invalid:
+          if invalid or os.environ["OOO_WORKER_TEST_OUTCOME"] != "success":
               raise SystemExit(1)
 
       - name: Upload detached worker regression evidence

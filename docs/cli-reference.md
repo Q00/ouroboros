@@ -66,10 +66,41 @@ ouroboros [OPTIONS] COMMAND [ARGS]...
 | `seed` | Generate or inspect seed specifications |
 | `workflow-ir` | Inspect workflow intermediate representation |
 | `zcode` | Convenience wrapper for Zcode (bundles `start`, `qa`, `run` with Zcode pre-selected; for global config use `setup --runtime zcode`) |
+| `cloud` | Run a workspace-local zero-daemon workflow and export/import portable state bundles |
 
 > **Shorthand entry points:** `ooo` and `ouroboros` both launch the main CLI.
 > `ozo` is a standalone shorthand that launches only the Zcode convenience commands
 > (equivalent to `ouroboros zcode ...`).
+
+---
+
+## `ouroboros cloud`
+
+Run a deterministic host-turn workflow in a managed cloud sandbox without a
+background daemon, runtime socket, writable HOME/XDG directory, or private Git
+authentication. State is stored under `<workspace>/.ouroboros-cloud/`.
+
+From an Ouroboros checkout with the test dependencies installed, run one
+`cloud next` per planned step. Inspect the JSON `returncode` after each turn.
+Only record `passed` if that command succeeded. The CLI can report a failed
+command and still exit successfully.
+
+```bash
+ouroboros cloud init --workspace . --seed "Build a report"
+ouroboros cloud plan --workspace . 'python -m compileall -q src' 'python -m pytest tests/unit/cloud -q'
+ouroboros cloud next --workspace .
+ouroboros cloud record-evidence compilation passed --workspace . --step 0
+ouroboros cloud next --workspace .
+ouroboros cloud record-evidence tests passed --workspace . --step 1
+ouroboros cloud verify --workspace .
+```
+
+`cloud bundle export` creates a deterministic, checksum-manifested tar bundle.
+For Git workspaces it also includes an execution patch tied to the recorded
+base revision. `cloud bundle import` verifies the manifest and refuses to
+apply that patch if local `HEAD` moved or the patch no longer applies.
+Imported plans require `ouroboros cloud approve --workspace <path>` before
+`cloud next` can execute their commands.
 
 ---
 
