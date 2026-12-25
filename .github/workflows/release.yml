@@ -117,7 +117,7 @@ jobs:
           echo "generate=$generate" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@v3.0.6
         with:
           files: dist/*
           draft: false
@@ -267,7 +267,7 @@ jobs:
           merge-multiple: true
 
       - name: Attach binaries to release
-        uses: softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@v3.0.6
         with:
           # Unset, the action uses github.ref_name, which on a dispatch is the
           # branch: it would create a release named after it.
