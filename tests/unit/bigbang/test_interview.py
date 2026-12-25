@@ -1,5 +1,6 @@
 """Unit tests for ouroboros.bigbang.interview module."""
 
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -1638,3 +1639,206 @@ class TestSystemPromptBrownfield:
         prompt = engine._build_system_prompt(state)
 
         assert len(prompt) <= engine._MAX_SYSTEM_PROMPT_CHARS
+
+
+@pytest.mark.asyncio
+async def test_exact_answered_question_gets_one_retry(tmp_path: Path) -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        side_effect=[
+            Result.ok(create_mock_completion_response(question)),
+            Result.ok(create_mock_completion_response("What should teachers be able to do?")),
+        ]
+    )
+    engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path)
+    state = (await engine.start_interview("A tool", interview_id="repeat")).value
+    assert (await engine.record_response(state, "Teachers", question)).is_ok
+    assert (await engine.save_state(state)).is_ok
+    resumed = (await engine.load_state(state.interview_id)).value
+    result = await engine.ask_next_question(resumed)
+    assert result.value == "What should teachers be able to do?"
+    assert adapter.complete.await_count == 2
+    assert "requested a repeat" in adapter.complete.call_args.args[0][-1].content
+    assert [r.user_response for r in resumed.rounds] == ["Teachers"]
+
+
+@pytest.mark.asyncio
+async def test_repeat_retry_failure_preserves_original() -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        side_effect=[
+            Result.ok(create_mock_completion_response(question)),
+            Result.err(ProviderError("offline", provider="test")),
+        ]
+    )
+    state = InterviewState(interview_id="repeat", initial_context="A tool")
+    state.rounds.append(InterviewRound(round_number=1, question=question, user_response="Teachers"))
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == question
+    assert adapter.complete.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["Please repeat the question", "Skip this for now"])
+async def test_retry_can_preserve_requested_repeat_or_skip(answer: str) -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(return_value=Result.ok(create_mock_completion_response(question)))
+    state = InterviewState(interview_id="repeat", initial_context="A tool")
+    state.rounds.append(InterviewRound(round_number=1, question=question, user_response=answer))
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == question
+    assert adapter.complete.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_distinct_followup_without_goal_needs_no_retry() -> None:
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        return_value=Result.ok(create_mock_completion_response("What should teachers do?"))
+    )
+    state = InterviewState(interview_id="followup")
+    state.rounds.append(
+        InterviewRound(round_number=1, question="Who will use it?", user_response="Teachers")
+    )
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == "What should teachers do?"
+    assert adapter.complete.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [None, "", "  \n"])
+async def test_pending_repeat_takes_precedence_over_an_older_answer(answer: str | None) -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(return_value=Result.ok(create_mock_completion_response(question)))
+    state = InterviewState(
+        interview_id="pending",
+        rounds=[
+            InterviewRound(round_number=1, question=question, user_response="Teachers"),
+            InterviewRound(round_number=2, question=question, user_response=answer),
+        ],
+    )
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == question
+    adapter.complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "generated, panel",
+    [("Who will use it first?", False), ("Who will use it?", True)],
+)
+async def test_near_match_and_panel_fallback_keep_single_completion(
+    generated: str, panel: bool
+) -> None:
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(return_value=Result.ok(create_mock_completion_response(generated)))
+    state = InterviewState(
+        interview_id="single",
+        rounds=[
+            InterviewRound(round_number=1, question="Who will use it?", user_response="Teachers")
+        ],
+    )
+    engine = InterviewEngine(llm_adapter=adapter, question_candidate_panel=panel)
+    assert (await engine.ask_next_question(state)).value == generated
+    adapter.complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Who will use it?",
+        "  ",
+        ProviderError("offline"),
+        TimeoutError(),
+        ConnectionError("provider connection lost"),
+        RuntimeError("provider unavailable"),
+    ],
+)
+async def test_unsuccessful_retry_keeps_the_question_and_history(reply: str | Exception) -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        side_effect=[
+            Result.ok(create_mock_completion_response(f" {question}\n")),
+            Result.ok(create_mock_completion_response(reply)) if isinstance(reply, str) else reply,
+        ]
+    )
+    state = InterviewState(
+        interview_id="repeat",
+        rounds=[
+            InterviewRound(round_number=1, question=f"\n{question} ", user_response="Teachers"),
+            InterviewRound(round_number=2, question="Where?", user_response="In the classroom"),
+        ],
+    )
+    before = state.model_dump()
+    result = await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert result.value == question
+    first, retry = adapter.complete.await_args_list
+    assert retry.args[0][:-2] == first.args[0]
+    assert retry.args[0][-2].content == question
+    assert "skip" in retry.args[0][-1].content
+    assert retry.args[1] == first.args[1]
+    assert state.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_initial_completion_exception_is_not_a_retry_failure() -> None:
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(side_effect=ConnectionError("provider connection lost"))
+    state = InterviewState(
+        interview_id="initial-failure",
+        initial_context="A tool",
+        rounds=[InterviewRound(round_number=1, question="Who?", user_response="Teachers")],
+    )
+    with pytest.raises(ConnectionError, match="provider connection lost"):
+        await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    adapter.complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_repeat_retry_counts_framing_at_the_exact_prompt_limit() -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(return_value=Result.ok(create_mock_completion_response(question)))
+    state = InterviewState(
+        interview_id="budget",
+        rounds=[InterviewRound(round_number=1, question=question, user_response="Teachers")],
+    )
+    engine = InterviewEngine(llm_adapter=adapter)
+    await engine.ask_next_question(state)
+    first, retry = adapter.complete.await_args_list
+    limit = estimated_agent_sdk_cli_prompt_chars(retry.args[0])
+    assert (
+        estimated_agent_sdk_cli_prompt_chars(first.args[0])
+        < limit
+        <= AGENT_SDK_CLI_SAFE_PROMPT_CHARS
+    )
+    for budget, expected_calls in [(limit, 2), (limit - 1, 1)]:
+        adapter.complete.reset_mock()
+        engine._MAX_TOTAL_PROMPT_CHARS = budget
+        result = await engine.ask_next_question(state)
+        assert result.value == question
+        assert adapter.complete.await_count == expected_calls
+        for call in adapter.complete.await_args_list:
+            assert estimated_agent_sdk_cli_prompt_chars(call.args[0]) <= budget
+
+
+@pytest.mark.asyncio
+async def test_repeat_retry_propagates_cancellation() -> None:
+    question = "Who will use it?"
+    adapter = MagicMock()
+    adapter.complete = AsyncMock(
+        side_effect=[Result.ok(create_mock_completion_response(question)), asyncio.CancelledError()]
+    )
+    state = InterviewState(
+        interview_id="cancel",
+        rounds=[InterviewRound(round_number=1, question=question, user_response="Teachers")],
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await InterviewEngine(llm_adapter=adapter).ask_next_question(state)
+    assert adapter.complete.await_count == 2
