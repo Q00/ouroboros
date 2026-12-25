@@ -499,6 +499,9 @@ class TestLocking:
             "import json, sys, time\n"
             "from pathlib import Path\n"
             "from ouroboros import telemetry_rollup as rollup\n"
+            # Test successful admission under contention; default-budget
+            # timeout/drop behavior is covered separately.
+            "rollup.LOCK_TIMEOUT_SECONDS = 10.0\n"
             "state_dir, sentinel = Path(sys.argv[1]), Path(sys.argv[2])\n"
             "deadline = time.monotonic() + 10\n"
             "while not sentinel.exists() and time.monotonic() < deadline:\n"
