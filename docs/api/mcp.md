@@ -1027,6 +1027,8 @@ class ToolConflict:
 Load MCP client configuration from a YAML file.
 
 ```python
+from pathlib import Path
+
 from ouroboros.orchestrator import load_mcp_config
 
 result = load_mcp_config(Path("mcp.yaml"))
@@ -1064,6 +1066,8 @@ class MCPConnectionConfig:
 ### Example: Using MCP Tools with OrchestratorRunner
 
 ```python
+from pathlib import Path
+
 from ouroboros.orchestrator import (
     ClaudeAgentAdapter,
     OrchestratorRunner,
