@@ -2032,3 +2032,56 @@ async def test_a_finished_thread_task_is_always_retrieved() -> None:
     assert (
         await br._outlived(cancelled) is None
     )  # cancelled itself (loop teardown): nothing to raise
+
+
+class _WorkerBaseFailure(BaseException):
+    """A worker failure outside the Exception hierarchy."""
+
+
+@pytest.mark.parametrize("cleanup", [False, True], ids=["worker", "cleanup"])
+async def test_cancelled_thread_base_exception_is_owned(
+    cleanup: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    unretrieved: list[str],
+) -> None:
+    """Cancellation waits for worker completion and retrieves even BaseException outcomes."""
+    entered, release = threading.Event(), threading.Event()
+    real_cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def fail() -> None:
+        entered.set()
+        assert release.wait(10)
+        raise _WorkerBaseFailure("worker failed")
+
+    def failing_cleanup(directory: tempfile.TemporaryDirectory[str]) -> None:
+        real_cleanup(directory)
+        fail()
+
+    async def run() -> None:
+        if cleanup:
+            async with br._throwaway("base-exception-"):
+                pass
+        else:
+            await br._in_thread(fail)
+
+    if cleanup:
+        monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", failing_cleanup)
+    task = asyncio.create_task(run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        if cleanup:
+            with pytest.raises(_WorkerBaseFailure) as raised:
+                await task
+            assert isinstance(raised.value.__context__, asyncio.CancelledError)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        del task
+        await _collected()
+        assert unretrieved == []
+    finally:
+        release.set()
