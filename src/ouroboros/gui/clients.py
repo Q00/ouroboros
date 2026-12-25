@@ -375,6 +375,14 @@ def _runtime_only() -> Integration:
     )
 
 
+def _antigravity_runtime() -> Integration:
+    return Integration(
+        "runtime",
+        "Runtime only; setup does not install or check Ouroboros skills or MCP in agy.",
+        code="antigravity_runtime",
+    )
+
+
 _DETECTORS: dict[str, Callable[[], Integration]] = {
     "claude": _detect_claude,
     "codex": _detect_codex,
@@ -392,7 +400,7 @@ _DETECTORS: dict[str, Callable[[], Integration]] = {
     ),
     "gjc": _detect_gjc,
     "zcode": _detect_zcode,
-    "antigravity": _runtime_only,
+    "antigravity": _antigravity_runtime,
     "grok": _runtime_only,
 }
 

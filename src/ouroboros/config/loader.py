@@ -1545,7 +1545,8 @@ def get_antigravity_cli_path() -> str | None:
     Priority:
         1. OUROBOROS_ANTIGRAVITY_CLI_PATH environment variable
         2. config.yaml orchestrator.antigravity_cli_path
-        3. None (resolve from PATH at runtime)
+        3. agy on PATH
+        4. ~/.local/bin/agy, if executable
 
     Stale env var / config values that don't point to an executable are
     treated as missing so callers fall back to PATH discovery instead of
@@ -1571,7 +1572,7 @@ def get_antigravity_cli_path() -> str | None:
     except ConfigError:
         pass
 
-    return None
+    return shutil.which("agy") or shutil.which(str(Path.home() / ".local/bin/agy"))
 
 
 def get_grok_cli_path() -> str | None:

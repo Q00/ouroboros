@@ -4785,6 +4785,7 @@ def setup(
     [dim]    ouroboros setup --runtime omp        # use OMP (Oh My Pi)[/dim]
     [dim]    ouroboros setup --runtime goose      # use Goose[/dim]
     [dim]    ouroboros setup --runtime gjc        # use GJC[/dim]
+    [dim]    ouroboros setup --runtime antigravity # use agy[/dim]
     [dim]    ouroboros setup --runtime zcode      # use Zcode[/dim]
     [dim]    ouroboros setup --runtime host       # dispatch to the calling MCP host[/dim]
     [dim]    ouroboros setup scan               # scan brownfield repos[/dim]
