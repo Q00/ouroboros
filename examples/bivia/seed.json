@@ -1,0 +1,6 @@
+{
+  "goal": "Build a public demonstration task list.",
+  "acceptance_criteria": ["A task can be added to the list.", "A task can be removed from the list."],
+  "ontology_schema": {"name": "Tasks", "description": "A synthetic task list", "fields": []},
+  "metadata": {"ambiguity_score": 0.1}
+}

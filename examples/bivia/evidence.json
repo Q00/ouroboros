@@ -1,0 +1,4 @@
+[
+  {"criterion": "A task can be added to the list.", "evidence": "A public demonstration transcript shows adding a task and listing it."},
+  {"criterion": "A task can be removed from the list.", "evidence": "A public demonstration transcript shows removing a task and listing the remaining tasks."}
+]
