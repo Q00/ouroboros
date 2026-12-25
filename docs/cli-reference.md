@@ -1573,6 +1573,14 @@ path; additional packages' constraints are left to uv. `--check` remains a
 version-only query and does not inspect the installation receipt. Package upgrade
 success is reported only after the installed version has been verified.
 
+On native Windows, uv cannot replace a running `ooo.exe` or `ouroboros.exe`.
+When an upgrade is available, either launcher stops with exit code 1 before
+changing the installation. Once it exits, run the printed command in the
+same PowerShell session. It uses the tool environment's Python to run
+`-I -X utf8 -m ouroboros update` with your runtime, confirmation and
+prerelease options. This leaves the launchers free for uv to replace.
+`--check` and `--dry-run` still work directly from either launcher.
+
 Older environments without `packaging` can still start the updater, check
 versions, and upgrade unconstrained uv installations. If their receipt contains
 a root constraint or marker, validation stops before mutation with a diagnostic
