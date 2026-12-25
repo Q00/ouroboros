@@ -88,7 +88,7 @@ The mechanical verifier runs zero-cost automated shell commands and checks the e
 
 Ouroboros does **not** ship hardcoded per-language presets. For configuration authored in the repository, Stage 1 trusts exactly one file: `.ouroboros/mechanical.toml` in the project root. `build_mechanical_config(working_dir)` is the deterministic reader for that file — when the file and Python `overrides` argument are both absent, every command resolves to `None` and Stage 1 skips gracefully rather than running the wrong tool. A direct Python caller can instead pass `overrides` to that builder or construct `MechanicalConfig` itself; those are separate programmatic authorities, documented under [Project-Level Command Overrides](#project-level-command-overrides). Neither is an MCP request parameter: `ouroboros_evaluate` exposes no mechanical-command parameter (`mcp/tools/evaluation_handlers.py:437`) and its handler calls `build_mechanical_config(working_dir)` without `overrides` (`:742`).
 
-The file is written by `ouroboros.evaluation.detector`, which makes **one AI call** that inspects the project's manifest files (`pyproject.toml`, `uv.lock`, `package.json`, `Cargo.toml`, `go.mod`, `pom.xml`, `build.gradle`, `Makefile`, `justfile`, `Taskfile.yml`, `build.zig`, `CMakeLists.txt`, `mix.exs`, `Gemfile`, and others) and proposes commands for this specific repository. Each proposed command is validated before it is persisted — against the executable allowlist, against shell-operator and absolute-path injection, and against the repo itself (for example, a `cargo` command is only kept when `Cargo.toml` exists) — so the toml contains only safe, repository-supported commands.
+When manifest-based detection is needed, `ouroboros.evaluation.detector` makes **one AI call** that inspects the project's manifest files (`pyproject.toml`, `uv.lock`, `package.json`, `Cargo.toml`, `go.mod`, `pom.xml`, `build.gradle`, `Makefile`, `justfile`, `Taskfile.yml`, `build.zig`, `CMakeLists.txt`, `mix.exs`, `Gemfile`, and others) and proposes commands for this specific repository. Each proposed command is validated before it is persisted — against the executable allowlist, against shell-operator and absolute-path injection, and against the repo itself (for example, a `cargo` command is only kept when `Cargo.toml` exists) — so the toml contains only safe, repository-supported commands.
 
 Validation stops there. `_command_is_valid()` deliberately does not consult the host `PATH` (`evaluation/detector.py:496`), so it proves the command is safe and that the repository declares it, not that the executable is installed here. A manifest-declared `pytest` command is persisted even when `pytest` is missing from the environment, and Stage 1 reports "Command not found" at run time.
 
@@ -102,7 +102,7 @@ ouroboros detect --backend codex   # use a specific LLM backend for the detect c
 
 `ensure_mechanical_toml()` is idempotent: when the file already exists and `force` is false it returns immediately without an LLM call.
 
-It returns `False` for the failures it handles: no manifests, a provider error surfaced as a returned `Result`, an unparseable proposal, an empty validated proposal, or an `OSError` while writing. Validation is per command, not all-or-nothing — one invalid proposal is dropped while the remaining valid commands can still be persisted, and validation returns `False` only when none remain. That is not the same as never raising. `_ask_llm()` calls `tracked_complete()` outside an exception boundary, and `tracked_complete()` re-raises adapter exceptions (`evolution/provider_usage.py:443-489`), so an adapter that throws propagates out. `ouroboros detect` does not catch it either (`cli/commands/detect.py:90`). The `run` artifact builder and MCP evaluation handler catch unexpected auto-detection exceptions as best-effort work (`evaluation/verification_artifacts.py:119-122`, `mcp/tools/evaluation_handlers.py:729-742`), leaving Stage 1 with no commands. Treat the direct function's fail-closed contract as covering handled failures, not every thrown exception.
+It returns `False` for the failures it handles: no usable manifest-free unittest proposal when manifests are absent, a provider error surfaced as a returned `Result`, an unparseable proposal, an empty validated proposal, or an `OSError` while writing. Validation is per command, not all-or-nothing — one invalid proposal is dropped while the remaining valid commands can still be persisted, and validation returns `False` only when none remain. That is not the same as never raising. `_ask_llm()` calls `tracked_complete()` outside an exception boundary, and `tracked_complete()` re-raises adapter exceptions (`evolution/provider_usage.py:443-489`), so an adapter that throws propagates out. `ouroboros detect` does not catch it either (`cli/commands/detect.py:90`). The `run` artifact builder and MCP evaluation handler catch unexpected auto-detection exceptions as best-effort work (`evaluation/verification_artifacts.py:119-122`, `mcp/tools/evaluation_handlers.py:729-742`), leaving Stage 1 with no commands. Treat the direct function's fail-closed contract as covering handled failures, not every thrown exception.
 
 > **If every result is unverified, this is usually why.** With no `.ouroboros/mechanical.toml` and no explicitly configured `MechanicalConfig` commands, all five checks are skipped. Stage 1 then reports `passed` but `NO CHECKS EXECUTED`, and because only executed checks can grant acceptance, no result can be approved; each one is unverified with the Stage 2 review attached.
 >
@@ -111,6 +111,48 @@ It returns `False` for the failures it handles: no manifests, a provider error s
 > **Deprecated:** `detect_language()` no longer detects anything. It is a compatibility shim that reads `.ouroboros/mechanical.toml` and emits a `DeprecationWarning`; call `ensure_mechanical_toml()` plus `build_mechanical_config()` instead.
 
 > **Go coverage note:** The `go test -cover` output format (`ok  ./... coverage: XX.X% of statements`) is not matched by the coverage parser (which expects `TOTAL ... XX%` or `Coverage: XX%`). This output leaves `coverage_score` as `None` and an enabled threshold **unverified**, so acceptance is withheld. Use the `.ouroboros/mechanical.toml` override to supply a custom coverage command producing a supported measurement row. Setting `coverage_threshold=0.0` disables the threshold; it does not create a measured score.
+
+### Troubleshooting NO CHECKS EXECUTED
+
+A manual run of 477 passing tests is separate evidence; it does not configure Stage 1. First confirm the evaluator's project root and inspect `.ouroboros/mechanical.toml` there. Check detection and parser logs for `mechanical.toml_parse_error` or `mechanical.blocked_executable`. Missing, malformed, or blocked commands can leave all checks skipped. Manifest-free stdlib unittest projects may be detected locally without a provider; detection can still fail or be bypassed. See the failure modes below before retrying evaluation.
+
+For a project with discoverable `tests/test_*.py` unittest files, a minimal hand-authored `.ouroboros/mechanical.toml` is:
+
+```toml
+test = "python3 -m unittest discover -s tests"
+```
+
+From the project root, use the same Python environment that runs Ouroboros to inspect the real loader and run its test check:
+
+```python
+import asyncio
+from pathlib import Path
+from ouroboros.evaluation.languages import build_mechanical_config
+from ouroboros.evaluation.mechanical import MechanicalVerifier
+from ouroboros.evaluation.models import CheckType
+
+config = build_mechanical_config(Path.cwd())
+print("loaded test command:", config.test_command)
+result = asyncio.run(MechanicalVerifier(config).verify("diagnostic", checks=[CheckType.TEST]))
+if not result.is_ok:
+    raise RuntimeError(result)
+mechanical, _ = result.value
+check = mechanical.checks[0]
+print("disposition:", mechanical.disposition.value)
+print("executed:", check.executed, "passed:", check.passed, "details:", check.details)
+```
+
+In a **temporary project**, create a directory named `tests` and save the following code in it as `test_probe.py`. Run the diagnostic snippet above with `python` from the project root in that environment. Change `2` to `1`, remove the `__pycache__` directory inside the temporary test directory to avoid stale bytecode, and run the diagnostic again.
+
+```python
+import unittest
+
+class TestProbe(unittest.TestCase):
+    def test_probe(self):
+        self.assertEqual(1, 2)
+```
+
+The loaded command should match the TOML. The first run should report `executed_fail`, `executed: True`, return code 1 and `Ran 1 test` in the output details; the second should report `executed_pass`, return code 0 and `Ran 1 test`. A skipped check, zero tests, command-not-found error, or different working directory does not establish that your intended suite ran. Inspect the output and discovery layout, then configure the real project's test command and rerun evaluation. This probe only confirms the test check, not coverage or semantic approval.
 
 ### Project-Level Command Overrides
 
