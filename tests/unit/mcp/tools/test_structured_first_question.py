@@ -531,3 +531,64 @@ async def test_calibration_preserves_choice_identity_and_resume(tmp_path):
     assert answered.is_ok
     saved = await engine.load_state(sid)
     assert saved.value.rounds[0].user_response == "[from-user] Gardeners"
+
+
+@pytest.mark.parametrize("multi", [False, True])
+async def test_cli_resume_preserves_unanswered_choice_for_mcp(tmp_path, monkeypatch, multi):
+    """A new CLI question must not replace the question bound to the saved choices."""
+    import json
+
+    import typer
+
+    from ouroboros.cli.commands import init as cli
+
+    proposal = {
+        "question": "Which fields should be exported?",
+        "choices": ["Name", "Email"],
+        "direct_input_label": "Other",
+        "multi_select": multi,
+    }
+    adapter = SimpleNamespace(
+        complete=AsyncMock(return_value=Result.ok(SimpleNamespace(content=json.dumps(proposal))))
+    )
+    engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path, model="synthetic")
+    handler = InterviewHandler(interview_engine=engine, llm_adapter=adapter, data_dir=tmp_path)
+    try:
+        started = await handler.handle(
+            {
+                "initial_context": "Export a roster",
+                "cwd": str(tmp_path),
+                "structured_first_question": True,
+                "multi_select_first_question": multi,
+            }
+        )
+        sid = started.value.meta["session_id"]
+        path = tmp_path / f"interview_{sid}.json"
+        before = path.read_bytes()
+        adapter.complete.reset_mock()
+        adapter.complete.return_value = Result.ok(SimpleNamespace(content="Where will it run?"))
+        monkeypatch.setattr(cli, "_get_adapter", lambda *_args, **_kwargs: adapter)
+        # If init asks a replacement question, answer once and interrupt the next prompt.
+        prompt = AsyncMock(side_effect=["Offline", typer.Exit(code=1)])
+        monkeypatch.setattr(cli, "multiline_prompt_async", prompt)
+        with pytest.raises(typer.Exit) as exc:
+            await cli._run_interview("", resume_id=sid, state_dir=tmp_path)
+        assert exc.value.exit_code == 1
+        assert path.read_bytes() == before
+        prompt.assert_not_awaited()
+        adapter.complete.assert_not_awaited()
+
+        resumed = await handler.handle({"session_id": sid})
+        assert resumed.value.meta["first_question_presentation"] == proposal
+        selection = {"selected_first_choices": [2, 1]} if multi else {"selected_first_choice": 2}
+        answered = await handler.handle({"session_id": sid, **selection})
+        assert answered.is_ok and not answered.value.is_error
+        first = (await engine.load_state(sid)).value.rounds[0]
+        assert first.question == proposal["question"]
+        assert first.user_response == (
+            '[from-user] Selected options (JSON): ["Email", "Name"]'
+            if multi
+            else "[from-user] Email"
+        )
+    finally:
+        await handler.close()
