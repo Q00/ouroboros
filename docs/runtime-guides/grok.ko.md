@@ -48,6 +48,52 @@ orchestrator:
 
 Grok은 **런타임 전용**입니다. 에이전트 오케스트레이터를 구동하지만 LLM 완성 백엔드로 등록되지 않으므로 `llm.backend` 값으로 사용할 수 없습니다. 완성 단계에서 다양한 모델(합의 또는 역할 모델)이 필요하면 `litellm`/OpenRouter를 통해 xAI Grok을 연결하세요.
 
+### 완성 도구와 새 MCP 세션
+
+`grok` 선택은 에이전트 런타임을 바꿉니다. Grok을 완성 백엔드로
+등록하거나 기존 `llm.backend` 선택을 바꾸지는 않습니다. 새 설정의
+기본값은 `claude_code`이므로 Grok 설정에 성공한 뒤에도 인터뷰, Seed
+생성 또는 평가에 별도 완성 공급자가 필요할 수 있습니다.
+
+MCP 세션에는 MCP 지원이 포함된 기존 설치(`ouroboros-ai[mcp]`)를
+사용합니다. Grok 실행과 Codex 완성을 함께 쓰려면 두 선택을 명시해
+**새** stdio 서버를 시작합니다. MCP 클라이언트가 해당 새 연결의 시작
+명령으로 이 명령을 실행해야 합니다.
+
+```bash
+ouroboros mcp serve --transport stdio --runtime grok --llm-backend codex
+```
+
+이 명령은 설치된 Grok과 Codex CLI 및 각 도구의 인증을 사용합니다.
+두 도구를 설치하거나 로그인하지는 않습니다. 플래그는
+`~/.ouroboros/config.yaml`을 덮어쓰지 않고 이 서버 프로세스에 적용됩니다.
+이미 실행 중인 MCP 서버는 기존 시작 옵션을 유지합니다.
+
+두 선택의 적용 범위는 다릅니다.
+
+- `--runtime grok`는 기본 런타임 대체값입니다. 기존
+  `orchestrator.runtime_profile.stages` 항목이나 `default`가 에이전트
+  단계에서 우선합니다. 모든 실행 단계에 Grok을 기대하기 전에 해당
+  항목을 확인하세요.
+- `--llm-backend codex`는 공통 인터뷰, Seed, 평가 백엔드 해석기에
+  전달되는 명시적 완성 선택입니다. 별도로 라우팅한 에이전트 단계나
+  모든 중첩 도구·공급자를 다시 지정하는 것은 아닙니다.
+
+런타임 프로필이나 환경 변수 재정의가 없는 독립 설정에서 같은 선택은
+다음과 같습니다.
+
+```yaml
+orchestrator:
+  runtime_backend: grok
+llm:
+  backend: codex
+```
+
+이는 선택을 설명하는 예시입니다. 기존에 여러 공급자를 함께 쓰는 설정을
+덮어쓰지 마세요. Grok은 여전히 런타임 전용이며 Codex를 의도하지 않았다면
+다른 지원 완성 백엔드를 선택하세요. 남은 공급자 선택 및 진단 설계는
+[#3168](https://github.com/Q00/ouroboros/issues/3168)에서 추적합니다.
+
 ### 단계별 라우팅
 
 Grok은 여러 LLM을 사용하는 파이프라인에서 공급자를 교차하는 단계에 적합합니다. 예를 들어 실행 단계의 공급자와 다른 성찰/막힘 해소 단계로 지정할 수 있습니다.
