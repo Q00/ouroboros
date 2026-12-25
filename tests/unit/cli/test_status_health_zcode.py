@@ -109,6 +109,11 @@ def test_zcode_health_accepts_readable_script_path(monkeypatch, tmp_path):
     script = tmp_path / "custom-zcode.cjs"
     script.write_text("#!/usr/bin/env node\n", encoding="utf-8")
     monkeypatch.setenv("OUROBOROS_ZCODE_CLI_PATH", str(script))
+    # This positive case models Node discovery independently of the host PATH.
+    monkeypatch.setattr(
+        "ouroboros.zcode_cli_launcher.shutil.which",
+        lambda name: "/fake/bin/node" if name == "node" else None,
+    )
     monkeypatch.setattr(
         status_module,
         "inspect_zcode_model_config",
