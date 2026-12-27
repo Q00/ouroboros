@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiFailure, get } from "./api";
+import { Inflight } from "./inflight";
 
 // Last good response per path, so returning to a page paints at once and
 // refreshes underneath.
 const cache = new Map<string, unknown>();
 // When each path last answered, for the "updated" clock in the top bar.
 const stamps = new Map<string, number>();
+const inflight = new Inflight();
 
 export interface Resource<T> {
   data: T | undefined;
@@ -37,11 +39,13 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
   const pathRef = useRef(path);
   pathRef.current = path;
 
-  const reload = useCallback(async () => {
+  // Mounting and polling join a request that is already running; an explicit
+  // reload follows a change, so it always asks again.
+  const load = useCallback(async (how: "join" | "start") => {
     const requested = path;
     setRefreshing(true);
     try {
-      const fresh = await get<T>(requested);
+      const fresh = await inflight[how](requested, () => get<T>(requested));
       cache.set(requested, fresh);
       stamps.set(requested, Date.now());
       if (pathRef.current === requested) {
@@ -57,17 +61,18 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
       if (pathRef.current === requested) setRefreshing(false);
     }
   }, [path]);
+  const reload = useCallback(() => load("start"), [load]);
 
   useEffect(() => {
     if (!enabled) return;
     setData(cache.get(path) as T | undefined);
-    void reload();
+    void load("join");
     if (!interval) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void reload();
+      if (document.visibilityState === "visible") void load("join");
     }, interval);
     return () => window.clearInterval(timer);
-  }, [path, enabled, interval, reload]);
+  }, [path, enabled, interval, load]);
 
   const mutate = useCallback<Resource<T>["mutate"]>(
     (next) => {
@@ -85,6 +90,7 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
 
 /** Drop cached replies whose path starts with any of the prefixes. */
 export function invalidate(...prefixes: string[]): void {
+  inflight.forget((key) => prefixes.some((prefix) => key.startsWith(prefix)));
   for (const key of [...cache.keys()]) {
     if (prefixes.some((prefix) => key.startsWith(prefix))) cache.delete(key);
   }
