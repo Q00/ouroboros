@@ -3838,21 +3838,20 @@ def _setup_runtime_only_backend(
 ) -> None:
     """Configure runtime setup for Antigravity, Grok, Zcode, or host.
 
-    This setup path intentionally sets only ``orchestrator.runtime_backend`` and
-    (when applicable) the CLI path. Antigravity and Grok are runtime-only; Zcode
-    also supports explicit LLM-completion selection, but setup does not silently
-    move ``llm.backend`` because that changes authoring/evaluation traffic.
-    ``host`` has no CLI at all — pass ``cli_path=None, cli_config_key=None`` for
-    it. No setup-owned instruction artifact is installed yet — a documented gap
-    in ``docs/runtime-guides/skill-capability-guides.md``.
+    Set the runtime and optional CLI path, preserving the completion backend.
+    Zcode supports separate completion selection. Pass None for both host CLI
+    arguments. See docs/runtime-guides/skill-capability-guides.md for setup gaps.
     """
     from ouroboros.config.loader import create_default_config, ensure_config_dir
+    from ouroboros.config.models import fresh_config_data
 
     config_dir = ensure_config_dir()
     config_path = config_dir / "config.yaml"
 
     if config_path.exists():
         config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    elif (config_dir / "credentials.yaml").is_file():
+        config_dict = fresh_config_data()
     else:
         create_default_config(config_dir)
         config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
