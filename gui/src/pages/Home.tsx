@@ -285,7 +285,10 @@ export function HomePage(_props: { rest: string }) {
   const [tab, setTab] = useState<Tab>("overview");
   const data = overview.data;
   // Not connecting a tool is a choice, not something to fix (#3046); no agent CLI at all is.
-  const state = !data ? (!overview.error ? "loading" : overview.error.code === "offline" ? "unreachable" : "fail") : data.doctor.fail ? "fail" : data.doctor.warn || data.clients.attention || data.clients.installed === 0 ? "warn" : "ok";
+  // A failed request outranks the older data still on screen: it is no longer known to be true.
+  const state = overview.error
+    ? overview.error.code === "offline" ? "unreachable" : "fail"
+    : !data ? "loading" : data.doctor.fail ? "fail" : data.doctor.warn || data.clients.attention || data.clients.installed === 0 ? "warn" : "ok";
 
   return (
     <>
@@ -316,7 +319,7 @@ export function HomePage(_props: { rest: string }) {
           </>
         }
       />
-      {overview.error && !data ? <LoadError error={overview.error} onRetry={() => void overview.reload()} /> : null}
+      {overview.error ? <LoadError error={overview.error} onRetry={() => void overview.reload()} /> : null}
       {!data && overview.loading ? (
         <div className="stack">
           <div className="home-wait-kpis">
