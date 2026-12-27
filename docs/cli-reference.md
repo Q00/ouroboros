@@ -1309,7 +1309,9 @@ ouroboros config set models.pin true
 
 Restore the configuration before the last successful settings GUI save or
 `config set`. This is a one-step history: run the same command again to redo.
-The backup must pass configuration validation before it can be restored.
+Before swapping the files, `config undo` checks the backup's configuration
+schema and EventStore database path. If either check fails, it exits with
+status `1` and leaves both `config.yaml` and `config.yaml.bak` unchanged.
 
 ```bash
 ouroboros config undo   # Restore the previous configuration
