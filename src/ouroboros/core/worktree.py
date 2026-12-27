@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 from typing import Any
@@ -19,6 +19,7 @@ from ouroboros.config.loader import load_config
 from ouroboros.config.models import OrchestratorConfig
 from ouroboros.core.errors import ConfigError, OuroborosError
 from ouroboros.core.file_lock import file_lock
+from ouroboros.core.filesystem_capability import open_directory_anchor
 from ouroboros.core.project_identity import (
     ProjectIdentityGitVersionError,
     ProjectIdentityUnavailableError,
@@ -387,7 +388,8 @@ def _record_task_provenance(worktree_path: Path) -> None:
     marker.write_text(f"{worktree_path.name}\n", encoding="utf-8")
 
 
-_IGNORED_PROJECT_CONFIG: tuple[Path, ...] = (Path(".ouroboros") / "mechanical.toml",)
+_PROJECT_CONFIG_DIR = ".ouroboros"
+_IGNORED_PROJECT_CONFIG = "mechanical.toml"
 """Per-project Ouroboros config that projects commonly keep git-ignored."""
 
 
@@ -396,38 +398,40 @@ def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
 
     ``git worktree add`` materializes tracked files only, so a project that keeps
     ``.ouroboros/`` ignored left evaluate Stage 1 with no configured commands in
-    every task worktree. Only a regular file that is still ignored at the
-    destination is copied, and an existing destination file is never replaced,
-    so the worktree stays clean and task-owned edits survive reuse.
+    every task worktree. The file is copied only when it is still ignored at the
+    destination, and an existing destination file is never replaced, so the
+    worktree stays clean and task-owned edits survive reuse. Neither the
+    directory nor the file is followed through a link, and a failed write leaves
+    nothing behind that a later preparation would mistake for the config.
     """
-    if not target_dir.is_dir():
+    relative = f"{_PROJECT_CONFIG_DIR}/{_IGNORED_PROJECT_CONFIG}"
+    if not target_dir.is_dir() or not os.path.lexists(source_dir / relative):
         return
-    for relative in _IGNORED_PROJECT_CONFIG:
-        source = source_dir / relative
-        target = target_dir / relative
-        if target.exists() or target.is_symlink():
-            continue
-        if source.is_symlink() or not source.is_file():
-            continue
-        ignored = _run_git_process(["check-ignore", "-q", str(relative)], target_dir)
-        if ignored.returncode != 0:
-            continue
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
-        except OSError as exc:
-            # Best effort: a missing carry only degrades Stage 1 back to the detector.
-            log.warning(
-                "worktree.ignored_project_config_carry_failed",
-                path=str(relative),
-                error=str(exc),
-            )
-            continue
-        log.info(
-            "worktree.ignored_project_config_carried",
-            path=str(relative),
-            worktree=str(target_dir),
-        )
+    if os.path.lexists(target_dir / relative):
+        return
+    if _run_git_process(["check-ignore", "-q", relative], target_dir).returncode != 0:
+        return
+    try:
+        with ExitStack() as held:
+            source_root = open_directory_anchor(source_dir)
+            held.callback(source_root.close)
+            source = source_root.descend(_PROJECT_CONFIG_DIR)
+            held.callback(source.close)
+            config = source.read_regular_file(_IGNORED_PROJECT_CONFIG)
+
+            target_root = open_directory_anchor(target_dir)
+            held.callback(target_root.close)
+            with suppress(FileExistsError):
+                os.mkdir(_PROJECT_CONFIG_DIR, dir_fd=target_root.leaf_fd)
+            target = target_root.descend(_PROJECT_CONFIG_DIR)
+            held.callback(target.close)
+            carried = target.create_exclusive(_IGNORED_PROJECT_CONFIG, config.data, mode=0o644)
+    except OSError as exc:
+        # Best effort: a missing carry only degrades Stage 1 back to the detector.
+        log.warning("worktree.ignored_project_config_carry_failed", path=relative, error=str(exc))
+        return
+    if carried:
+        log.info("worktree.ignored_project_config_carried", path=relative, worktree=str(target_dir))
 
 
 def _lock_path(repo_name: str, durable_id: str) -> Path:
