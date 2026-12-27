@@ -96,3 +96,34 @@ test("a reader that left hears nothing", async () => {
   await request;
   expect(replies).toEqual([]);
 });
+
+test("a polling reader that appears between polls uses the reply that just arrived", async () => {
+  const { hub, sent, clock } = setup();
+  const first = hub.open("/a", 12_000);
+  sent[0].ok("at 0 s");
+  await first;
+  clock.now = 5000;
+  await hub.open("/a", 12_000);
+  expect(sent.length).toBe(1);
+  // One that does not poll would keep that reply for good, so it asks.
+  void hub.open("/a");
+  expect(sent.length).toBe(2);
+});
+
+test("a reader that appears after a failure, a change or a long pause asks again", async () => {
+  const { hub, sent, clock } = setup();
+  const answer = async (request: Promise<void>, how: "ok" | "fail") => {
+    sent[sent.length - 1][how]("reply");
+    await request;
+  };
+  await answer(hub.open("/a", 12_000), "ok");
+  await answer(hub.start("/a"), "fail");
+  await answer(hub.open("/a", 12_000), "ok");
+  expect(sent.length).toBe(3);
+  hub.forget((path) => path === "/a");
+  await answer(hub.open("/a", 12_000), "ok");
+  expect(sent.length).toBe(4);
+  clock.now = 12_000;
+  await answer(hub.open("/a", 12_000), "ok");
+  expect(sent.length).toBe(5);
+});

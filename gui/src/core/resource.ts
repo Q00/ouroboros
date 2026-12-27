@@ -63,7 +63,8 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
   useEffect(() => {
     if (!enabled) return;
     setData(hub.peek(path).data as T | undefined);
-    void settle(hub.join(path));
+    setUpdatedAt(hub.peek(path).at);
+    void settle(hub.open(path, interval));
     if (!interval) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") hub.poll(path, interval);

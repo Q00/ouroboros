@@ -12,6 +12,7 @@ export class ResourceHub {
   private readonly askedAt = new Map<string, number>();
   private readonly published = new Map<string, number>();
   private readonly readers = new Map<string, Set<(reply: Reply) => void>>();
+  private readonly failed = new Set<string>();
   private asks = 0;
 
   constructor(
@@ -57,7 +58,12 @@ export class ResourceHub {
         // A slow, older reply must not replace a newer one.
         if (ask < (this.published.get(path) ?? 0)) return;
         this.published.set(path, ask);
-        if ("data" in reply) this.saved.set(path, { data: reply.data, at: this.now() });
+        if ("data" in reply) {
+          this.saved.set(path, { data: reply.data, at: this.now() });
+          this.failed.delete(path);
+        } else {
+          this.failed.add(path);
+        }
         for (const reader of [...(this.readers.get(path) ?? [])]) reader(reply);
       });
     this.pending.set(path, request);
@@ -70,8 +76,24 @@ export class ResourceHub {
    * The slack keeps timer jitter from skipping a whole round.
    */
   poll(path: string, interval: number): void {
+    if (this.due(path, interval)) void this.join(path);
+  }
+
+  /**
+   * A reader appeared. Saved data is enough while it is younger than the
+   * reader's own interval. A reader that does not poll always asks, and so does
+   * one that would otherwise miss that the last request failed.
+   */
+  open(path: string, interval?: number): Promise<void> {
+    const running = this.pending.get(path);
+    if (running) return running;
+    const fresh = interval !== undefined && this.saved.has(path) && !this.failed.has(path) && !this.due(path, interval);
+    return fresh ? Promise.resolve() : this.start(path);
+  }
+
+  private due(path: string, interval: number): boolean {
     const slack = Math.min(1000, interval / 10);
-    if (this.now() - (this.askedAt.get(path) ?? -Infinity) >= interval - slack) void this.join(path);
+    return this.now() - (this.askedAt.get(path) ?? -Infinity) >= interval - slack;
   }
 
   /** Drop saved replies, and stop handing out requests that predate a change. */
