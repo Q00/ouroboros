@@ -46,6 +46,7 @@ from ouroboros.orchestrator.rate_limit import (
     estimate_runtime_request_tokens,
 )
 from ouroboros.orchestrator.runtime_handle_aliases import RUNTIME_HANDLE_BACKEND_ALIASES
+from ouroboros.package_profiles import CLAUDE_SDK_NOT_INSTALLED_MESSAGE
 from ouroboros.router.types import Resolved
 
 if TYPE_CHECKING:
@@ -1208,11 +1209,7 @@ class ClaudeAgentAdapter:
         actionable configuration error instead.
         """
         if importlib.util.find_spec("claude_agent_sdk") is None:
-            return (
-                "Claude Agent SDK is not installed for the 'claude' runtime. "
-                "Install it (pip install claude-agent-sdk, or the ouroboros-ai[claude] "
-                "extra) or use the dependency-free CLI worker: --runtime claude-cli."
-            )
+            return CLAUDE_SDK_NOT_INSTALLED_MESSAGE
         return None
 
     # -- AgentRuntime protocol properties ----------------------------------
@@ -1589,7 +1586,7 @@ class ClaudeAgentAdapter:
             )
             yield AgentMessage(
                 type="result",
-                content="Claude Agent SDK is not installed. Run: pip install claude-agent-sdk",
+                content=CLAUDE_SDK_NOT_INSTALLED_MESSAGE,
                 data={"subtype": "error"},
             )
             return
