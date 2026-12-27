@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from ouroboros.core import worktree as worktree_module
 from ouroboros.core.worktree import WorktreeError, prepare_task_workspace, release_lock
 
 
@@ -232,3 +234,37 @@ def test_failed_config_carry_leaves_no_partial_file_and_recovers(tmp_path: Path)
         assert carried.read_text(encoding="utf-8") == config.read_text(encoding="utf-8")
     finally:
         release_lock(retried.lock_path, retried.lock_owner)
+
+
+@pytest.mark.parametrize("failure", ["raises", "exits_128"])
+def test_failed_ignore_check_is_logged_and_does_not_stop_the_run(
+    tmp_path: Path, failure: str
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _ignore_ouroboros_dir(repo)
+    config = repo / ".ouroboros" / "mechanical.toml"
+    config.parent.mkdir()
+    config.write_text('test = "python3 -m pytest -q"\n', encoding="utf-8")
+    run_git = worktree_module._run_git_process
+
+    def broken_check_ignore(args: list[str], *rest: Any, **kwargs: Any) -> Any:
+        if args[0] != "check-ignore":
+            return run_git(args, *rest, **kwargs)
+        if failure == "raises":
+            raise WorktreeError("git timed out")
+        return subprocess.CompletedProcess(args, 128, "", "fatal: broken")
+
+    with (
+        patch("ouroboros.core.worktree._worktree_root", return_value=tmp_path / "worktrees"),
+        patch.object(worktree_module, "_run_git_process", broken_check_ignore),
+        patch.object(worktree_module, "log") as log,
+    ):
+        workspace = prepare_task_workspace(repo, "orch_git_error")
+
+    try:
+        assert not (Path(workspace.worktree_path) / ".ouroboros" / "mechanical.toml").exists()
+        warned = [call.args[0] for call in log.warning.call_args_list]
+        assert "worktree.ignored_project_config_carry_failed" in warned
+    finally:
+        release_lock(workspace.lock_path, workspace.lock_owner)

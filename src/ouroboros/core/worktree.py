@@ -409,9 +409,12 @@ def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
         return
     if os.path.lexists(target_dir / relative):
         return
-    if _run_git_process(["check-ignore", "-q", relative], target_dir).returncode != 0:
-        return
     try:
+        ignored = _run_git_process(["check-ignore", "-q", relative], target_dir)
+        if ignored.returncode == 1:  # not ignored; anything above 1 is a Git error
+            return
+        if ignored.returncode != 0:
+            raise OSError(f"git check-ignore exited with {ignored.returncode}")
         with ExitStack() as held:
             source_root = open_directory_anchor(source_dir)
             held.callback(source_root.close)
@@ -426,7 +429,7 @@ def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
             target = target_root.descend(_PROJECT_CONFIG_DIR)
             held.callback(target.close)
             carried = target.create_exclusive(_IGNORED_PROJECT_CONFIG, config.data, mode=0o644)
-    except OSError as exc:
+    except (OSError, WorktreeError) as exc:
         # Best effort: a missing carry only degrades Stage 1 back to the detector.
         log.warning("worktree.ignored_project_config_carry_failed", path=relative, error=str(exc))
         return
