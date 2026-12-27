@@ -59,7 +59,12 @@ test("a failure reaches every reader and keeps the last good data", async () => 
   sent[1].fail("down");
   await second;
   expect(replies).toEqual([{ data: "good" }, { failure: "down" }]);
-  expect(hub.peek("/a").data).toBe("good");
+  // A reader that appears now starts from both, not from the old data alone.
+  expect(hub.peek("/a")).toEqual({ data: "good", at: 0, failure: "down" });
+  const third = hub.join("/a");
+  sent[2].ok("back");
+  await third;
+  expect(hub.peek("/a")).toEqual({ data: "back", at: 0, failure: undefined });
 });
 
 test("a reload never reuses an older request, and the older reply cannot replace the newer", async () => {
@@ -126,4 +131,19 @@ test("a reader that appears after a failure, a change or a long pause asks again
   clock.now = 12_000;
   await answer(hub.open("/a", 12_000), "ok");
   expect(sent.length).toBe(5);
+});
+
+test("a reply that was on its way during a change is not kept as fresh", async () => {
+  const { hub, sent, heard } = setup();
+  const replies = heard("/a");
+  const before = hub.open("/a", 12_000);
+  hub.forget((path) => path === "/a");
+  sent[0].ok("before the change");
+  await before;
+  expect(replies).toEqual([{ data: "before the change" }]);
+  expect(hub.peek("/a").data).toBeUndefined();
+  const after = hub.open("/a", 12_000);
+  sent[1].ok("after the change");
+  await after;
+  expect(hub.peek("/a").data).toBe("after the change");
 });

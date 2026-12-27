@@ -12,7 +12,9 @@ export class ResourceHub {
   private readonly askedAt = new Map<string, number>();
   private readonly published = new Map<string, number>();
   private readonly readers = new Map<string, Set<(reply: Reply) => void>>();
-  private readonly failed = new Set<string>();
+  private readonly failed = new Map<string, unknown>();
+  /** Requests sent before a change: their replies are shown but not kept. */
+  private readonly outdated = new Set<Promise<void>>();
   private asks = 0;
 
   constructor(
@@ -20,9 +22,13 @@ export class ResourceHub {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** The last good data for `path`, and when it arrived (0 when never). */
-  peek(path: string): { data: unknown; at: number } {
-    return this.saved.get(path) ?? { data: undefined, at: 0 };
+  /**
+   * What a reader shows before anything new arrives: the last good data, when
+   * it came (0 when never), and the failure since then, if the last request failed.
+   */
+  peek(path: string): { data: unknown; at: number; failure: unknown } {
+    const { data, at } = this.saved.get(path) ?? { data: undefined, at: 0 };
+    return { data, at, failure: this.failed.get(path) };
   }
 
   /** Keep a local change for readers that mount later. */
@@ -55,14 +61,17 @@ export class ResourceHub {
       )
       .then((reply) => {
         if (this.pending.get(path) === request) this.pending.delete(path);
+        const outdated = this.outdated.delete(request);
         // A slow, older reply must not replace a newer one.
         if (ask < (this.published.get(path) ?? 0)) return;
         this.published.set(path, ask);
-        if ("data" in reply) {
+        if (outdated) {
+          // The next reader or poll asks again; this only ends someone's first wait.
+        } else if ("data" in reply) {
           this.saved.set(path, { data: reply.data, at: this.now() });
           this.failed.delete(path);
         } else {
-          this.failed.add(path);
+          this.failed.set(path, reply.failure);
         }
         for (const reader of [...(this.readers.get(path) ?? [])]) reader(reply);
       });
@@ -98,7 +107,8 @@ export class ResourceHub {
 
   /** Drop saved replies, and stop handing out requests that predate a change. */
   forget(matches: (path: string) => boolean): void {
-    for (const map of [this.saved, this.pending]) {
+    for (const [path, request] of this.pending) if (matches(path)) this.outdated.add(request);
+    for (const map of [this.saved, this.pending, this.failed, this.askedAt]) {
       for (const path of [...map.keys()]) if (matches(path)) map.delete(path);
     }
   }

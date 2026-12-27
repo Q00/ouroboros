@@ -27,10 +27,15 @@ interface Options {
   enabled?: boolean;
 }
 
+function asFailure(failure: unknown): ApiFailure | null {
+  if (failure === undefined) return null;
+  return failure instanceof ApiFailure ? failure : new ApiFailure(0, "error", String(failure));
+}
+
 export function useResource<T>(path: string, options: Options = {}): Resource<T> {
   const { interval, enabled = true } = options;
   const [data, setData] = useState<T | undefined>(() => hub.peek(path).data as T | undefined);
-  const [error, setError] = useState<ApiFailure | null>(null);
+  const [error, setError] = useState<ApiFailure | null>(() => asFailure(hub.peek(path).failure));
   const [refreshing, setRefreshing] = useState(false);
   const [updatedAt, setUpdatedAt] = useState(() => hub.peek(path).at);
   const pathRef = useRef(path);
@@ -53,8 +58,7 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
           setUpdatedAt(hub.peek(path).at);
           setError(null);
         } else {
-          const { failure } = reply;
-          setError(failure instanceof ApiFailure ? failure : new ApiFailure(0, "error", String(failure)));
+          setError(asFailure(reply.failure));
         }
       }),
     [path],
@@ -62,8 +66,10 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
 
   useEffect(() => {
     if (!enabled) return;
-    setData(hub.peek(path).data as T | undefined);
-    setUpdatedAt(hub.peek(path).at);
+    const known = hub.peek(path);
+    setData(known.data as T | undefined);
+    setUpdatedAt(known.at);
+    setError(asFailure(known.failure));
     void settle(hub.open(path, interval));
     if (!interval) return;
     const timer = window.setInterval(() => {
