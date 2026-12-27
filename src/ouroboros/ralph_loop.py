@@ -14,6 +14,7 @@ import json
 import time
 from typing import Any, Protocol
 
+from ouroboros.core.cancellation import explain_cancellation
 from ouroboros.core.conductor import ConductorDirective
 from ouroboros.core.types import Result
 from ouroboros.mcp.errors import MCPServerError
@@ -65,6 +66,7 @@ class RalphLoopConfig:
     conductor_directive: ConductorDirective | None = None
     conductor_decision_id: str | None = None
     predecessor_execution_id: str | None = None
+    allow_dirty_in_place: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +202,8 @@ class RalphLoopRunner:
                 arguments["seed_content"] = seed_content
             if config.project_dir:
                 arguments["project_dir"] = config.project_dir
+            if config.allow_dirty_in_place:
+                arguments["_allow_dirty_in_place"] = True
             if config.commit_policy:
                 arguments["commit_policy"] = config.commit_policy
             if config.auto_session_id:
@@ -218,7 +222,15 @@ class RalphLoopRunner:
             iteration_timed_out = False
             try:
                 async with asyncio.timeout(config.per_iteration_timeout_seconds) as iteration_cm:
-                    result = await self.evolve_handler.handle(arguments)
+                    with explain_cancellation(
+                        lambda cm=iteration_cm, index=iteration_index: (  # type: ignore[misc]
+                            f"Ralph iteration {index} exceeded its "
+                            f"{config.per_iteration_timeout_seconds:.0f}s time limit"
+                            if cm.expired()
+                            else None
+                        )
+                    ):
+                        result = await self.evolve_handler.handle(arguments)
             except TimeoutError:
                 # Distinguish *our* wall-clock timeout from any TimeoutError raised
                 # by ``evolve_handler.handle`` itself (e.g. an inner provider

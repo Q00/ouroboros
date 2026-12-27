@@ -880,7 +880,7 @@ def _check_codex_runtime_env(
         if key in _CODEX_RUNTIME_SELECTOR_ENV_KEYS and value != "codex"
     }
     if hostile:
-        rendered = ", ".join(f"{key}={value!r}" for key, value in sorted(hostile.items()))
+        rendered = ", ".join(sorted(hostile))
         failures.append("Codex MCP runtime environment contains conflicting selectors: " + rendered)
 
     if not required:
@@ -912,7 +912,27 @@ def _check_live_mcp_tool_exposure(
             )
         )
     except Exception as exc:
-        failures.append(f"Codex MCP stdio initialize/list_tools failed: {exc}")
+        # The server controls stderr and JSON-RPC errors and may echo credentials.
+        # Report only fixed categories, never arbitrary exception text.
+        if isinstance(exc, TimeoutError):
+            detail = "timed out waiting for the server"
+        elif isinstance(exc, FileNotFoundError):
+            detail = "configured launcher was not found"
+        elif isinstance(exc, PermissionError):
+            detail = "permission denied when starting the configured launcher"
+        elif isinstance(
+            exc, (json.JSONDecodeError, UnicodeDecodeError, asyncio.IncompleteReadError)
+        ):
+            detail = "server returned malformed or incomplete MCP data"
+        elif isinstance(exc, RuntimeError) and str(exc).startswith(
+            "MCP stdio process exited before response"
+        ):
+            detail = "server exited before responding"
+        elif isinstance(exc, OSError):
+            detail = "could not start or communicate with the configured launcher"
+        else:
+            detail = "server rejected the request or returned an invalid response"
+        failures.append(f"Codex MCP stdio initialize/list_tools failed: {detail}")
         return
 
     missing_tools = sorted(_REQUIRED_CODEX_AUTO_TOOLS - tool_names)
@@ -959,15 +979,24 @@ async def _list_stdio_mcp_tool_names_with_framing(
     """Launch a stdio MCP server with one wire framing and return tool names."""
     process_env = os.environ.copy()
     process_env.update(env)
-    proc = await asyncio.create_subprocess_exec(
-        command,
-        *args,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=process_env,
-        start_new_session=os.name == "posix",
+    spawn_task = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            command,
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=process_env,
+            start_new_session=os.name == "posix",
+        )
     )
+    cancelled = await _wait_for_stdio_mcp_task(spawn_task)
+    try:
+        proc = spawn_task.result()
+    except BaseException as exc:
+        if cancelled is not None and exc is not cancelled:
+            raise cancelled from exc
+        raise
     stderr_buffer = bytearray()
     stderr_task = (
         asyncio.create_task(_drain_stdio_mcp_stderr(proc.stderr, stderr_buffer))
@@ -975,6 +1004,8 @@ async def _list_stdio_mcp_tool_names_with_framing(
         else None
     )
     try:
+        if cancelled is not None:
+            raise cancelled
         try:
             await _send_stdio_mcp_message(
                 proc,
@@ -1039,7 +1070,38 @@ async def _list_stdio_mcp_tool_names_with_framing(
             if isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
         )
     finally:
+        cleanup = asyncio.create_task(_cleanup_stdio_mcp_process(proc, stderr_task))
+        cleanup_cancelled = await _wait_for_stdio_mcp_task(cleanup)
+        cleanup.result()
+        if cancelled is not None:
+            raise cancelled
+        if cleanup_cancelled is not None:
+            raise cleanup_cancelled
+
+
+async def _wait_for_stdio_mcp_task[T](
+    task: asyncio.Task[T],
+) -> asyncio.CancelledError | None:
+    """Settle owned work despite caller cancellation; its owner retrieves the result."""
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+        except Exception:
+            break
+    return cancelled
+
+
+async def _cleanup_stdio_mcp_process(
+    proc: asyncio.subprocess.Process, stderr_task: asyncio.Task[None] | None
+) -> None:
+    """Finish owned process and stderr cleanup before propagating cancellation."""
+    try:
         await _terminate_stdio_mcp_process(proc)
+    finally:
         if stderr_task is not None:
             try:
                 await asyncio.wait_for(stderr_task, timeout=0.2)

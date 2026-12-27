@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 from typer.testing import CliRunner
@@ -53,6 +56,14 @@ def _wide_rich_console() -> Iterator[None]:
     finally:
         console._width = previous_width  # noqa: SLF001
         console._height = previous_height  # noqa: SLF001
+
+
+@pytest.fixture(autouse=True)
+def _available_claude_sdk(monkeypatch, tmp_path: Path) -> None:
+    """These status tests model a locally installed SDK, including subprocesses."""
+    (tmp_path / "claude_agent_sdk.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", ""))
 
 
 def _clear_auth_env(monkeypatch) -> None:
@@ -952,6 +963,36 @@ def test_health_exits_nonzero_on_config_load_failure(monkeypatch, tmp_path: Path
     assert "Invalid config section" in result.output
 
 
+@pytest.mark.parametrize(
+    "invalid_config",
+    [
+        {"orchestrator": {"runtime_profile": {"stages": {"synthetic-secret": "codex"}}}},
+        {"evaluation": {"satisfaction_threshold": "synthetic-secret"}},
+        {"orchestrator": {"runtime_backend": "synthetic-secret"}},
+    ],
+)
+def test_health_config_validation_does_not_echo_user_controlled_input(
+    monkeypatch, tmp_path: Path, invalid_config: dict
+) -> None:
+    _clear_auth_env(monkeypatch)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        yaml.safe_dump(invalid_config),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("ouroboros.config.models.get_config_dir", lambda: config_dir)
+
+    result = runner.invoke(app, ["health"])
+
+    assert result.exit_code == 1
+    assert "Configuration" in result.output
+    assert "error" in result.output
+    assert "synthetic-secret" not in result.output
+    assert "configuration validation failed" in result.output
+    assert "configuration unavailable" in result.output
+
+
 def test_health_exits_nonzero_when_runtime_cli_missing(monkeypatch, tmp_path: Path) -> None:
     _clear_auth_env(monkeypatch)
     config_dir = tmp_path / "config"
@@ -1123,6 +1164,41 @@ def test_health_honors_agent_runtime_and_cli_path_environment_overrides(
     assert f"codex: {codex_cli}" in result.output
     assert str(stale_claude) not in result.output
     assert "codex OAuth file present" in result.output
+
+
+@pytest.mark.parametrize(
+    ("saved", "override", "expected", "exit_code"),
+    [
+        ("saved", "missing", "missing", 1),
+        ("missing", "override", "override", 0),
+        ("saved", "override", "override", 0),
+        ("saved", None, "saved", 0),
+        ("saved", "   ", "saved", 0),
+    ],
+)
+def test_health_checks_effective_codex_cli_path(
+    monkeypatch, tmp_path: Path, saved: str, override: str | None, expected: str, exit_code: int
+) -> None:
+    _clear_auth_env(monkeypatch)
+    paths = {
+        "saved": _make_cli(tmp_path / "saved" / "codex"),
+        "override": _make_cli(tmp_path / "override" / "codex"),
+        "missing": tmp_path / "missing" / "codex",
+    }
+    _write_config(
+        tmp_path, backend="codex", extra_orchestrator={"codex_cli_path": str(paths[saved])}
+    )
+    _write_credentials(tmp_path)
+    monkeypatch.setattr("ouroboros.config.models.get_config_dir", lambda: tmp_path)
+    if override is not None:
+        value = str(paths[override]) if override.strip() else override
+        monkeypatch.setenv("OUROBOROS_CODEX_CLI_PATH", value)
+
+    result = runner.invoke(app, ["health"])
+
+    assert result.exit_code == exit_code, result.output
+    detail = "error - codex CLI not found" if exit_code else "ok - codex"
+    assert f"Runtime backend: {detail}: {paths[expected]}" in result.output.splitlines()
 
 
 def test_health_honors_gjc_cli_path_environment_override(monkeypatch, tmp_path: Path) -> None:
@@ -1363,3 +1439,97 @@ def test_health_missing_store_is_not_created_or_counted(monkeypatch, tmp_path: P
     assert "missing" in result.output
     assert "events persisted" not in result.output
     assert not db_path.exists()
+
+
+def test_health_does_not_print_malformed_credential_contents(monkeypatch, tmp_path: Path) -> None:
+    _clear_auth_env(monkeypatch)
+    config_dir = tmp_path / "config"
+    (config_dir / "data").mkdir(parents=True)
+    cli = _make_cli(tmp_path / "bin" / "claude")
+    (config_dir / "data" / "ouroboros.db").write_text("")
+    _write_config(config_dir, cli_path=cli)
+    (config_dir / "credentials.yaml").write_text(
+        "providers:\n  anthropic:\n    api_key: SYNTHETIC_PRIVATE_VALUE: x\n"
+    )
+    monkeypatch.setattr("ouroboros.config.models.get_config_dir", lambda: config_dir)
+
+    result = runner.invoke(app, ["health"])
+
+    assert result.exit_code == 1
+    assert "Credentials" in result.output
+    assert "SYNTHETIC_PRIVATE_VALUE" not in result.output
+
+
+def test_health_reports_invalid_utf8_credentials_without_crashing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _clear_auth_env(monkeypatch)
+    config_dir = tmp_path / "config"
+    (config_dir / "data").mkdir(parents=True)
+    cli = _make_cli(tmp_path / "bin" / "claude")
+    (config_dir / "data" / "ouroboros.db").write_text("")
+    _write_config(config_dir, cli_path=cli)
+    (config_dir / "credentials.yaml").write_bytes(b"\xff")
+    monkeypatch.setattr("ouroboros.config.models.get_config_dir", lambda: config_dir)
+
+    result = runner.invoke(app, ["health"])
+
+    assert result.exit_code == 1
+    assert "credentials.yaml is not valid UTF-8" in result.output
+
+
+def test_health_does_not_print_credentials_read_error(monkeypatch, tmp_path: Path) -> None:
+    from ouroboros.cli.commands.status import _check_credentials
+
+    _clear_auth_env(monkeypatch)
+    credentials = tmp_path / "credentials.yaml"
+    credentials.write_text("{}", encoding="utf-8")
+    original_read = Path.read_text
+
+    def read_text(path: Path, *args, **kwargs):
+        if path == credentials:
+            raise OSError("SYNTHETIC_PRIVATE_VALUE")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    row = _check_credentials({"llm": {"backend": "claude_code"}}, tmp_path / "config.yaml")
+    assert row["status"] == "error"
+    assert "SYNTHETIC_PRIVATE_VALUE" not in str(row)
+
+
+@pytest.mark.parametrize("utf8_mode", ["0", "1"])
+def test_health_accepts_utf8_credentials_under_c_locale(
+    monkeypatch, tmp_path: Path, utf8_mode: str
+) -> None:
+    _clear_auth_env(monkeypatch)
+    home = tmp_path / "home"
+    config_dir = home / ".ouroboros"
+    (config_dir / "data").mkdir(parents=True)
+    cli = _make_cli(tmp_path / "bin" / "claude")
+    _write_config(config_dir, cli_path=cli)
+    (config_dir / "credentials.yaml").write_text(
+        "# 한국어 中文 café\nproviders:\n  anthropic:\n    api_key: synthetic-키\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "LC_ALL": "C",
+        "PYTHONUTF8": utf8_mode,
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONIOENCODING": "utf-8",
+    }
+
+    result = subprocess.run(
+        [sys.executable, "-m", "ouroboros", "status", "health"],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Credentials: ok - anthropic key present" in result.stdout
+    assert "synthetic-키" not in result.stdout + result.stderr

@@ -33,15 +33,14 @@ from ouroboros.bigbang.ambiguity import (
     get_milestone,
     qualifies_for_seed_completion,
 )
-from ouroboros.bigbang.answer_provenance import declare_provenance, extraction_rounds
+from ouroboros.bigbang.answer_provenance import declare_provenance
 from ouroboros.bigbang.interview import (
-    INITIAL_CONTEXT_SUMMARY_QUESTION,
-    MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS,
     MIN_ROUNDS_BEFORE_EARLY_EXIT,
     InterviewEngine,
     InterviewState,
     InterviewStatus,
 )
+from ouroboros.bigbang.interview_closure import answer_source, closure_snapshot, surface_fields
 from ouroboros.bigbang.requirement_distillation import (
     build_promoted_reference_seed,
     build_requirement_distillation,
@@ -50,21 +49,31 @@ from ouroboros.bigbang.requirement_distillation import (
 )
 from ouroboros.bigbang.seed_generator import SeedGenerator
 from ouroboros.bigbang.turn_planner import InterviewTurnPlanner
-from ouroboros.config import get_llm_backend_for_role, get_llm_model_for_role
+from ouroboros.config import get_llm_model_for_role
 from ouroboros.core.errors import ValidationError
 from ouroboros.core.initial_context import resolve_initial_context_input
-from ouroboros.core.owner_only import secure_directory, write_owner_only
 from ouroboros.core.types import Result
 from ouroboros.interview_adapters import (
     InterviewTurnContext,
 )
+from ouroboros.interview_adapters.first_question import (
+    selected_answer,
+    selected_answers,
+)
 from ouroboros.interview_calibration import normalize_interview_calibration
 from ouroboros.mcp.errors import MCPServerError, MCPToolError
-from ouroboros.mcp.host_context import resolve_request_subagent_dispatch
+from ouroboros.mcp.host_context import current_mcp_host_context, resolve_request_subagent_dispatch
+from ouroboros.mcp.tools import interview_opening_decisions as opening_decisions
+from ouroboros.mcp.tools import interview_refused_close as refused_close
 from ouroboros.mcp.tools.advisory_dispatch import (
     append_question_advisory_dispatch,
     echo_carries_dispatch,
     strip_bridge_notice,
+)
+from ouroboros.mcp.tools.authoring_backend import resolve_backend
+from ouroboros.mcp.tools.first_question_parameters import (
+    first_question_parameters,
+    normalize_first_selections,
 )
 from ouroboros.mcp.tools.interview_advisory import (
     _attach_question_assist_requests,
@@ -75,10 +84,29 @@ from ouroboros.mcp.tools.interview_calibration import (
     handle_interview_calibration_turn,
     interview_calibration_parameters,
 )
-from ouroboros.mcp.tools.question_advisory import (
-    build_question_advisory_request,
-    required_advisory_personas,
+from ouroboros.mcp.tools.interview_opening import opening_followup_parameters
+from ouroboros.mcp.tools.interview_owned_lifecycle import run_owned_interview_call
+from ouroboros.mcp.tools.interview_plugin_state import _plugin_load_state, _plugin_save_state
+from ouroboros.mcp.tools.interview_reasoning import _interview_reasoning_meta
+from ouroboros.mcp.tools.interview_transcript import (
+    _build_question_advisory_request as _build_question_advisory_request,
 )
+from ouroboros.mcp.tools.interview_transcript import (
+    _compute_transcript_chars,
+    _count_answered_rounds,
+    _format_interview_transcript,
+    _is_initial_context_length_guard_question,
+    _is_question_generation_envelope_violation,
+    _length_guard_meta_fields,
+    _provider_error_type,
+)
+from ouroboros.mcp.tools.question_advisory import required_advisory_personas
+from ouroboros.mcp.tools.seed_parameters import (
+    approved_constraints_error,
+    interview_seed_parameters,
+    validate_approved_constraints,
+)
+from ouroboros.mcp.tools.session_seed_handler import handle_session_context_seed
 from ouroboros.mcp.tools.subagent import (
     DELEGATED_TO_SUBAGENT,
     FanoutRegistry,
@@ -96,6 +124,7 @@ from ouroboros.mcp.types import (
     MCPToolResult,
     ToolInputType,
 )
+from ouroboros.observability.interview_closure_summary import record_forced_seed
 from ouroboros.orchestrator.capabilities.question_text import (
     format_question_with_ambiguity as _format_question_with_ambiguity,
 )
@@ -120,7 +149,6 @@ _DATA_DIR = Path.home() / ".ouroboros" / "data"
 _SUGGESTED_INTERVIEW_ID_RE = re.compile(r"^interview_[a-f0-9]{16}$")
 
 _LIVE_AMBIGUITY_MAX_RETRIES = 3
-_QUESTION_GENERATION_ENVELOPE_VIOLATION = "ToolUseBlockViolation"
 _QUESTION_GENERATION_ENVELOPE_REASON_CODE = "question_generation_envelope_violation"
 
 REQUIRED_CLIENT_GATES: tuple[str, ...] = (
@@ -244,11 +272,6 @@ def _interview_allowed_tools(runtime_backend: str | None) -> list[str] | None:
     )
 
 
-def _handler_llm_backend(configured_backend: str | None, role: str) -> str:
-    """Resolve a handler's internal-LLM backend from its logical role."""
-    return get_llm_backend_for_role(role, explicit_backend=configured_backend)
-
-
 _INTERVIEW_COMPLETION_NEGATIONS = (
     "not done",
     "not complete",
@@ -349,11 +372,6 @@ def _is_interview_completion_signal(answer: str | None) -> bool:
     if "ambiguity" in tokens and "no" in tokens and tokens.intersection({"remaining", "left"}):
         return True
     return normalized.endswith(" done") or normalized == "done"
-
-
-def _count_answered_rounds(state: InterviewState) -> int:
-    """Return the number of completed interview rounds."""
-    return sum(1 for round_data in state.rounds if round_data.user_response is not None)
 
 
 def _reset_stale_completion_streak(state: InterviewState) -> None:
@@ -601,176 +619,6 @@ def _with_lateral_review_dispatch(
     return enriched
 
 
-def _compute_transcript_chars(state: InterviewState) -> int:
-    """Sum question + user_response length over every round in ``state``.
-
-    Used by the response-shape diagnostic event (Q00/ouroboros#831) so we
-    can correlate hang reports with cumulative interview context size.
-    """
-    total = 0
-    for round_data in state.rounds:
-        total += len(round_data.question or "")
-        total += len(round_data.user_response or "")
-    return total
-
-
-def _build_question_advisory_request(
-    *,
-    session_id: str,
-    question: str,
-    phase: str,
-    score: AmbiguityScore | None,
-    code_investigation_request: dict[str, Any] | None = None,
-    last_question: str | None = None,
-) -> dict[str, Any]:
-    """Build the interview's advisory request. Kept for existing importers.
-
-    The builder moved to ``question_advisory`` and is shared with every tool
-    that declares a catalog; this signature stays so a caller that had the
-    interview's ambiguity score in hand does not have to unpack it here.
-    """
-    return build_question_advisory_request(
-        tool_name="ouroboros_interview",
-        session_id=session_id,
-        question=question,
-        phase=phase,
-        ambiguity_score=score.overall_score if score is not None else None,
-        milestone=_milestone_for_score(score),
-        code_investigation_request=code_investigation_request,
-        last_question=last_question,
-    )
-
-
-def _is_initial_context_length_guard_question(question: str) -> bool:
-    """Return True when ``question`` is the length-guard meta-directive.
-
-    The interview engine surfaces a fixed string as the "next question" when
-    ``initial_context`` exceeds ``MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS``.
-    That string is not a real interview question — it asks the *caller* to
-    re-send a shorter summary — so MCP responses carrying it must carry a
-    distinguishing meta signal.  See Q00/ouroboros#831.
-    """
-    return question == INITIAL_CONTEXT_SUMMARY_QUESTION
-
-
-def _length_guard_meta_fields() -> dict[str, Any]:
-    """Return the meta keys that mark a length-guard response.
-
-    The handler merges these into the existing ``meta`` dict (``session_id``,
-    ``ambiguity_score``, etc.) when the returned question is the length-guard
-    meta-directive.  Clients can branch on ``meta.reason`` to handle the case
-    programmatically instead of mis-routing the question to a human via
-    AskUserQuestion.
-    """
-    return {
-        "recoverable": True,
-        "reason": "initial_context_too_large",
-        "expected_action": "resend_with_summary",
-        "max_chars": MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS,
-    }
-
-
-def _provider_error_type(error: Any) -> str | None:
-    details = getattr(error, "details", None)
-    if isinstance(details, dict):
-        error_type = details.get("error_type")
-        if isinstance(error_type, str) and error_type:
-            return error_type
-    return None
-
-
-def _is_question_generation_envelope_violation(error: Any) -> bool:
-    """Return true for strict provider tool-envelope violations."""
-    provider_error_type = _provider_error_type(error)
-    if provider_error_type == _QUESTION_GENERATION_ENVELOPE_VIOLATION:
-        return True
-    return _QUESTION_GENERATION_ENVELOPE_VIOLATION in str(error)
-
-
-def _interview_reasoning_meta(
-    *,
-    state: InterviewState | None,
-    session_id: str | None,
-    phase: str,
-    next_action: str,
-    score: AmbiguityScore | None = None,
-    question: str | None = None,
-    recoverable: bool = False,
-) -> dict[str, Any]:
-    """Build compact interview reasoning metadata for client-side UI surfaces."""
-    answered_rounds = _count_answered_rounds(state) if state is not None else None
-    total_rounds = len(state.rounds) if state is not None else None
-    pending_question = (
-        bool(state.rounds and state.rounds[-1].user_response is None)
-        if state is not None
-        else False
-    )
-    floor_failures: list[str] = []
-    completion_qualified: bool | None = None
-    if score is not None:
-        floor_failures = get_completion_floor_failures(
-            score,
-            is_brownfield=state.is_brownfield if state is not None else False,
-        )
-        completion_qualified = (
-            qualifies_for_seed_completion(
-                score,
-                is_brownfield=state.is_brownfield if state is not None else False,
-            )
-            and not floor_failures
-        )
-
-    lines = [f"phase: {phase}"]
-    if session_id:
-        lines.append(f"session: {session_id}")
-    if answered_rounds is not None and total_rounds is not None:
-        lines.append(f"rounds: {answered_rounds} answered / {total_rounds} total")
-    if state is not None:
-        lines.append(f"brownfield: {str(state.is_brownfield).lower()}")
-        if pending_question:
-            lines.append("pending: waiting for user answer")
-        if state.completion_candidate_streak:
-            lines.append(
-                f"stability: {state.completion_candidate_streak}/{AUTO_COMPLETE_STREAK_REQUIRED}"
-            )
-    if score is not None:
-        lines.append(f"ambiguity: {score.overall_score:.2f}")
-        milestone = _milestone_for_score(score)
-        if milestone:
-            lines.append(f"milestone: {milestone}")
-        if floor_failures:
-            lines.append(f"completion blocked: {'; '.join(floor_failures)}")
-    if question:
-        lines.append(f"question_chars: {len(question)}")
-    if recoverable:
-        lines.append("recoverable: true")
-    lines.append(f"next: {next_action}")
-
-    return {
-        "internal_reasoning": lines,
-        "interview_reasoning": {
-            "phase": phase,
-            "next_action": next_action,
-            "session_id": session_id,
-            "answered_rounds": answered_rounds,
-            "total_rounds": total_rounds,
-            "pending_question": pending_question,
-            "is_brownfield": state.is_brownfield if state is not None else None,
-            "ambiguity_score": score.overall_score if score is not None else None,
-            "milestone": _milestone_for_score(score),
-            "seed_ready": (score.is_ready_for_seed if score is not None else None),
-            "completion_qualified": completion_qualified,
-            "completion_floor_failures": floor_failures,
-            "completion_candidate_streak": (
-                state.completion_candidate_streak if state is not None else None
-            ),
-            "streak_required": AUTO_COMPLETE_STREAK_REQUIRED,
-            "recoverable": recoverable,
-            "question_chars": len(question) if question else None,
-        },
-    }
-
-
 def _classify_interview_answer_source(answer: str) -> str:
     """Return a coarse provenance class for an ``ooo interview`` answer."""
     lowered = str(answer).lstrip().casefold()
@@ -1011,90 +859,6 @@ def _stored_ambiguity_snapshot_is_degraded(state: InterviewState) -> bool:
     return False
 
 
-def _format_interview_transcript(
-    state: InterviewState, *, withhold_observations: bool = False
-) -> str:
-    """Format persisted interview rounds as a readable transcript for subagent context.
-
-    Two call sites with different roles read this one formatter. Seed generation
-    is a requirement-producing consumer and passes ``withhold_observations``; the
-    interview subagent's conversation history does not, because the interview
-    keeps seeing observations in full — informing the next question is what they
-    were collected for (#1755). Question lines are unchanged either way.
-    """
-    if not state.rounds:
-        return ""
-    if withhold_observations:
-        rendered = [
-            (item.round_number, item.question, item.answer) for item in extraction_rounds(state)
-        ]
-    else:
-        rendered = [(r.round_number, r.question, r.user_response) for r in state.rounds]
-    lines: list[str] = []
-    if state.initial_context:
-        lines.append(f"**Initial Context:** {state.initial_context}")
-        lines.append("")
-    for round_number, question, answer in rendered:
-        lines.append(f"**Q{round_number}:** {question}")
-        if answer:
-            lines.append(f"**A{round_number}:** {answer}")
-        lines.append("")
-    return "\n".join(lines).rstrip()
-
-
-async def _plugin_save_state(state_dir: Path, state: InterviewState) -> Result[Path, str]:
-    """Persist interview state without needing InterviewEngine (no LLM dep).
-
-    Used exclusively in the plugin dispatch path where litellm may not be
-    installed. Returns Result so callers can propagate persistence failures.
-    """
-    try:
-        file_path = state_dir / f"interview_{state.interview_id}.json"
-        state.mark_updated()
-        content = state.model_dump_json(indent=2)
-
-        def _sync_write() -> bool:
-            # The plugin transport persists the same transcript the stdio one
-            # does, so it uses the same owner-only writer. This fourth site was
-            # still on write_text and produced 0644 under a 022 umask.
-            secure_directory(file_path.parent)
-            return write_owner_only(file_path, content)
-
-        durability_confirmed = await asyncio.to_thread(_sync_write)
-        if not durability_confirmed:
-            # The stdio writer logs this state; discarding it here reported a
-            # durability the filesystem never confirmed.
-            log.warning(
-                "plugin.state_save_durability_uncertain",
-                interview_id=state.interview_id,
-                file_path=str(file_path),
-            )
-        return Result.ok(file_path)
-    except (OSError, ValueError) as e:
-        return Result.err(f"Failed to save interview state: {e}")
-
-
-async def _plugin_load_state(state_dir: Path, interview_id: str) -> Result[InterviewState, str]:
-    """Load interview state without needing InterviewEngine (no LLM dep).
-
-    Used exclusively in the plugin dispatch path.
-    """
-    file_path = state_dir / f"interview_{interview_id}.json"
-    if not file_path.exists():
-        return Result.err(f"Interview state not found: {interview_id}")
-    try:
-
-        def _sync_read() -> str:
-            return file_path.read_text(encoding="utf-8")
-
-        content = await asyncio.to_thread(_sync_read)
-        state = InterviewState.model_validate_json(content)
-        state.discard_stale_requirement_distillation()
-        return Result.ok(state)
-    except (OSError, ValueError) as e:
-        return Result.err(f"Failed to load interview state: {e}")
-
-
 @dataclass
 class GenerateSeedHandler:
     """Handler for the ouroboros_generate_seed tool.
@@ -1197,46 +961,9 @@ class GenerateSeedHandler:
                     ),
                     required=False,
                 ),
-                MCPToolParameter(
-                    name="ambiguity_score",
-                    type=ToolInputType.NUMBER,
-                    description=(
-                        "Ambiguity score for the interview (0.0 = clear, 1.0 = ambiguous). "
-                        "Required if interview didn't calculate it. Generation fails if > 0.2."
-                    ),
-                    required=False,
-                ),
-                MCPToolParameter(
-                    name="client_gates",
-                    type=ToolInputType.ARRAY,
-                    description=(
-                        "Client-side interview gates acknowledged before seed generation. "
-                        "Expected values include seed_ready_acceptance_guard and "
-                        "restate_goal_approved."
-                    ),
-                    required=False,
-                    items={"type": "string"},
-                ),
-                MCPToolParameter(
-                    name="force",
-                    type=ToolInputType.BOOLEAN,
-                    description=(
-                        "Bypass the ambiguity-score threshold and generate the seed even "
-                        "when ambiguity_score > 0.2. Mirrors the CLI 'Generate Seed anyway' "
-                        "opt-in: the real score is still recorded in seed metadata for "
-                        "provenance, and the bypass is emitted to the audit log. "
-                        "Defaults to false."
-                    ),
-                    required=False,
-                ),
+                *interview_seed_parameters(),
             ),
         )
-
-    def _handle_session_context_seed(self, ctx: Any) -> Result[MCPToolResult, MCPServerError]:
-        """Interview-less crystallization (RFC D6) — see session_seed_handler."""
-        from ouroboros.mcp.tools.session_seed_handler import handle_session_context_seed
-
-        return handle_session_context_seed(ctx)
 
     async def handle(
         self,
@@ -1252,8 +979,17 @@ class GenerateSeedHandler:
         """
         session_id = arguments.get("session_id")
         session_context = arguments.get("session_context")
+        client_gate_status = get_client_gate_status(arguments)
+        plugin_dispatch = should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode)
+        approved = validate_approved_constraints(
+            arguments,
+            plugin_dispatch=plugin_dispatch,
+            missing_client_gates=client_gate_status["missing_client_gates"],
+        )
+        if approved.is_err:
+            return Result.err(approved.error)
         if session_context is not None and not session_id:
-            return self._handle_session_context_seed(session_context)
+            return handle_session_context_seed(session_context)
         if not session_id:
             return Result.err(
                 MCPToolError(
@@ -1264,7 +1000,6 @@ class GenerateSeedHandler:
 
         ambiguity_score_value = arguments.get("ambiguity_score")
         force = bool(arguments.get("force", False))
-        client_gate_status = get_client_gate_status(arguments)
         client_gate_error = _client_gate_error(client_gate_status)
         if client_gate_error is not None:
             return Result.err(client_gate_error)
@@ -1283,7 +1018,7 @@ class GenerateSeedHandler:
             )
 
         # --- Subagent dispatch: gate on runtime + opencode_mode ---
-        if should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode):
+        if plugin_dispatch:
             # Plugin mode: validate interview readiness server-side before
             # delegating.  The subprocess path loads state + computes/checks
             # ambiguity via litellm.  Plugin can't compute ambiguity (no
@@ -1302,6 +1037,13 @@ class GenerateSeedHandler:
                     )
                 )
             interview_state = load_result.value
+            if blocker := opening_decisions.plugin_seed_blocker(interview_state):
+                return Result.err(
+                    MCPToolError(
+                        blocker,
+                        tool_name="ouroboros_generate_seed",
+                    )
+                )
 
             # Determine best available ambiguity score for the gate.
             _THRESHOLD = 0.2
@@ -1363,10 +1105,12 @@ class GenerateSeedHandler:
             interview_state.requirement_distillation = distillation
             cache_save_result = await _plugin_save_state(state_dir, interview_state)
             if cache_save_result.is_err:
-                log.warning(
-                    "mcp.tool.generate_seed.persist_distillation_failed",
-                    session_id=session_id,
-                    error=str(cache_save_result.error),
+                return Result.err(
+                    MCPToolError(
+                        f"Failed to save interview state for {session_id}: "
+                        f"{cache_save_result.error}. Reload before generating a Seed.",
+                        tool_name="ouroboros_generate_seed",
+                    )
                 )
 
             if reference_aware:
@@ -1433,7 +1177,9 @@ class GenerateSeedHandler:
         # Fall-through: real in-process seed generation (subprocess / non-opencode runtimes).
 
         try:
-            backend = _handler_llm_backend(self.llm_backend, "seed_generation")
+            backend = resolve_backend(
+                self.llm_backend, "seed_generation", self.agent_runtime_backend
+            )
             # Use injected or create services.
             # ``allowed_tools=[]`` paired with ``max_turns=1``: any tool-use
             # block emitted by the model would consume the only allowed turn
@@ -1463,6 +1209,21 @@ class GenerateSeedHandler:
                 )
 
             state: InterviewState = state_result.value
+            if approved.value and (not state.is_complete or state.reference_cues):
+                return Result.err(
+                    approved_constraints_error(
+                        "approved_constraints requires a completed interview without reference cues"
+                    )
+                )
+            from ouroboros.mcp.tools.interview_batch import pending_batch
+
+            if pending_batch(state):
+                return Result.err(
+                    MCPToolError(
+                        "Answer or discard the pending batch before generating a Seed",
+                        tool_name="ouroboros_generate_seed",
+                    )
+                )
 
             # Always use a trusted ambiguity score: persisted snapshot or
             # freshly computed.  The caller-supplied ``ambiguity_score``
@@ -1498,10 +1259,12 @@ class GenerateSeedHandler:
                 )
                 save_result = await interview_engine.save_state(state)
                 if save_result.is_err:
-                    log.warning(
-                        "mcp.tool.generate_seed.persist_ambiguity_failed",
-                        session_id=session_id,
-                        error=str(save_result.error),
+                    return Result.err(
+                        MCPToolError(
+                            f"Failed to save interview state for {session_id}: "
+                            f"{save_result.error}. Reload before generating a Seed.",
+                            tool_name="ouroboros_generate_seed",
+                        )
                     )
 
             # Use injected or create seed generator
@@ -1543,6 +1306,12 @@ class GenerateSeedHandler:
                 )
 
             seed = seed_result.value
+            if approved.value:
+                additions = tuple(
+                    item for item in dict.fromkeys(approved.value) if item not in seed.constraints
+                )
+                seed = seed.model_copy(update={"constraints": seed.constraints + additions})
+            await record_forced_seed(self.event_store, state, ambiguity_score, force=force)
             # Convert seed to YAML
             seed_dict = seed.to_dict()
             seed_yaml = yaml.dump(
@@ -1620,6 +1389,8 @@ class InterviewHandler:
         self._initialized = False
         self._closed = False
         self._bg_tasks: set[asyncio.Task] = set()
+        self._owned_call_lock = asyncio.Lock()
+        self._active_owned_calls = 0
 
     async def _ensure_initialized(self) -> None:
         """Ensure the event store is initialized."""
@@ -1743,7 +1514,7 @@ class InterviewHandler:
                 transient scoring failure without losing it; in practice
                 no live caller does.
         """
-        backend = _handler_llm_backend(self.llm_backend, "clarification")
+        backend = resolve_backend(self.llm_backend, "clarification", self.agent_runtime_backend)
         scorer = AmbiguityScorer(
             llm_adapter=llm_adapter,
             model=get_llm_model_for_role("clarification", backend=backend),
@@ -1841,11 +1612,12 @@ class InterviewHandler:
                 content=(
                     MCPContentItem(
                         type=ContentType.TEXT,
-                        text=(
+                        text=refused_close.with_pending_question(
                             f"Cannot complete yet — {gate_reason}. "
                             f"Current ambiguity: {score_display}. "
                             f"Please answer a few more questions to "
-                            f"clarify remaining areas."
+                            f"clarify remaining areas.",
+                            state,
                         ),
                     ),
                 ),
@@ -1906,9 +1678,13 @@ class InterviewHandler:
         state = complete_result.value
         save_result = await engine.save_state(state)
         if save_result.is_err:
-            log.warning(
-                "mcp.tool.interview.save_failed_on_complete",
-                error=str(save_result.error),
+            log.warning("mcp.tool.interview.save_failed_on_complete", error=str(save_result.error))
+            return Result.err(
+                MCPToolError(
+                    f"Failed to save completion for session {session_id}: "
+                    f"{save_result.error}. Resume this session to inspect its state before retrying.",
+                    tool_name="ouroboros_interview",
+                )
             )
 
         from ouroboros.events.interview import interview_completed
@@ -1923,6 +1699,7 @@ class InterviewHandler:
                 ambiguity_scoring_duration_ms=ambiguity_scoring_duration_ms,
                 question_generation_duration_ms=question_generation_duration_ms,
                 advisory_build_duration_ms=advisory_build_duration_ms,
+                closure=closure_snapshot(state, score, safe_default=seed_ready_override is True),
             )
         )
 
@@ -2005,6 +1782,7 @@ class InterviewHandler:
                     description="Response to the current interview question",
                     required=False,
                 ),
+                *first_question_parameters(),
                 MCPToolParameter(
                     name="cwd",
                     type=ToolInputType.STRING,
@@ -2065,6 +1843,7 @@ class InterviewHandler:
                     items={"type": "object"},
                 ),
                 *interview_calibration_parameters(),
+                *opening_followup_parameters(),
             ),
         )
 
@@ -2080,6 +1859,13 @@ class InterviewHandler:
         Returns:
             Result containing interview question and session_id or error.
         """
+        if self._owns_event_store:
+            return await run_owned_interview_call(self, arguments)
+        return await self._handle_request(arguments)
+
+    async def _handle_request(
+        self, arguments: dict[str, Any]
+    ) -> Result[MCPToolResult, MCPServerError]:
         try:
             turn_context = InterviewTurnContext.model_validate(
                 {
@@ -2097,6 +1883,10 @@ class InterviewHandler:
         arguments = dict(arguments)
         arguments[_NORMALIZED_TURN_CONTEXT_KEY] = turn_context
 
+        opening_decision = await opening_decisions.dispatch_opening_decision(self, arguments)
+        if opening_decision is not None:
+            return opening_decision
+
         calibration_input = arguments.get("calibration_input")
         initial_context = arguments.get("initial_context")
         session_id = arguments.get("session_id")
@@ -2112,6 +1902,66 @@ class InterviewHandler:
         # Taken as given; whether it is a repair or an echo of our own output is
         # settled where the round is identified.
         last_question = arguments.get("last_question")
+        structured_first = arguments.get("structured_first_question", False)
+        from ouroboros.mcp.tools.interview_opening import validate_opening_args
+
+        opening_error = validate_opening_args(
+            arguments,
+            should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode),
+            completion_check=_is_interview_completion_signal,
+        )
+        if opening_error:
+            return Result.err(MCPToolError(opening_error, tool_name="ouroboros_interview"))
+        page_size = arguments.get("batch_page_size")
+        if page_size is not None and (type(page_size) is not int or not 1 <= page_size <= 5):
+            return Result.err(
+                MCPToolError(
+                    "batch_page_size must be an integer from 1 to 5",
+                    tool_name="ouroboros_interview",
+                )
+            )
+        selected_first_choice = arguments.get("selected_first_choice")
+        try:
+            selections = normalize_first_selections(arguments)
+        except ValueError as exc:
+            return Result.err(MCPToolError(str(exc), tool_name="ouroboros_interview"))
+        if selected_first_choice is not None and (
+            type(selected_first_choice) is not int or answer is not None
+        ):
+            return Result.err(
+                MCPToolError(
+                    "A selection must be an integer and cannot accompany answer",
+                    tool_name="ouroboros_interview",
+                )
+            )
+        if type(structured_first) is not bool:
+            return Result.err(
+                MCPToolError(
+                    "structured_first_question must be boolean", tool_name="ouroboros_interview"
+                )
+            )
+
+        from ouroboros.mcp.tools.interview_batch import dispatch_batch_if_requested
+        from ouroboros.mcp.tools.interview_materials import material_argument_error
+
+        material_error = material_argument_error(
+            arguments, should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode)
+        )
+        if material_error:
+            return Result.err(MCPToolError(material_error, tool_name="ouroboros_interview"))
+        batch_result = await dispatch_batch_if_requested(self, arguments)
+        if batch_result is not None:
+            return batch_result
+
+        if any(
+            arguments.get(key) is not None
+            for key in ("inline_material_text", "inline_material_consent", "inline_material_retry")
+        ):
+            return Result.err(
+                MCPToolError(
+                    "Optional material requires a batch answer", tool_name="ouroboros_interview"
+                )
+            )
 
         # --- Argument validation (before any dispatch) ---
         # Determine action from arguments
@@ -2119,10 +1969,32 @@ class InterviewHandler:
             action = "calibrate"
         elif initial_context:
             action = "start"
-        elif answer:
+        elif answer or selected_first_choice is not None or selections is not None:
             action = "answer"
         else:
             action = "resume"
+
+        if structured_first and (
+            action != "start"
+            or should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode)
+        ):
+            return Result.err(
+                MCPToolError(
+                    "structured_first_question is supported only on an in-process start",
+                    tool_name="ouroboros_interview",
+                )
+            )
+
+        if (selected_first_choice is not None or selections is not None) and (
+            action != "answer"
+            or should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode)
+        ):
+            return Result.err(
+                MCPToolError(
+                    "Selection requires an in-process pending question",
+                    tool_name="ouroboros_interview",
+                )
+            )
 
         # Reject invalid combos early — applies to both plugin and subprocess paths.
         if action not in {"start", "calibrate"} and not session_id:
@@ -2284,7 +2156,18 @@ class InterviewHandler:
                     MCPToolError(str(load_result.error), tool_name="ouroboros_interview")
                 )
             state = load_result.value
+            from ouroboros.mcp.tools.interview_opening import plugin_interview_blocker
+
+            if blocker := plugin_interview_blocker(state):
+                return Result.err(MCPToolError(blocker, tool_name="ouroboros_interview"))
             plugin_state = state
+            if state.inline_material is not None:
+                return Result.err(
+                    MCPToolError(
+                        "Interviews with optional material require in-process handling",
+                        tool_name="ouroboros_interview",
+                    )
+                )
             plugin_state_changed = state.merge_turn_context(turn_context)
             # Record answer into persisted state.
             # In plugin mode each dispatch = new child session. The child
@@ -2391,7 +2274,7 @@ class InterviewHandler:
         """Construct the in-process interview engine and its LLM adapter."""
         # One sealed turn makes MCP a pure question generator and prevents a
         # child runtime from rediscovering this MCP server recursively (#765).
-        backend = _handler_llm_backend(self.llm_backend, "interview")
+        backend = resolve_backend(self.llm_backend, "interview", self.agent_runtime_backend)
         llm_adapter = self.llm_adapter or create_llm_adapter(
             backend=backend,
             max_turns=1,
@@ -2491,8 +2374,28 @@ class InterviewHandler:
                 # (pm_interview.py:889); apply the same optimisation here.
                 live_score = None
                 question_generation_started_at = time.perf_counter()
+                presentation = None
+                question_result: Any
                 try:
-                    question_result = await _ask_next_question(engine, state, calibration)
+                    if arguments.get("propose_opening_interpretations"):
+                        from ouroboros.mcp.tools.interview_opening import opening_question
+
+                        question_result = await opening_question(engine, state, calibration)
+                    elif arguments.get("structured_first_question"):
+                        structured_result = await engine.ask_structured_first_question(
+                            state,
+                            language_calibration=calibration,
+                            multi_select=arguments.get("multi_select_first_question", False),
+                        )
+                        if structured_result.is_err:
+                            question_result = Result.err(structured_result.error)
+                        elif structured_result.value is None:
+                            question_result = await _ask_next_question(engine, state, calibration)
+                        else:
+                            presentation = structured_result.value
+                            question_result = Result.ok(presentation.question)
+                    else:
+                        question_result = await _ask_next_question(engine, state, calibration)
                 finally:
                     question_generation_duration_ms = _elapsed_ms(question_generation_started_at)
                 if question_result.is_err:
@@ -2621,7 +2524,12 @@ class InterviewHandler:
                     )
 
                 question = question_result.value
-                display_question = _format_question_with_ambiguity(question, live_score)
+                display_question = _format_question_with_ambiguity(
+                    presentation.render() if presentation else question, live_score
+                )
+                display_question = opening_decisions.render_opening(
+                    state, question, display_question
+                )
 
                 # Record the question as an unanswered round so resume can find it
                 from ouroboros.bigbang.interview import InterviewRound
@@ -2630,6 +2538,7 @@ class InterviewHandler:
                     InterviewRound(
                         round_number=1,
                         question=question,
+                        first_question_presentation=presentation,
                         user_response=None,
                     )
                 )
@@ -2639,10 +2548,15 @@ class InterviewHandler:
                 save_result = await engine.save_state(state)
                 if save_result.is_err:
                     log.warning(
-                        "mcp.tool.interview.save_failed_on_start",
-                        error=str(save_result.error),
+                        "mcp.tool.interview.save_failed_on_start", error=str(save_result.error)
                     )
-
+                    return Result.err(
+                        MCPToolError(
+                            f"Failed to save the question for session {state.interview_id}: "
+                            f"{save_result.error}. Resume this session to inspect its state.",
+                            tool_name="ouroboros_interview",
+                        )
+                    )
                 # Emit interview started event
                 from ouroboros.events.interview import interview_started
 
@@ -2650,6 +2564,7 @@ class InterviewHandler:
                     interview_started(
                         state.interview_id,
                         resolved_context.value,
+                        **surface_fields(current_mcp_host_context()),
                     )
                 )
 
@@ -2677,6 +2592,9 @@ class InterviewHandler:
                         question=question,
                     ),
                 }
+                if presentation is not None:
+                    start_meta["first_question_presentation"] = presentation.model_dump(mode="json")
+                start_meta.update(opening_decisions.opening_meta(state))
                 if is_length_guard:
                     # Q00/ouroboros#831 (Direction A): surface the length-guard
                     # meta-directive via structured meta keys so clients can
@@ -2723,7 +2641,7 @@ class InterviewHandler:
                     interview_response_emitted(
                         state.interview_id,
                         response_kind="start",
-                        round_number=len(state.rounds),
+                        round_number=state.rounds[-1].round_number if state.rounds else 0,
                         payload_chars=len(start_response_text),
                         transcript_chars=_compute_transcript_chars(state),
                         ambiguity_prefix_present=start_response_text.startswith("(ambiguity:"),
@@ -2732,6 +2650,7 @@ class InterviewHandler:
                         ambiguity_scoring_duration_ms=None,
                         question_generation_duration_ms=question_generation_duration_ms,
                         advisory_build_duration_ms=advisory_build_duration_ms,
+                        closure=closure_snapshot(state, live_score),
                     )
                 )
                 return Result.ok(
@@ -2776,7 +2695,7 @@ class InterviewHandler:
                 )
             )
         finally:
-            if self._owns_event_store:
+            if self._owns_event_store and self._active_owned_calls == 0:
                 await self.close()
 
     async def _handle_answer(
@@ -2805,22 +2724,47 @@ class InterviewHandler:
                 )
 
             state = load_result.value
-            if state.merge_turn_context(_normalized_turn_context(arguments)):
-                merge_save_result = await engine.save_state(state)
-                if merge_save_result.is_err:
-                    return Result.err(
-                        MCPToolError(
-                            str(merge_save_result.error),
-                            tool_name="ouroboros_interview",
-                        )
+            from ouroboros.mcp.tools.interview_batch import pending_batch
+
+            if pending_batch(state):
+                return Result.err(
+                    MCPToolError(
+                        "Answer the pending batch by question ID", tool_name="ouroboros_interview"
                     )
+                )
+            from ouroboros.mcp.tools.interview_materials import validate_material_answer
+
+            explicit_question = arguments.get("inline_material_user_followup_question")
+            last_question, material_error = validate_material_answer(
+                state, last_question, explicit_question, _is_interview_completion_signal(answer)
+            )
+            if material_error:
+                return Result.err(MCPToolError(material_error, tool_name="ouroboros_interview"))
+            selection = arguments.get("selected_first_choice")
+            selections = arguments.get("selected_first_choices")
+            if selection is not None or selections is not None:
+                pending = (
+                    state.rounds[-1]
+                    if state.rounds and state.rounds[-1].user_response is None
+                    else None
+                )
+                try:
+                    presentation = pending.first_question_presentation if pending else None
+                    answer = (
+                        selected_answers(presentation, selections)
+                        if selections is not None
+                        else selected_answer(presentation, selection)
+                    )
+                except ValueError as exc:
+                    return Result.err(MCPToolError(str(exc), tool_name="ouroboros_interview"))
             _interview_id = session_id
 
             lateral_review_meta: dict[str, Any] | None = None
             intent_guard_report: IntentGuardReport | None = None
 
             # If answer provided, record it first
-            if _is_interview_completion_signal(answer):
+            if selection is None and selections is None and _is_interview_completion_signal(answer):
+                state.merge_turn_context(_normalized_turn_context(arguments))
                 is_safe_default_synthesis = _is_safe_default_synthesis_completion(answer)
                 # Remember whether a round is awaiting an answer so we
                 # can pop it only on the branches that actually end
@@ -2863,12 +2807,12 @@ class InterviewHandler:
                 # that score can lag behind the ledger and would leave a trailing unanswered
                 # question in the persisted transcript.
                 if is_safe_default_synthesis:
+                    from ouroboros.mcp.tools.interview_opening import safe_synthesis_question
+
+                    synthesis_question = safe_synthesis_question(state, last_question)
                     if has_pending_round:
                         state.rounds.pop()
-                    synthesis_round = state.record_answer(
-                        last_question or "[driver safe-default finalization]",
-                        answer,
-                    )
+                    synthesis_round = state.record_answer(synthesis_question, answer)
                     declare_provenance(synthesis_round, arguments)
                     state.clear_stored_ambiguity()
                     state.mark_updated()
@@ -2919,12 +2863,11 @@ class InterviewHandler:
                             turn_started_at=turn_started_at,
                             ambiguity_scoring_duration_ms=ambiguity_scoring_duration_ms,
                         )
-                    # Streak advanced but still short of the
-                    # threshold — persist the advance and invite the
-                    # user to confirm again or answer the pending
-                    # question. The pending round is intentionally
-                    # preserved so "answer another question to
-                    # update the score" remains truthful.
+                    # Streak advanced but still short of the threshold —
+                    # persist the advance and invite the user to confirm
+                    # again or answer the pending question. The pending
+                    # round is intentionally preserved and re-presented so
+                    # "answer the pending question" remains truthful.
                     #
                     # Persistence is load-bearing on this branch:
                     # the next 'done' must see the advanced streak
@@ -2960,7 +2903,7 @@ class InterviewHandler:
                             content=(
                                 MCPContentItem(
                                     type=ContentType.TEXT,
-                                    text=(
+                                    text=refused_close.with_pending_question(
                                         f"Ambiguity looks low "
                                         f"(score={exit_score.overall_score:.2f}). "
                                         f"Stability check: "
@@ -2968,7 +2911,8 @@ class InterviewHandler:
                                         f"/{AUTO_COMPLETE_STREAK_REQUIRED}. "
                                         f"Type 'done' once more to confirm "
                                         f"({streak_shortfall} more signal(s) needed), "
-                                        f"{answer_hint}"
+                                        f"{answer_hint}",
+                                        state,
                                     ),
                                 ),
                             ),
@@ -2989,9 +2933,8 @@ class InterviewHandler:
                             },
                         )
                     )
-                # Ambiguity too high — refuse completion. Keep any
-                # pending round in place so the user can still
-                # answer it directly.
+                # Ambiguity too high — refuse completion. Keep any pending
+                # round in place; the refusal re-presents it to answer.
                 #
                 # Persistence is load-bearing on this branch too:
                 # ``_score_interview_state(reset_on_failure=True)``
@@ -3022,7 +2965,7 @@ class InterviewHandler:
                     is_brownfield=state.is_brownfield,
                 )
 
-            if not state.rounds and last_question:
+            if not state.rounds and last_question and state.proposed_opening is None:
                 pending_question = last_question
             elif not state.rounds:
                 return Result.err(
@@ -3060,29 +3003,48 @@ class InterviewHandler:
                 else "initial"
             )
 
+            if (
+                state.rounds
+                and state.rounds[-1].user_response is not None
+                and state.inline_material is not None
+            ):
+                from ouroboros.mcp.tools.interview_materials import material_followup_error
+
+                if error := material_followup_error(state, last_question, explicit_question):
+                    return Result.err(MCPToolError(error, tool_name="ouroboros_interview"))
+                last_question = explicit_question
+
             if not state.rounds:
                 pass
             elif state.rounds[-1].user_response is None:
-                # An echo repairs a question damaged by partial persistence
-                # (79ef2cf5); one carrying our directive is not a repair, and
-                # the stored question of an unanswered round is what we asked.
                 issued = state.rounds[-1].question
-                pending_question = (
-                    issued if echo_carries_dispatch(last_question) else (last_question or issued)
-                )
-            else:
-                if not last_question:
+                presentation = state.rounds[-1].first_question_presentation
+                if state.proposed_opening is not None and (
+                    arguments.get("opening_user_followup_question") is not None
+                    or refused_close.echo_differs_from_pending(last_question, issued, state)
+                ):
                     return Result.err(
                         MCPToolError(
-                            "Cannot record answer - the previous round is "
-                            "already answered and no follow-up question was "
-                            "provided. When reopening a completed interview "
-                            "(Seed-ready challenge), pass the new probe "
-                            "question as 'last_question' alongside 'answer'.",
+                            "Pending question differs; resume and answer the server question without last_question",
                             tool_name="ouroboros_interview",
                         )
                     )
-                pending_question = last_question
+                pending_question = (
+                    issued
+                    if presentation
+                    or state.proposed_opening is not None
+                    or echo_carries_dispatch(last_question)
+                    or refused_close.echo_carries_pending(last_question, issued)
+                    else (last_question or issued)
+                )
+            else:
+                from ouroboros.mcp.tools.interview_opening import validate_reopen_question
+
+                explicit_question = arguments.get("opening_user_followup_question")
+                error = validate_reopen_question(state, last_question, explicit_question)
+                if error:
+                    return Result.err(MCPToolError(error, tool_name="ouroboros_interview"))
+                pending_question = explicit_question if state.proposed_opening else last_question
 
             intent_guard_report = _guard_interview_answer(
                 state=state,
@@ -3096,7 +3058,12 @@ class InterviewHandler:
                         tool_name="ouroboros_interview",
                     )
                 )
-            if state.rounds and state.rounds[-1].user_response is None:
+            state.merge_turn_context(_normalized_turn_context(arguments))
+            if (
+                state.rounds
+                and state.rounds[-1].user_response is None
+                and state.rounds[-1].first_question_presentation is None
+            ):
                 state.rounds.pop()
 
             record_result = await engine.record_response(state, answer, pending_question)
@@ -3108,8 +3075,18 @@ class InterviewHandler:
                     )
                 )
             state = record_result.value
+            if selections is not None:
+                state.rounds[-1].first_question_selected_indices = tuple(selections)
             declare_provenance(state.rounds[-1] if state.rounds else None, arguments)
             state.clear_stored_ambiguity()
+
+            # Report conflict before emitting an event or generating the next
+            # question; the caller must reload and decide how to retry.
+            save_result = await engine.save_state(state)
+            if save_result.is_err:
+                return Result.err(
+                    MCPToolError(str(save_result.error), tool_name="ouroboros_interview")
+                )
 
             # Emit response recorded event
             from ouroboros.events.interview import interview_response_recorded
@@ -3117,9 +3094,10 @@ class InterviewHandler:
             self._emit_event_bg(
                 interview_response_recorded(
                     interview_id=session_id,
-                    round_number=len(state.rounds),
+                    round_number=state.rounds[-1].round_number if state.rounds else 0,
                     question_preview=pending_question,
                     response_preview=answer,
+                    answer_source=answer_source(answer, arguments),
                 )
             )
 
@@ -3127,10 +3105,6 @@ class InterviewHandler:
                 "mcp.tool.interview.response_recorded",
                 session_id=session_id,
             )
-
-            # Persist recorded answer immediately so it survives
-            # question generation failures downstream
-            await engine.save_state(state)
 
             # Once completion is possible, plan the new ambiguity snapshot and
             # next question atomically. This keeps the score→question dependency
@@ -3141,7 +3115,9 @@ class InterviewHandler:
                 engine, InterviewEngine
             )
             if answered >= MIN_ROUNDS_BEFORE_EARLY_EXIT and supports_atomic_turn:
-                backend = _handler_llm_backend(self.llm_backend, "clarification")
+                backend = resolve_backend(
+                    self.llm_backend, "clarification", self.agent_runtime_backend
+                )
                 scorer = AmbiguityScorer(
                     llm_adapter=llm_adapter,
                     model=get_llm_model_for_role("clarification", backend=backend),
@@ -3264,7 +3240,7 @@ class InterviewHandler:
                 )
             )
         finally:
-            if self._owns_event_store:
+            if self._owns_event_store and self._active_owned_calls == 0:
                 await self.close()
 
     async def _handle_resume(
@@ -3293,6 +3269,14 @@ class InterviewHandler:
                 )
 
             state = load_result.value
+            from ouroboros.mcp.tools.interview_batch import batch_view, pending_batch
+
+            if pending_batch(state):
+                if state.interview_id != session_id:
+                    return Result.err(
+                        MCPToolError("Invalid batch session", tool_name="ouroboros_interview")
+                    )
+                return Result.ok(batch_view(state, arguments.get("batch_page_size")))
             if state.merge_turn_context(_normalized_turn_context(arguments)):
                 merge_save_result = await engine.save_state(state)
                 if merge_save_result.is_err:
@@ -3306,9 +3290,13 @@ class InterviewHandler:
 
             if not answer and state.rounds and state.rounds[-1].user_response is None:
                 pending_question = state.rounds[-1].question
+                presentation = state.rounds[-1].first_question_presentation
                 display_question = _format_question_with_ambiguity(
-                    pending_question,
+                    presentation.render() if presentation else pending_question,
                     _load_state_ambiguity_score(state),
+                )
+                display_question = opening_decisions.render_opening(
+                    state, pending_question, display_question
                 )
                 resume_is_length_guard = _is_initial_context_length_guard_question(pending_question)
                 resume_meta: dict[str, Any] = {
@@ -3332,6 +3320,14 @@ class InterviewHandler:
                         question=pending_question,
                     ),
                 }
+                if state.inline_material is not None:
+                    resume_meta["inline_material_status"] = state.inline_material.status
+                if presentation is not None:
+                    resume_meta["first_question_presentation"] = presentation.model_dump(
+                        mode="json"
+                    )
+                if len(state.rounds) == 1:
+                    resume_meta.update(opening_decisions.opening_meta(state))
                 if resume_is_length_guard:
                     # Q00/ouroboros#831 (Direction A): structured signal
                     # when resuming an interview whose pending round is
@@ -3373,7 +3369,7 @@ class InterviewHandler:
                     interview_response_emitted(
                         session_id,
                         response_kind="resume_pending",
-                        round_number=len(state.rounds),
+                        round_number=state.rounds[-1].round_number if state.rounds else 0,
                         payload_chars=len(resume_response_text),
                         transcript_chars=_compute_transcript_chars(state),
                         ambiguity_prefix_present=resume_response_text.startswith("(ambiguity:"),
@@ -3384,6 +3380,8 @@ class InterviewHandler:
                         advisory_build_duration_ms=advisory_build_duration_ms,
                     )
                 )
+                from ouroboros.mcp.tools.interview_materials import material_content
+
                 return Result.ok(
                     MCPToolResult(
                         content=(
@@ -3391,7 +3389,8 @@ class InterviewHandler:
                                 type=ContentType.TEXT,
                                 text=resume_response_text,
                             ),
-                        ),
+                        )
+                        + material_content(state),
                         is_error=False,
                         meta=resume_meta,
                     )
@@ -3441,7 +3440,7 @@ class InterviewHandler:
                 )
             )
         finally:
-            if self._owns_event_store:
+            if self._owns_event_store and self._active_owned_calls == 0:
                 await self.close()
 
     async def _respond_with_next_question(
@@ -3555,19 +3554,6 @@ class InterviewHandler:
         )
         if lateral_review_meta is not None and live_score is not None:
             state.note_lateral_review_advisory(lateral_review_meta["lateral_review_milestone"])
-            from ouroboros.events.interview import (
-                interview_lateral_review_recommended,
-            )
-
-            self._emit_event_bg(
-                interview_lateral_review_recommended(
-                    session_id,
-                    from_milestone=lateral_review_meta["lateral_review_from_milestone"],
-                    to_milestone=lateral_review_meta["lateral_review_milestone"],
-                    ambiguity_score=live_score.overall_score,
-                    round_number=len(state.rounds),
-                )
-            )
         display_question = _format_question_with_ambiguity(question, live_score)
 
         # Save pending question as unanswered round for next resume
@@ -3584,11 +3570,29 @@ class InterviewHandler:
 
         save_result = await engine.save_state(state)
         if save_result.is_err:
-            log.warning(
-                "mcp.tool.interview.save_failed",
-                error=str(save_result.error),
+            log.warning("mcp.tool.interview.save_failed", error=str(save_result.error))
+            return Result.err(
+                MCPToolError(
+                    f"Failed to save the question for session {session_id}: "
+                    f"{save_result.error}. Resume this session to inspect its state before retrying.",
+                    tool_name="ouroboros_interview",
+                )
             )
 
+        if lateral_review_meta is not None and live_score is not None:
+            from ouroboros.events.interview import (
+                interview_lateral_review_recommended,
+            )
+
+            self._emit_event_bg(
+                interview_lateral_review_recommended(
+                    session_id,
+                    from_milestone=lateral_review_meta["lateral_review_from_milestone"],
+                    to_milestone=lateral_review_meta["lateral_review_milestone"],
+                    ambiguity_score=live_score.overall_score,
+                    round_number=state.rounds[-2].round_number if len(state.rounds) > 1 else 0,
+                )
+            )
         log.info(
             "mcp.tool.interview.question_asked",
             session_id=session_id,
@@ -3609,6 +3613,8 @@ class InterviewHandler:
                 question=question,
             ),
         }
+        if state.inline_material is not None:
+            answer_meta["inline_material_status"] = state.inline_material.status
         if intent_guard_report is not None:
             answer_meta["intent_guard"] = intent_guard_report.to_dict()
         if answer_is_length_guard:
@@ -3676,7 +3682,7 @@ class InterviewHandler:
             interview_response_emitted(
                 session_id,
                 response_kind="answer",
-                round_number=len(state.rounds),
+                round_number=state.rounds[-1].round_number if state.rounds else 0,
                 payload_chars=len(answer_response_text),
                 transcript_chars=_compute_transcript_chars(state),
                 ambiguity_prefix_present=answer_response_text.startswith("(ambiguity:"),
@@ -3685,8 +3691,11 @@ class InterviewHandler:
                 ambiguity_scoring_duration_ms=ambiguity_scoring_duration_ms,
                 question_generation_duration_ms=question_generation_duration_ms,
                 advisory_build_duration_ms=advisory_build_duration_ms,
+                closure=closure_snapshot(state, live_score),
             )
         )
+        from ouroboros.mcp.tools.interview_materials import material_content
+
         return Result.ok(
             MCPToolResult(
                 content=(
@@ -3694,7 +3703,8 @@ class InterviewHandler:
                         type=ContentType.TEXT,
                         text=answer_response_text,
                     ),
-                ),
+                )
+                + material_content(state),
                 is_error=False,
                 meta=answer_meta,
             )

@@ -167,7 +167,7 @@ _EXPECTED_OUROBOROS_REQUIRED_CONTEXT_KEYS = {
     "ouroboros_evolve_rewind": ("lineage_id", "to_generation"),
     "ouroboros_evolve_step": ("lineage_id",),
     "ouroboros_execute_seed": (),
-    "ouroboros_generate_seed": ("session_id", "session_context"),
+    "ouroboros_generate_seed": ("session_id", "session_context", "approved_constraints"),
     "ouroboros_interview": (
         "calibration_input",
         "initial_context",
@@ -218,7 +218,6 @@ _EXPECTED_OUROBOROS_REQUIRED_CONTEXT_KEYS = {
         "resume",
         "cwd",
         "max_interview_rounds",
-        "max_repair_rounds",
         "skip_run",
         "pipeline_timeout_seconds",
         "efficiency_mode",
@@ -1614,6 +1613,33 @@ def test_owned_required_context_keys_union_definition_and_skill_usage(
     )
 
 
+def test_seed_capability_exposes_approved_handoff_without_requiring_it() -> None:
+    metadata = ouroboros_tool_capability_registry()["ouroboros_generate_seed"]
+    schema = metadata.input_schema
+    validator = Draft202012Validator(schema)
+
+    # Skill context usage includes the optional handoff; it must not make
+    # either existing entrance require newly introduced arguments.
+    assert "approved_constraints" in metadata.required_context_keys
+    assert "approved_constraints" not in schema["required"]
+    assert schema["properties"]["approved_constraints"]["items"] == {"type": "string"}
+    validator.validate({"session_id": "interview-demo"})
+    validator.validate(
+        {"session_context": {"goal": "Print a name", "acceptance_criteria": ["Name is printed"]}}
+    )
+    validator.validate(
+        {
+            "session_id": "interview-demo",
+            "client_gates": ["seed_ready_acceptance_guard", "restate_goal_approved"],
+            "approved_constraints": ["Return exit code 2 for invalid names."],
+        }
+    )
+    assert not validator.is_valid(
+        {"session_id": "interview-demo", "approved_constraints": "Unstructured text"}
+    )
+    assert not validator.is_valid({"session_id": "interview-demo", "approved_constraints": [2]})
+
+
 def test_packaged_skill_tool_mappings_are_stored_apart_from_descriptors() -> None:
     expected = {
         "auto": "ouroboros_start_auto",
@@ -1858,7 +1884,25 @@ def test_ouroboros_capability_registry_covers_every_owned_tool_identifier() -> N
         }
         for parameter in definition.parameters:
             property_schema = metadata.input_schema["properties"][parameter.name]
-            assert property_schema["type"] == parameter.type.value
+            if name == "ouroboros_qa" and parameter.name in {
+                "pass_threshold",
+                "iteration_history",
+            }:
+                # QA deliberately advertises both the native value and the
+                # host-serialized JSON form. Other tools retain the exact
+                # single-type assertion below.
+                assert "type" not in property_schema
+                branches = property_schema["anyOf"]
+                assert len(branches) == 2
+                assert branches[0]["type"] == parameter.type.value
+                assert branches[1]["type"] == "string"
+                if parameter.name == "pass_threshold":
+                    assert branches[0] == {"type": "number", "minimum": 0.0, "maximum": 1.0}
+                    assert "pattern" in branches[1]
+                else:
+                    assert branches == [{"type": "array"}, {"type": "string"}]
+            else:
+                assert property_schema["type"] == parameter.type.value
             if parameter.enum:
                 assert property_schema["enum"] == list(parameter.enum)
             if parameter.items:

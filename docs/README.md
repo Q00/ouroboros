@@ -13,6 +13,8 @@ replayable execution contract on your choice of runtime backend.
 
 - **[Getting Started Guide](./getting-started.md)** - **Single source of truth for onboarding**: installation, configuration, first-run flow, and troubleshooting
 - [Platform Support](./platform-support.md) - Python versions, OS compatibility, and supported runtime backends
+- [Console Guide](./guides/console.md) - The `ouroboros gui` web console: connect agent tools, pick agents and models, chat, and follow runs
+- [How Ouroboros Works](./how-ouroboros-works.md) - The loop, the agents, the ambiguity gate, the Agent OS stack, architecture, and the philosophy behind it
 
 ### Runtime Guides
 
@@ -72,6 +74,7 @@ replayable execution contract on your choice of runtime backend.
 - [The Development Loop](./contributing/developing.md) - Run your own code, not the published package: local MCP, config, state, fastest verification per change type
 - [Review Conventions](./contributing/review-conventions.md) - What the review bot demands, with evidence from real reviews
 - [CI Gates and Branch Protection](./contributing/ci-gates.md) - Required checks, local reproduction, release order
+- [Docs Freshness](./contributing/docs-freshness.md) - Verify, generate, trigger, quarantine: how docs drift is caught and what to do when a docs check fails
 - [Architecture for Contributors](./contributing/architecture-overview.md) - How modules connect
 - [Source Tour](./contributing/source-tour.md) - Three core mechanisms mapped to file:line coordinates, for teardown writers and reviewers
 - [Agent OS Kernel Terminology](./contributing/agent-os-kernel-terminology.md) - Locked vocabulary for `AgentRuntimeContext`, `ControlPlane`, `ControlContract`, `Directive`, `ControlBus`, and `IOJournal`
@@ -88,9 +91,13 @@ These documents preserve point-in-time evidence and work orders. They are
 immutable, non-normative history; use [#961](https://github.com/Q00/ouroboros/issues/961)
 for current AgentOS sequencing.
 
+- [`ooo auto` Analysis Notes (2026-05-09)](./history/ooo-auto-analysis.md) - Historical walkthrough of the `ooo auto` mechanism plus LinkedIn announcement copy (Korean)
+- [`ooo auto` Evolution Plan (2026-05-09)](./history/ooo-auto-evolution-plan.md) - Phased plan behind RFC [#809](https://github.com/Q00/ouroboros/issues/809) (Korean)
 - [AgentOS Release Readiness (2026-05-29)](./history/agentos/release-readiness.md) - Historical release triage and verification snapshot
 - [AgentOS Issue Sequencing Graph (2026-05-29)](./history/agentos/issue-sequencing-graph.md) - Historical issue-state and work-order snapshot
 - [Master Roadmap 2026-07](./history/master-roadmap-2026-07.md) - Superseded PR-A through PR-K execution plan with final dispositions
+- [Run Meta-Harness Plan 2026-07](./history/run-metaharness-plan-2026-07.md) - Proposed verify-by-default, context-pack, and cross-harness plan (companion to the master roadmap)
+- [Contract-AC Grounding Handoff 2026-07](./history/handoff-auto-contract-ac-grounding-2026-07.md) - Implementer handoff for grounding contract-AC evaluation so `ooo auto` completes on Codex
 
 
 ## Key Concepts

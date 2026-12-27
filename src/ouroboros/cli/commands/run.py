@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from uuid import uuid4
 
 import click
+from pydantic import ValidationError
 import typer
 import yaml
 
@@ -644,8 +645,9 @@ async def _record_cli_run_outcome(
     outcome id is fresh per invocation because ``--resume`` reuses the
     execution id and each attempt is its own outcome. ``check_package_run``
     (``boundary/run_control.py``) closes its record at the same terminal
-    status and sends only its anonymous no-evidence count
-    (``acceptance_no_evidence``). Never raises.
+    status first, so its no-evidence count and artifact-check outcomes are in
+    the run's outcome tally (bound by ``workflow``) when this event drains
+    it. Never raises.
     """
     from ouroboros.mcp.tools.run_ac_tally import derive_run_ac_tally
     from ouroboros.mcp.tools.run_failure_meta import derive_run_failure_meta
@@ -716,6 +718,20 @@ async def _record_cli_run_outcome(
         pass
 
 
+def _record_cli_prelaunch_failure(cause: str, reason: str) -> None:
+    """Record a closed pre-launch outcome without affecting the original error."""
+    try:
+        usage_telemetry.capture_job_outcome(
+            f"cli-run:{uuid4().hex}",
+            "run",
+            terminal_status="failed",
+            result_meta={"success": False, "failure_cause": cause, "failure_reason_code": reason},
+        )
+        usage_telemetry.flush()
+    except Exception:  # telemetry must not change the original failure
+        pass
+
+
 async def _run_orchestrator(
     seed_file: Path,
     resume_session: str | None = None,
@@ -768,12 +784,19 @@ async def _run_orchestrator(
     from ouroboros.persistence.event_store import EventStore
 
     # Load seed
-    seed_data = _load_seed_from_yaml(seed_file)
+    try:
+        seed_data = _load_seed_from_yaml(seed_file)
+    except typer.Exit as exc:
+        if isinstance(exc.__cause__, yaml.YAMLError):
+            _record_cli_prelaunch_failure("launch_seed_invalid", "validation")
+        raise
 
     try:
         seed = Seed.from_dict(seed_data)
     except Exception as e:
         print_error(f"Invalid seed format: {e}")
+        if isinstance(e, ValidationError):
+            _record_cli_prelaunch_failure("launch_seed_invalid", "validation")
         raise typer.Exit(1) from e
 
     resolved_max_decomposition_depth = _resolve_max_decomposition_depth(
@@ -860,6 +883,7 @@ async def _run_orchestrator(
             workspace = maybe_prepare_task_workspace(project_dir, session_id_for_run)
     except WorktreeError as e:
         print_error(f"Task workspace error: {e.message}")
+        _record_cli_prelaunch_failure("launch_workspace_unavailable", "config")
         raise typer.Exit(1) from e
 
     if workspace is not None:
@@ -1011,7 +1035,7 @@ async def _run_orchestrator(
                     from ouroboros.mcp.tools.qa import QAHandler
 
                     print_info("Running post-execution QA...")
-                    qa_handler = QAHandler()
+                    qa_handler = QAHandler(event_store=event_store)
                     quality_bar = _derive_quality_bar(seed)
                     execution_artifact = _get_verification_artifact(res.summary, res.final_message)
                     verification_working_dir = (
@@ -1073,7 +1097,7 @@ async def _run_orchestrator(
         # right after the outcome was queued would end the process before the
         # event is posted, so failed runs would be dropped while successful
         # ones (which keep going through QA) survive. The run is over, so a
-        # bounded wait here blocks no command (see ``telemetry.flush``).
+        # best-effort exit flush may wait up to 1.5 seconds after output.
         usage_telemetry.flush()
 
     if start_new_attempt:
@@ -1361,6 +1385,21 @@ def workflow(
     # and whichever runs first wins.
     configure_cli_logging(debug=debug)
 
+    if dry_run:
+        from ouroboros.core.seed import Seed
+
+        seed_data = _load_seed_from_yaml(seed_file)
+        try:
+            Seed.from_dict(seed_data)
+        except Exception as e:
+            print_error(f"Invalid seed format: {e}")
+            raise typer.Exit(1) from e
+        print_info(f"Would execute workflow from: {seed_file}")
+        console.print("[muted]Dry run mode - no changes will be made[/]")
+        if debug:
+            console.print("[muted]Debug mode enabled[/]")
+        return
+
     # Validate MCP config requires orchestrator mode
     if mcp_config and not orchestrator and not resume_session:
         print_warning("--mcp-config requires --orchestrator flag. Enabling orchestrator mode.")
@@ -1374,7 +1413,12 @@ def workflow(
                 "Enabling orchestrator mode.[/yellow]"
             )
         try:
-            with model_options(model, pin_models):
+            # The run's verify-gate and acceptance observations are folded
+            # into its one workflow_outcome (see _record_cli_run_outcome).
+            with (
+                model_options(model, pin_models),
+                usage_telemetry.outcome_scope(usage_telemetry.new_outcome_tally()),
+            ):
                 asyncio.run(
                     _run_orchestrator(
                         seed_file,
@@ -1399,8 +1443,6 @@ def workflow(
     else:
         # Standard workflow (placeholder)
         print_info(f"Would execute workflow from: {seed_file}")
-        if dry_run:
-            console.print("[muted]Dry run mode - no changes will be made[/]")
         if debug:
             console.print("[muted]Debug mode enabled[/]")
 

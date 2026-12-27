@@ -35,9 +35,9 @@ from ouroboros.core.conductor import (
 from ouroboros.core.errors import ConfigError, ValidationError
 from ouroboros.core.execution_preferences import (
     ResolvedExecutionPreferences,
-    execution_preferences_from_contract,
     resolve_execution_preferences,
 )
+from ouroboros.core.project_identity import ProjectIdentityUnavailableError
 from ouroboros.core.project_paths import resolve_seed_project_path
 from ouroboros.core.security import InputValidator
 from ouroboros.core.seed import Seed, ac_texts
@@ -55,12 +55,13 @@ from ouroboros.mcp.job_manager import JobLinks, JobManager
 from ouroboros.mcp.tools._dashboard import resolve_dashboard_run_url
 from ouroboros.mcp.tools.background import job_work_error, start_background_tool_job
 from ouroboros.mcp.tools.bridge_mixin import BridgeAwareMixin
+from ouroboros.mcp.tools.execution_preferences import persisted_execution_preferences
 from ouroboros.mcp.tools.job_observer import (
     append_job_observer_inline_handoff,
     build_job_observer_contract,
 )
 from ouroboros.mcp.tools.run_ac_tally import derive_terminal_run_meta
-from ouroboros.mcp.tools.run_failure_meta import launch_error
+from ouroboros.mcp.tools.run_failure_meta import failure_cause_text, launch_error
 from ouroboros.mcp.tools.subagent import (
     DELEGATED_TO_PLUGIN,
     DELEGATED_TO_SUBAGENT,
@@ -262,22 +263,6 @@ def _resolve_execution_preferences_request(
         raw_efficiency if isinstance(raw_efficiency, str) else None,
         raw_assurance if isinstance(raw_assurance, str) else None,
     )
-
-
-def _persisted_execution_preferences(progress: Mapping[str, Any]) -> ResolvedExecutionPreferences:
-    """Read the immutable preference contract used by a resumed session."""
-    raw_contract = progress.get("execution_contract")
-    if raw_contract is None:
-        return resolve_execution_preferences(None, None)
-    if not isinstance(raw_contract, Mapping):
-        raise ValueError("Persisted execution_contract is invalid")
-    raw_preferences = raw_contract.get("execution_preferences")
-    preferences = execution_preferences_from_contract(raw_preferences)
-    if preferences is None:
-        if raw_preferences is None:
-            return resolve_execution_preferences(None, None)
-        raise ValueError("Persisted execution preferences are invalid")
-    return preferences
 
 
 async def _prepare_conductor_successor_seed(
@@ -783,7 +768,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                 execution_id=execution_id,
             )
             return
-        release_lock(workspace.lock_path)
+        release_lock(workspace.lock_path, workspace.lock_owner)
 
     async def _release_terminal_process_local_owner(
         self,
@@ -1192,6 +1177,8 @@ class ExecuteSeedHandler(BridgeAwareMixin):
         session_id_override: str | None = None,
         synchronous: bool = False,
         check_package: CheckPackageRun | None = None,
+        _preference_snapshot: tuple[ResolvedExecutionPreferences, str | None, str | None]
+        | None = None,
     ) -> Result[MCPToolResult, MCPServerError]:
         """Handle a seed execution request.
 
@@ -1266,7 +1253,9 @@ class ExecuteSeedHandler(BridgeAwareMixin):
         )
         try:
             execution_preferences, raw_efficiency_mode, raw_frugality_assurance = (
-                _resolve_execution_preferences_request(arguments, is_resume=is_resume)
+                _preference_snapshot
+                if _preference_snapshot is not None and not is_resume
+                else _resolve_execution_preferences_request(arguments, is_resume=is_resume)
             )
         except ValueError as exc:
             return Result.err(MCPToolError(str(exc), tool_name="ouroboros_execute_seed"))
@@ -1450,7 +1439,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                     workspace_session_id = tracker.session_id
                     workspace_execution_id = tracker.execution_id
                     try:
-                        execution_preferences = _persisted_execution_preferences(tracker.progress)
+                        execution_preferences = persisted_execution_preferences(tracker.progress)
                     except ValueError as exc:
                         return Result.err(launch_error("launch_resume_blocked", str(exc)))
                     if tracker.status in (
@@ -1770,7 +1759,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                     background_started = True
                     try:
 
-                        async def _mark_background_failed(error_message: str) -> Any:
+                        async def _mark_background_failed(error: str | Exception) -> Any:
                             """Persist fallback failure through Foundation B's terminal plan."""
                             acceptance_finalizations: list[dict[str, Any]] | None = None
                             try:
@@ -1792,24 +1781,23 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                                     execution_id=_tracker.execution_id,
                                     error=str(exc),
                                 )
-                            mark_failed_kwargs: dict[str, Any] = {
-                                "error_message": error_message,
-                            }
+                            mark_failed_kwargs: dict[str, Any] = {"error_message": str(error)}
+                            cause = error.__cause__ if isinstance(error, Exception) else None
+                            if (
+                                isinstance(cause, ProjectIdentityUnavailableError)
+                                and cause.git_query
+                            ):
+                                mark_failed_kwargs["error_details"] = {"git_query": cause.git_query}
                             try:
-                                supports_plan = (
-                                    "acceptance_finalizations"
-                                    in inspect.signature(_session_repo.mark_failed).parameters
-                                )
+                                parameters = inspect.signature(_session_repo.mark_failed).parameters
+                                supports_plan = "acceptance_finalizations" in parameters
                             except (TypeError, ValueError):
                                 supports_plan = False
                             if supports_plan:
-                                # An explicit empty plan is valid for historical
-                                # zero-root sessions and is rejected by current
-                                # EventStore sessions whose durable roots differ.
+                                # Historical zero-root sessions accept an empty plan.
+                                # Current sessions reject one when durable roots differ.
                                 mark_failed_kwargs["acceptance_finalizations"] = (
-                                    acceptance_finalizations
-                                    if acceptance_finalizations is not None
-                                    else []
+                                    acceptance_finalizations or []
                                 )
                             return await _session_repo.mark_failed(
                                 _tracker.session_id,
@@ -1838,7 +1826,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                                     resume_blocked=result.error.details.get("resume_blocked"),
                                 )
                                 return
-                            mark_result = await _mark_background_failed(str(result.error))
+                            mark_result = await _mark_background_failed(result.error)
                             if mark_result.is_err:
                                 log.error(
                                     "mcp.tool.execute_seed.background_mark_failed_error",
@@ -1862,6 +1850,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                             from ouroboros.mcp.tools.qa import QAHandler
 
                             qa_handler = QAHandler(
+                                event_store=_event_store,
                                 llm_adapter=self.llm_adapter,
                                 llm_backend=self.llm_backend,
                             )
@@ -2038,7 +2027,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                     f"Runtime Backend: {effective_runtime_backend}\n"
                     f"LLM Backend: {resolved_llm_backend}\n"
                     f"Efficiency Mode: {execution_preferences.efficiency_mode.value}"
-                    f"{policy_notice(arguments)}\n"
+                    f"{policy_notice(arguments, resolved_efficiency_mode=execution_preferences.efficiency_mode.value)}\n"
                     "Frugality Assurance: "
                     f"{execution_preferences.frugality_assurance.value}\n"
                 )
@@ -2099,7 +2088,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                     )
                     meta.update(terminal_meta)
                     if "failure_cause" in terminal_meta:
-                        message += f"Failure Cause: {terminal_meta['failure_cause']}\n"
+                        message += f"Failure Cause: {failure_cause_text(terminal_meta)}\n"
                 if session_status == SessionStatus.PAUSED:
                     meta["paused"] = True
                     meta.update(pause_metadata)
@@ -2132,7 +2121,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                             execution_id=workspace_execution_id,
                         )
                     else:
-                        release_lock(workspace.lock_path)
+                        release_lock(workspace.lock_path, workspace.lock_owner)
                 if owns_event_store and (not launched or synchronous) and not retained_after_run:
                     try:
                         close_result = event_store.close()
@@ -2575,7 +2564,7 @@ class StartExecuteSeedHandler:
                     )
                 )
             try:
-                execution_preferences = _persisted_execution_preferences(resumed_tracker.progress)
+                execution_preferences = persisted_execution_preferences(resumed_tracker.progress)
             except ValueError as exc:
                 return Result.err(MCPToolError(str(exc), tool_name="ouroboros_start_execute_seed"))
         seed_parse = _parse_seed_yaml_for_execution_mode(
@@ -2708,13 +2697,8 @@ class StartExecuteSeedHandler:
                 response_shape=response_shape,
             )
 
-        # Fall-through: real background job path (subprocess / non-opencode
-        # runtimes).  No subagent payload is built here — the background job
-        # re-invokes ExecuteSeedHandler.handle() via ``_runner`` below, which
-        # constructs and consumes its own payload internally.  The only payload
-        # consumer in this handler is the plugin branch above; an earlier
-        # background-path ``build_execute_subagent`` here was orphaned by commit
-        # 3c393c98 (its result was never referenced) and has been removed.
+        # Background execution re-enters ExecuteSeedHandler through _runner
+        # in the owning process; only the plugin branch consumes a subagent payload.
         await self._event_store.initialize()
 
         session_id = arguments.get("session_id")
@@ -2747,27 +2731,39 @@ class StartExecuteSeedHandler:
                 session_id_override=new_session_id,
                 synchronous=True,
                 check_package=check_package,
+                _preference_snapshot=(
+                    (execution_preferences, _raw_efficiency_mode, _raw_frugality_assurance)
+                    if not is_resume
+                    else None
+                ),
             )
             if result.is_err:
                 raise job_work_error(result.error)
             run_result = result.value
-            run_session_id = _result_session_id(
-                run_result,
-                session_id or new_session_id,
-            )
+            run_session_id = _result_session_id(run_result, session_id or new_session_id)
             # Failed AC execution is evaluable; pauses and cancellation are not.
             from ouroboros.mcp.tools import run_evaluate_chain
+            from ouroboros.orchestrator.completion_pass import complete_after_run
 
+            work_dir = run_evaluate_chain.result_evaluation_working_dir(run_result, resolved_cwd)
+            run_result = await complete_after_run(  # before evaluation judges the product
+                run_result,
+                seed_content=seed_content,
+                working_dir=work_dir,
+                runtime_backend=self.agent_runtime_backend,
+                opencode_mode=self.opencode_mode,
+                llm_backend=self._execute_handler.llm_backend,
+                event_store=self._event_store,
+                execution_id=execution_id,
+                run_arguments=arguments,
+            )
             evaluable = run_evaluate_chain.is_evaluable_run_result(run_result)
             if auto_evaluate_enabled and run_session_id and evaluable:
                 return await run_evaluate_chain.enqueue_chained_evaluation(
                     run_result,
                     session_id=run_session_id,
                     seed_content=seed_content,
-                    working_dir=run_evaluate_chain.result_evaluation_working_dir(
-                        run_result,
-                        resolved_cwd,
-                    ),
+                    working_dir=work_dir,
                     auto_evolve=auto_evolve_enabled,
                     start_evaluate_handler=self.start_evaluate_handler,
                 )
@@ -2788,7 +2784,13 @@ class StartExecuteSeedHandler:
             work_fn=_runner,
             cancelled_text="Seed execution cancelled before restart work began.",
             detached_tool_name="ouroboros_start_execute_seed",
-            detached_arguments=arguments,
+            # Freeze the accepted mode across worker config reloads. Resume
+            # must omit overrides so its persisted execution contract wins.
+            detached_arguments=(
+                arguments
+                if is_resume
+                else {**arguments, "efficiency_mode": execution_preferences.efficiency_mode.value}
+            ),
             runtime_backend=self.agent_runtime_backend,
             llm_backend=self._execute_handler.llm_backend,
             opencode_mode=self.opencode_mode,
@@ -2829,7 +2831,8 @@ class StartExecuteSeedHandler:
             f"Execution ID: {snapshot.links.execution_id or 'pending'}\n\n"
             f"Runtime Backend: {runtime_backend}\n"
             f"LLM Backend: {llm_backend}\n"
-            f"Efficiency Mode: {execution_preferences.efficiency_mode.value}{policy_notice(arguments)}\n"
+            f"Efficiency Mode: {execution_preferences.efficiency_mode.value}"
+            f"{policy_notice(arguments, resolved_efficiency_mode=execution_preferences.efficiency_mode.value)}\n"
             "Frugality Assurance: "
             f"{execution_preferences.frugality_assurance.value}\n"
             f"{dashboard_line}\n"
