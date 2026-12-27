@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import inspect
 import re
@@ -462,6 +462,12 @@ class AutoPipeline:
         finally:
             self._run_depth -= 1
         if self._run_depth == 0 and state.is_terminal():
+            # A projected watchdog stop does not own this stale terminal state.
+            if (
+                result.stop_reason_code == WATCHDOG_STOP_REASON_CODE
+                and state.last_error_code != WATCHDOG_STOP_REASON_CODE
+            ):
+                return result
             await best_effort_export_trace(
                 state,
                 self._active_ledger
@@ -1254,20 +1260,10 @@ class AutoPipeline:
         state: AutoPipelineState,
         ledger: SeedDraftLedger,
     ) -> AutoPipelineResult | None:
-        """L2-2 / #1172: wall-clock watchdog check at ``run()`` entry.
+        """Stop on new and previously observed cancellations at run entry.
 
-        Returns:
-
-        - ``None`` if no watchdog is wired, or the watchdog did not
-          fire — the pipeline proceeds normally.
-        - A BLOCKED :class:`AutoPipelineResult` if the watchdog fired —
-          ``state.last_error_code`` is set to
-          :data:`WATCHDOG_STOP_REASON_CODE` so the envelope surface
-          (already plumbed by L4 / #1151) reports the typed terminal.
-
-        The watchdog itself owns the EventStore-side ``runtime.watchdog.cancel``
-        append; this helper only converts a returned ``WatchdogDecision``
-        into pipeline state transitions.
+        Only a returned decision owns the state transition. A stale caller
+        observing the same cancellation must not overwrite its owner's save.
         """
         if self.watchdog is None:
             return None
@@ -1282,7 +1278,21 @@ class AutoPipeline:
             session_started_at=started_at,
         )
         if decision is None:
-            return None
+            if not self.watchdog.has_fired_for(state.auto_session_id):
+                return None
+            # check() only returns a new decision once per session. Project
+            # the stop without saving a stale snapshot or firing another event.
+            blocker = "runtime watchdog cancellation already recorded for this session"
+            observed = replace(
+                state,
+                phase=AutoPhase.BLOCKED,
+                last_tool_name="runtime_watchdog",
+                last_error=blocker,
+                last_error_code=WATCHDOG_STOP_REASON_CODE,
+                last_progress_message=blocker,
+                last_authoring_backend=None,
+            )
+            return self._result(observed, ledger, blocker=blocker)
         blocker = (
             f"runtime watchdog cancelled session after "
             f"{decision.elapsed_seconds}s (budget "
