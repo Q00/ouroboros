@@ -1,7 +1,9 @@
 """Codex health checks discover auth files without validating their contents."""
 
+import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,7 +21,11 @@ def auth_homes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Pat
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("USERPROFILE", str(homes["default"]))
     monkeypatch.setenv("OUROBOROS_LLM_BACKEND", "codex")
-    monkeypatch.setattr(Path, "home", lambda: homes["default"])
+    if os.name == "posix":
+        import pwd
+
+        account = SimpleNamespace(pw_dir=str(homes["default"]))
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: account)
     return homes
 
 
@@ -42,9 +48,9 @@ def test_codex_auth_respects_home_priority(
     assert _codex_auth_file_exists() is (file_state == "file")
 
 
-@pytest.mark.parametrize("codex_home", [None, ""])
+@pytest.mark.parametrize("codex_home", [None, "", "~/.codex"])
 @pytest.mark.parametrize("home", [None, ""])
-def test_codex_auth_empty_overrides_use_platform_home(
+def test_codex_auth_uses_platform_home(
     monkeypatch: pytest.MonkeyPatch,
     auth_homes: dict[str, Path],
     codex_home: str | None,
@@ -56,16 +62,36 @@ def test_codex_auth_empty_overrides_use_platform_home(
         monkeypatch.setenv("HOME", home)
 
     assert _codex_auth_file_exists() is True
+    assert os.environ.get("HOME") == home
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX account lookup")
+def test_empty_home_with_no_account_keeps_api_key_fallback(
+    monkeypatch: pytest.MonkeyPatch, auth_homes: dict[str, Path]
+) -> None:
+    import pwd
+
+    def missing_account(uid: int) -> None:
+        raise KeyError(uid)
+
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setattr(pwd, "getpwuid", missing_account)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-do-not-display")
+
+    assert not _codex_auth_file_exists()
+    row = _check_credentials({}, auth_homes["default"] / "config.yaml")
+    assert row["status"] == "ok"
+    assert "test-key-do-not-display" not in str(row)
 
 
 @pytest.mark.parametrize("api_key", ["", "test-key-do-not-display"])
 def test_codex_health_handles_unresolvable_home(
     monkeypatch: pytest.MonkeyPatch, auth_homes: dict[str, Path], api_key: str
 ) -> None:
-    def unavailable_home() -> Path:
+    def unavailable_home(_path: Path) -> Path:
         raise RuntimeError("Could not determine home directory.")
 
-    monkeypatch.setattr(Path, "home", unavailable_home)
+    monkeypatch.setattr(Path, "expanduser", unavailable_home)
     monkeypatch.setenv("OPENAI_API_KEY", api_key)
 
     assert _codex_auth_file_exists() is False
