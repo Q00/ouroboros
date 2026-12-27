@@ -1158,6 +1158,41 @@ def test_health_honors_agent_runtime_and_cli_path_environment_overrides(
     assert "codex OAuth file present" in result.output
 
 
+@pytest.mark.parametrize(
+    ("saved", "override", "expected", "exit_code"),
+    [
+        ("saved", "missing", "missing", 1),
+        ("missing", "override", "override", 0),
+        ("saved", "override", "override", 0),
+        ("saved", None, "saved", 0),
+        ("saved", "   ", "saved", 0),
+    ],
+)
+def test_health_checks_effective_codex_cli_path(
+    monkeypatch, tmp_path: Path, saved: str, override: str | None, expected: str, exit_code: int
+) -> None:
+    _clear_auth_env(monkeypatch)
+    paths = {
+        "saved": _make_cli(tmp_path / "saved" / "codex"),
+        "override": _make_cli(tmp_path / "override" / "codex"),
+        "missing": tmp_path / "missing" / "codex",
+    }
+    _write_config(
+        tmp_path, backend="codex", extra_orchestrator={"codex_cli_path": str(paths[saved])}
+    )
+    _write_credentials(tmp_path)
+    monkeypatch.setattr("ouroboros.config.models.get_config_dir", lambda: tmp_path)
+    if override is not None:
+        value = str(paths[override]) if override.strip() else override
+        monkeypatch.setenv("OUROBOROS_CODEX_CLI_PATH", value)
+
+    result = runner.invoke(app, ["health"])
+
+    assert result.exit_code == exit_code, result.output
+    detail = "error - codex CLI not found" if exit_code else "ok - codex"
+    assert f"Runtime backend: {detail}: {paths[expected]}" in result.output.splitlines()
+
+
 def test_health_honors_gjc_cli_path_environment_override(monkeypatch, tmp_path: Path) -> None:
     _clear_auth_env(monkeypatch)
     config_dir = tmp_path / "config"

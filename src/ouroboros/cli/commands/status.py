@@ -704,6 +704,9 @@ def _candidate_cli_paths(backend: str, data: dict) -> list[str]:
         env_path = os.environ.get(env_key, "").strip()
         if env_path:
             candidates.append(str(Path(env_path).expanduser()))
+            # get_codex_cli_path() uses the override even if the executable is missing.
+            if backend == "codex":
+                return candidates
 
     capability = get_backend_capability(backend)
     config_key = capability.cli_config_key if capability is not None else None
