@@ -820,20 +820,22 @@ def _codex_auth_file_exists() -> bool:
     codex_home = os.environ.get("CODEX_HOME")
     home = os.environ.get("HOME")
     auth_dir = Path(codex_home) if codex_home else Path(home or "~") / ".codex"
+    uses_home = auth_dir.is_relative_to("~")
     try:
-        if os.name == "posix" and home == "" and auth_dir.is_relative_to("~"):
-            # With HOME="" POSIX expanduser resolves ~ to / instead of the account home.
+        if uses_home and os.name == "posix" and not home:
+            # POSIX expanduser treats HOME="" as /, unlike an unset HOME.
             import pwd
 
             account_home = pwd.getpwuid(os.getuid()).pw_dir
-            if not account_home:
-                return False
             auth_dir = Path(account_home) / auth_dir.relative_to("~")
         else:
             auth_dir = auth_dir.expanduser()
+        # An empty account home or USERPROFILE must not select the working directory.
+        if uses_home and not auth_dir.is_absolute():
+            return False
+        return (auth_dir / "auth.json").is_file()
     except (ImportError, KeyError, OSError, RuntimeError):
         return False
-    return (auth_dir / "auth.json").is_file()
 
 
 def _provider_env_key_present(provider: str) -> bool:

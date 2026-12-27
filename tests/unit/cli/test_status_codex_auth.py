@@ -65,17 +65,33 @@ def test_codex_auth_uses_platform_home(
     assert os.environ.get("HOME") == home
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX account lookup")
-def test_empty_home_with_no_account_keeps_api_key_fallback(
+@pytest.mark.parametrize("home", [None, ""])
+def test_empty_platform_home_does_not_probe_root_or_working_directory(
+    monkeypatch: pytest.MonkeyPatch, auth_homes: dict[str, Path], home: str | None
+) -> None:
+    if home is not None:
+        monkeypatch.setenv("HOME", home)
+    if os.name == "posix":
+        import pwd
+
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=""))
+    else:
+        monkeypatch.setenv("USERPROFILE", "")
+
+    def unexpected_probe(path: Path) -> bool:
+        pytest.fail(f"Unexpected auth file lookup: {path}")
+
+    monkeypatch.setattr(Path, "is_file", unexpected_probe)
+    assert not _codex_auth_file_exists()
+
+
+def test_unreadable_auth_path_keeps_api_key_fallback(
     monkeypatch: pytest.MonkeyPatch, auth_homes: dict[str, Path]
 ) -> None:
-    import pwd
+    def inaccessible(_path: Path) -> bool:
+        raise PermissionError
 
-    def missing_account(uid: int) -> None:
-        raise KeyError(uid)
-
-    monkeypatch.setenv("HOME", "")
-    monkeypatch.setattr(pwd, "getpwuid", missing_account)
+    monkeypatch.setattr(Path, "is_file", inaccessible)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-do-not-display")
 
     assert not _codex_auth_file_exists()
@@ -88,10 +104,16 @@ def test_empty_home_with_no_account_keeps_api_key_fallback(
 def test_codex_health_handles_unresolvable_home(
     monkeypatch: pytest.MonkeyPatch, auth_homes: dict[str, Path], api_key: str
 ) -> None:
-    def unavailable_home(_path: Path) -> Path:
-        raise RuntimeError("Could not determine home directory.")
+    if os.name == "posix":
+        import pwd
 
-    monkeypatch.setattr(Path, "expanduser", unavailable_home)
+        def missing_account(uid: int) -> None:
+            raise KeyError(uid)
+
+        monkeypatch.setattr(pwd, "getpwuid", missing_account)
+    else:
+        for key in ("USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+            monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", api_key)
 
     assert _codex_auth_file_exists() is False
