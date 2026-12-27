@@ -58,6 +58,14 @@ def _wide_rich_console() -> Iterator[None]:
         console._height = previous_height  # noqa: SLF001
 
 
+@pytest.fixture(autouse=True)
+def _available_claude_sdk(monkeypatch, tmp_path: Path) -> None:
+    """These status tests model a locally installed SDK, including subprocesses."""
+    (tmp_path / "claude_agent_sdk.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+
 def _clear_auth_env(monkeypatch) -> None:
     for key in API_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
