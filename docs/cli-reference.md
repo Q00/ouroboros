@@ -1813,6 +1813,13 @@ over `orchestrator.codex_cli_path`. If the override points to a missing executab
 the check reports that path and exits with status `1`. Unset the override or leave
 it blank to use the saved path.
 
+For the `codex` LLM backend, `status health` checks for `auth.json` in one
+directory. A nonempty `CODEX_HOME` selects that directory. Otherwise the check
+uses `.codex` under `HOME` or, if `HOME` is unset or empty, under the platform
+home directory (normally `USERPROFILE` on Windows). If the file is missing or
+the home directory cannot be resolved, the check looks for `OPENAI_API_KEY`.
+It never reads the contents of `auth.json` or searches another home.
+
 **Representative Output:**
 
 ```
