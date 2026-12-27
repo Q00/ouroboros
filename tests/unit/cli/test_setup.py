@@ -9544,6 +9544,14 @@ class TestOpenCodeMCPSetup:
         assert data["mcp"]["ouroboros"]["command"] == ["ouroboros", "mcp", "serve"]
 
 
+@pytest.fixture
+def opencode_setup_version_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ouroboros.cli.commands.setup.plugin_version_error", lambda _path, _warn=None: None
+    )
+
+
+@pytest.mark.usefixtures("opencode_setup_version_probe")
 class TestOpenCodeSetupConfigYaml:
     """Tests for _setup_opencode config.yaml shape handling."""
 
@@ -9772,6 +9780,25 @@ class TestOpenCodeSetupConfigYaml:
         assert "Setup complete!" not in result.output
 
 
+@pytest.mark.usefixtures("opencode_setup_version_probe")
+def test_opencode_interactive_mode_guidance() -> None:
+    """Mode selection explains replacement instead of promising combined wiring."""
+    with (
+        patch.object(setup_cmd, "_get_current_backend", return_value=None),
+        patch.object(setup_cmd, "_detect_runtimes", return_value={"opencode": "/fake/opencode"}),
+        patch.object(setup_cmd, "_setup_opencode", return_value=True) as configure,
+    ):
+        result = CliRunner().invoke(setup_cmd.app, ["--runtime", "opencode"], input="2\n")
+
+    assert result.exit_code == 0
+    configure.assert_called_once_with("/fake/opencode", mode="subprocess")
+    output = " ".join(result.output.split())
+    assert "Setup saves one mode. A new choice replaces the old one." in output
+    assert "run setup twice" not in output
+    assert "Subprocess setup attempts to remove the bridge plugin." in output
+
+
+@pytest.mark.usefixtures("opencode_setup_version_probe")
 class TestOpenCodeModePersisted:
     """_setup_opencode persists orchestrator.opencode_mode in both branches."""
 

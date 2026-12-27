@@ -112,11 +112,13 @@ import-compatible. Report what was found, then:
 | No package runner or Ouroboros package | Install uv (below), then re-run `ooo setup` |
 
 Prefer package managers for uv: `pipx install uv`, `pip install --user uv`, or
-`brew install uv`; the vendor one-liner
-`curl -LsSf https://astral.sh/uv/install.sh | sh` is the last resort.
+`brew install uv`. If none is available, point the user to the official uv
+installation guide (https://docs.astral.sh/uv/getting-started/installation/)
+instead of piping a remote script into a shell on their behalf.
 
-**IMPORTANT**: Never install `[mcp,claude]`, `[mcp,claude-sdk]`, or `[all,mcp]`
-together and never write a direct
+Never install `[mcp,claude]`, `[mcp,claude-sdk]`, or `[all,mcp]` together: the
+Claude SDK extras pin MCP 1.x, `[mcp]` pins MCP 2, and the two cannot share one
+interpreter. Never write a direct
 `ouroboros` or `python -m ouroboros` MCP fallback. MCP 2 launchers must use an
 isolated `uvx --isolated --python '>=3.12' --from 'ouroboros-ai[mcp]' ...` or
 `pipx run --spec 'ouroboros-ai[mcp]' ...` process. Only `[mcp,claude-cli]` is
@@ -184,7 +186,7 @@ block (pipeline, command table, agent catalog) to the project's CLAUDE.md. On
 
 ````markdown
 <!-- ooo:START -->
-<!-- ooo:VERSION:0.59.9 -->
+<!-- ooo:VERSION:0.65.10 -->
 # Ouroboros — Specification-First AI Development
 
 > Before telling AI what to build, define what should be built.
@@ -348,6 +350,6 @@ confirmed:
   isolated MCP 2 server worker. Never combine `[claude]`, `[claude-sdk]`, or
   `[all]` with `[mcp]`.
 
-## RFC #1392 State Breadcrumb Footer
+## State Breadcrumb Footer
 
 End the final response with exactly one line `◆ <current state> → next: <recommended action>`. Derive the state from live session state via `ouroboros_session_status` when available, otherwise from this skill's actual outcome. Never use a linear `Step N of M` footer; when the next step is a real choice, list 2-3 options.

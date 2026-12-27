@@ -278,6 +278,39 @@ class TestRunWorkflowCommand:
         assert result.exit_code == 0
         assert "dry run" in result.output.lower() or "Would execute" in result.output
 
+    def test_orchestrator_dry_run_never_dispatches(self, temp_seed_file: Path) -> None:
+        before = temp_seed_file.read_bytes()
+        with patch(
+            "ouroboros.cli.commands.run._run_orchestrator", side_effect=AssertionError("dispatch")
+        ) as dispatch:
+            result = runner.invoke(
+                app,
+                [
+                    "run",
+                    "workflow",
+                    str(temp_seed_file),
+                    "--dry-run",
+                    "-o",
+                    "--runtime",
+                    "codex",
+                    "--auto-evaluate",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert "Would execute workflow" in result.output
+        assert "Dry run mode" in result.output
+        dispatch.assert_not_called()
+        assert temp_seed_file.read_bytes() == before
+
+    def test_orchestrator_dry_run_rejects_invalid_seed(self, temp_seed_file: Path) -> None:
+        temp_seed_file.write_text("invalid: [")
+        with patch(
+            "ouroboros.cli.commands.run._run_orchestrator", side_effect=AssertionError("dispatch")
+        ) as dispatch:
+            result = runner.invoke(app, ["run", "workflow", str(temp_seed_file), "--dry-run", "-o"])
+        assert result.exit_code != 0
+        dispatch.assert_not_called()
+
     def test_run_workflow_verbose(self, temp_seed_file: Path) -> None:
         """Test run workflow with --verbose flag."""
         with patch(

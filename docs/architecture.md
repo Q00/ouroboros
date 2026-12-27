@@ -242,7 +242,8 @@ It is a stateless decision point in the orchestrator; there is no `routing/` pac
 - In adaptive efficiency mode, a decomposed child whose decomposition carries an explicit trust signal starts one tier lower, never below frugal. That equals `default_tier` when it is `frugal` or `standard`, but is `standard` when it is `frontier`. Quality-first runs never lower.
 - An execution-profile hint can suggest a different starting tier.
 - No complexity score is computed: token count, tool count, and AC depth do not affect the tier.
-- Routing stays dormant, leaving model choice to the runtime, when `OUROBOROS_MODEL_TIER_ROUTING` is `0`, `off`, or `false`; when an explicit Execute-stage model pin is in effect; when the runtime backend has no mapped tier ladder (for example OpenCode); or when Codex runs on plain automatic model selection (opt in with `OUROBOROS_MODEL_TIER_ROUTING=1`).
+- The shipped ladder is each runtime's own default: `haiku`/`sonnet`/`opus` on Claude Code, `flash`/`pro` on Gemini CLI, and `default` (no `--model`) on Codex. Ids an earlier release shipped resolve to the same defaults.
+- Routing stays dormant, leaving model choice to the runtime, when `OUROBOROS_MODEL_TIER_ROUTING` is `0`, `off`, or `false`; when an explicit Execute-stage model pin is in effect; when the runtime backend has no mapped tier ladder (for example OpenCode); when Codex runs on plain automatic model selection (opt in with `OUROBOROS_MODEL_TIER_ROUTING=1`); or when no tier names a model, as with the shipped Codex ladder.
 
 **Escalation:** failures move a unit toward the frontier tier. Top-level ACs on the bounded route path escalate in `orchestrator/route_escalation.py` (`advance_route()`); the retry-count rule in `decide_model()` (`orchestrator/model_routing.py`) covers the remaining units.
 
@@ -265,6 +266,7 @@ independently-verifiable units.
 - `orchestrator/parallel_executor.py` - Live recursive AC executor (dependency-staged fan-out, profile-based decomposition, evidence-gated delivery)
 - `orchestrator/decomposition_params.py` - Profile-driven decomposition prompts (axis / `min_unit` / branching)
 - `orchestrator/runner.py` - Orchestration entry point and dependency analysis
+- `orchestrator/process_local_authority.py` - Runner-owned process-local authority lifecycle, including liveness leases and retry retention
 
 **Dependency planning:**
 
@@ -306,6 +308,69 @@ value to `4` or less opts a fresh run into that stronger durable boundary.
 Malformed wrapper receipts remain rejected. A current-attempt Bash start/completion pair for the exact trusted wrapper and inner command changes the rejection to `EVIDENCE_FORM_MISMATCH` with guidance to retry using a contract-compliant receipt; a failed command also counts as related work, and classification grants no artifact authority. Missing or untrusted runtime support retains `FABRICATION_SUSPECTED`. The trusted runner opens all three output parent chains before the inner command starts, then publishes exclusively through held no-follow directory capabilities with inode and parent postvalidation. Its isolated bootstrap freezes the directory helper together with the runner; the task cannot supply that helper. The inner command keeps its existing execution contract.
 
 For the current recursive execution flow, see [parallel_executor.py](../src/ouroboros/orchestrator/parallel_executor.py) and [runner.py](../src/ouroboros/orchestrator/runner.py).
+
+**Completion pass (between execution and evaluation):**
+
+A request names a kind of product ("a racing game", "a to-do app") but not
+everything a user of that kind of product expects. For new work (a workspace
+with no existing code), `ooo auto` researches that list once, beside the
+interview: `auto/expectations.py` runs one read-only agent session, with live
+web search where the backend offers it, and the Seed carries the result as
+`SourcedScope.expected_experience`. The run's worker is told to build to it.
+
+One worker attempt can still miss lines of that list, or break the request's
+basic use while it adds them, and the formal evaluation judges only the Seed's
+criteria. So after a run of such a Seed completes, and before evaluation,
+`orchestrator/completion_pass.py` reviews and completes the product:
+
+1. A read-only reviewer reads the code and lists defects: first anything in
+   the request's basic use that does not work for a first-time user, then each
+   expected line the code does not do yet.
+2. When the app runs in a web browser from a static page and a Chromium-family
+   browser is installed (not on Windows), it is played. A read-only reviewer
+   writes a short first-time-user play script, `orchestrator/playtest.py` runs
+   it in that browser headless over `--remote-debugging-pipe`, serving the app
+   read-only on a loopback port, and a reviewer looks at the screenshots and
+   lists what that user sees broken. The play also notes what the reviewer
+   should not take for the app's fault: typing that reached no text field, and
+   a step during which the page drew far fewer frames than at its best (it
+   counts them from an isolated world the page cannot see). It counts the
+   frames the browser draws on its empty page before the app loads too: when
+   that page drew at a user's rate and the app drew fewer than 10 frames a
+   second, the note says the slowness is the app's own drawing, which a user
+   would see as well, instead of a browser slower than a user's. It also notes
+   what the loaded page's layout says: rules a stylesheet's browser dropped
+   (a bracket left open swallows every rule after it) and controls outside a
+   window the page cannot scroll. Screenshots and the script are kept under
+   `.ouroboros/playtest/` in the app's directory.
+3. A worker with the run's tools and permission mode fixes both lists, basic
+   use first. It gets the screenshots and, when it has a shell, a command that
+   has the script played again; the command only leaves a request under
+   `.ouroboros/playtest/check/`, and the pass, on the host, plays and answers,
+   so a sandboxed worker can use it.
+4. A second read-only code review lists what now stops the app from loading or
+   working, and the app is played and looked at once more.
+5. A worker repairs what step 4 found, once, and the app is played again.
+6. The played versions are compared to keep the best
+   (`orchestrator/app_versions.py` keeps their regular files in memory,
+   outside `.ouroboros/`, `.git` and `node_modules`). Starting from the
+   version played last, each earlier played version, the one just before it
+   first, is compared with the best so far: a read-only reviewer says which of
+   two plays' screenshots a first-time user would rather get, then again with
+   the two named the other way round, and when both prefer the earlier
+   version it becomes the best so far. The best is written back at the end;
+   files made after it stay, and a write that fails part-way is undone.
+
+Each play is bounded (180 s, then the browser is killed); each session has a
+hang guard and one retry after a provider error. A delegated run's parent
+bounds both sessions as it bounded the run. The pass is best effort and never
+changes the run verdict: a Seed without expected experience, a run that did not
+complete, a backend that dispatches through a host plugin, or a failed session
+leaves the product as the run left it. It adds a `completion_pass` record to
+the run result and an `execution.completion_pass.updated` event each time a
+stage starts, a retry included, then `done`
+([events](./events.md#executioncompletion_passupdated)). The module docstrings
+are the contract.
 
 ### Phase 3: Resilience
 
@@ -540,6 +605,33 @@ Every runtime adapter satisfies the `AgentRuntime` protocol (defined in `src/our
 | `TaskResult` | Collected outcome of a completed task execution |
 
 The orchestrator never inspects backend-specific internals — each adapter maps its native events into these shared types.
+
+Codex CLI and OpenCode require an owned, captured process tree and confirmed
+leader exit before reporting successful termination. Copilot CLI, Gemini CLI,
+Antigravity CLI, Goose CLI, Grok CLI, Megacode and Zcode inherit Codex CLI's
+`_terminate_process` and therefore share this stricter cleanup requirement.
+Copilot ACP's read-only CLI fallback also inherits it; the ACP transport's own
+termination path instead closes its client without this process-tree proof.
+This scope concerns those CLI timeout and cancellation paths, not every
+provider adapter.
+
+If cleanup cannot be confirmed, a live handle's `terminate()` returns false and
+observation reports `termination_unconfirmed`; this is not proof that the
+process is gone. Rebinding an OpenCode handle refreshes its live lifecycle
+state without replacing a terminal state or an unconfirmed cleanup receipt.
+If the leader has already exited without a confirmed tree receipt, the handle
+does not promise it can rediscover or terminate remaining descendants. This
+does not establish bounded termination for every runtime or execution path.
+
+Native Windows currently has no supported process-table ownership proof in
+`worker_process_tree`: non-POSIX capture produces no owned members. These
+strict cleanup paths therefore cannot confirm termination on native Windows,
+even if best-effort cleanup stops the leader. Timeouts report
+`termination_confirmed: false`, and bound handle observations retain
+`termination_unconfirmed`. This conservative result does not mean cleanup
+necessarily failed; it means tree ownership and exit were not proved. Native
+Windows termination has not been verified by the POSIX tests, and confirmation
+must not be weakened to treat an empty capture as success.
 
 ### Interview calibration control turns
 

@@ -10,6 +10,7 @@ import time
 from typing import Any, Final
 
 from ouroboros.config.models import RuntimeControlsConfig
+from ouroboros.core.cancellation import explain_cancellation
 from ouroboros.core.directive import Directive
 from ouroboros.core.errors import OuroborosError
 from ouroboros.events.base import BaseEvent
@@ -127,7 +128,9 @@ class GenerationProgressWatchdog:
         ``docs/contributing/watchdog-cancellation.md`` accordingly.
         """
         await self.initialize_baseline()
-        task: asyncio.Task[T] = asyncio.create_task(awaitable)
+        timeout_reason: str | None = None
+        with explain_cancellation(lambda: timeout_reason):
+            task: asyncio.Task[T] = asyncio.create_task(awaitable)
         try:
             while True:
                 done, _ = await asyncio.wait(
@@ -140,6 +143,7 @@ class GenerationProgressWatchdog:
                 await self.poll()
                 self._raise_if_threshold_exceeded()
         except GenerationWatchdogTimeout as exc:
+            timeout_reason = exc.message
             task.cancel()
             try:
                 await task

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 import errno
 from io import BytesIO, StringIO, TextIOWrapper
 import json
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -68,6 +70,80 @@ def cli_environment(
     }
     monkeypatch.setattr(update, "_configured_runtime_topology", lambda runtime: topologies[runtime])
     return topologies
+
+
+@pytest.mark.parametrize(
+    ("launcher", "runtime", "options"),
+    [
+        ("ooo", "none", ["--yes"]),
+        ("ouroboros", "all", ["--yes", "--prerelease"]),
+        ("OOO.EXE", "codex", ["--no-prerelease"]),
+        ("ouroboros.exe", "none", []),
+    ],
+)
+def test_windows_uv_launcher_stops_before_upgrade_and_preserves_options(
+    monkeypatch: pytest.MonkeyPatch,
+    installation: update.InstallationIdentity,
+    cli_environment: dict[str, update.RuntimeRefreshTopology],
+    launcher: str,
+    runtime: str,
+    options: list[str],
+) -> None:
+    python = str(installation.environment / "Scripts" / "python.exe")
+    process = SimpleNamespace(
+        platform="win32", argv=[rf"C:\Tool Bin\{launcher}"], executable=python
+    )
+    monkeypatch.setattr(update, "sys", process)
+    confirm = MagicMock(return_value=True)
+    monkeypatch.setattr(update.typer, "confirm", confirm)
+    run = MagicMock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(update.subprocess, "run", run)
+
+    result = runner.invoke(update.app, ["--runtime", runtime, *options])
+
+    assert result.exit_code == 1, result.output
+    confirm.assert_not_called()
+    run.assert_not_called()
+    expected = [python, "-I", "-X", "utf8", "-m", "ouroboros", "update", "--runtime", runtime]
+    assert (
+        update._format_recovery_command([*expected, *options]) in _plain(result.output).splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("platform", "entry", "manager", "options"),
+    [
+        ("win32", r"C:\tool\ouroboros\__main__.py", "uv", []),
+        ("win32", "ooo.exe", "pipx", []),
+        ("linux", "ouroboros", "uv", []),
+        ("win32", "ooo", "uv", ["--dry-run"]),
+        ("win32", "ouroboros", "uv", ["--check"]),
+    ],
+)
+def test_windows_launcher_guard_leaves_other_update_paths_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    installation: update.InstallationIdentity,
+    cli_environment: dict[str, update.RuntimeRefreshTopology],
+    platform: str,
+    entry: str,
+    manager: str,
+    options: list[str],
+) -> None:
+    monkeypatch.setattr(update, "sys", SimpleNamespace(platform=platform, argv=[entry]))
+    identity = replace(installation, manager=manager)
+    monkeypatch.setattr(update, "_detect_installation_identity", lambda: identity)
+    run = MagicMock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(update.subprocess, "run", run)
+
+    result = runner.invoke(update.app, ["--yes", "--runtime", "none", *options])
+
+    assert result.exit_code == 0, result.output
+    assert "Recovery command (" not in result.output
+    if options:
+        run.assert_not_called()
+    else:
+        run.assert_called_once()
+        assert run.call_args.args[0] == update._upgrade_command(identity, False)
 
 
 @pytest.mark.parametrize("stage", ["codex-config", "installed-artifacts", "codex-marketplace"])

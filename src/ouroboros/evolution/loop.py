@@ -1209,7 +1209,7 @@ class EvolutionaryLoop:
                         lineage.lineage_id,
                         generation_number,
                         "cancelled",
-                        "Generation cancelled (MCP transport disconnect or task cancellation)",
+                        loop_support.cancellation_message(),
                     )
                 )
             except Exception:

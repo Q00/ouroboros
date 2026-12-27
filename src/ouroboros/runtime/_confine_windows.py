@@ -69,6 +69,7 @@ import sys
 from typing import Any
 
 COMMAND_ENV_VARIABLE = "OUROBOROS_SANDBOX_COMMAND_ENV"
+PROBE_DIAGNOSTIC_VARIABLE = "OUROBOROS_SANDBOX_PROBE_DIAGNOSTIC"
 READ_CAPABILITY = "ouroborosExecSandboxRead"
 """Name of the capability SID that read grants are made to (persistent)."""
 
@@ -1151,6 +1152,17 @@ def _command_environment() -> dict[str, str]:
     return env
 
 
+def _probe_stage(stage: str) -> None:
+    """Emit fixed, opt-in progress markers for the controller's probe only."""
+    if os.environ.get(PROBE_DIAGNOSTIC_VARIABLE) == "1":
+        try:
+            sys.stderr.write(f"ouroboros-probe-stage:{stage}\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            # Diagnostics must not prevent launch or resource cleanup.
+            pass
+
+
 def main(arguments: list[str]) -> int:
     roots: list[Root] = []
     granted: list[Root] = []
@@ -1159,14 +1171,17 @@ def main(arguments: list[str]) -> int:
     job: int | None = None
     try:
         try:
+            _probe_stage("initialization")
             parsed = _parse(arguments)
             env = effective_environment(_command_environment())
             api = _api()
             for path, device, inode in parsed["roots"]:
                 roots.append(Root(path, device, inode))
+            _probe_stage("profile")
             prepare_profile_directories(env, parsed["appcontainer"], roots)
             container = create_profile(api, parsed["appcontainer"])
             profile = parsed["appcontainer"]
+            _probe_stage("grants")
             reader = capability_sid(api)
             grant_read(parsed["read"], parsed["manifest"], reader)
             for root in roots:
@@ -1186,6 +1201,7 @@ def main(arguments: list[str]) -> int:
             sys.stderr.write(f"ouroboros exec sandbox: {command[0]}: not found\n")
             return EXIT_NOT_FOUND
         try:
+            _probe_stage("launch")
             process, thread = launch(executable, command, env, container, capabilities, job)
         except SandboxError as exc:
             sys.stderr.write(f"ouroboros exec sandbox: {exc}\n")
@@ -1194,6 +1210,7 @@ def main(arguments: list[str]) -> int:
             sys.stderr.write(f"ouroboros exec sandbox: {command[0]}: {exc.strerror}\n")
             return EXIT_NOT_EXECUTABLE
         try:
+            _probe_stage("resume")
             # The profile folder grants the container full control: it must be
             # gone before the command runs anything.
             delete_profile(api, profile)
@@ -1206,6 +1223,7 @@ def main(arguments: list[str]) -> int:
             sys.stderr.write(f"ouroboros exec sandbox: {exc}\n")
             return EXIT_SANDBOX_FAILED
         try:
+            _probe_stage("wait")
             return wait(process)
         finally:
             # The command has exited: end whatever it left running before
@@ -1214,6 +1232,7 @@ def main(arguments: list[str]) -> int:
             api.kernel32.CloseHandle(thread)
             api.kernel32.CloseHandle(process)
     finally:
+        _probe_stage("cleanup")
         if profile is not None:
             try:
                 delete_profile(_api(), profile)
