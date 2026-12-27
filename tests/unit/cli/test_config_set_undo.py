@@ -79,6 +79,39 @@ def test_set_undo_redo_preserve_exact_bytes(config_dir: Path, prior_backup: byte
     _assert_files(config_dir, saved, ORIGINAL)
 
 
+@pytest.mark.parametrize("old_path", ["", "   "], ids=["empty", "whitespace"])
+def test_undo_preserves_repaired_database_path(config_dir: Path, old_path: str) -> None:
+    config_path = config_dir / "config.yaml"
+    original = (
+        f"orchestrator:\n  runtime_backend: claude\npersistence:\n  database_path: '{old_path}'\n"
+    ).encode()
+    config_path.write_bytes(original)
+    result = runner.invoke(app, ["set", "persistence.database_path", "data/new.db"])
+    assert result.exit_code == 0, result.output
+    repaired = config_path.read_bytes()
+    _assert_files(config_dir, repaired, original)
+
+    result = runner.invoke(app, ["undo"])
+    assert result.exit_code == 1, result.output
+    assert "undo aborted" in result.output
+    assert "persistence.database_path" in result.output
+    _assert_files(config_dir, repaired, original)
+    result = runner.invoke(app, ["validate"])
+    assert result.exit_code == 0, result.output
+
+
+def test_undo_rejects_relative_database_path_that_became_a_directory(config_dir: Path) -> None:
+    result = runner.invoke(app, ["set", "persistence.database_path", "data/new.db"])
+    assert result.exit_code == 0, result.output
+    saved = (config_dir / "config.yaml").read_bytes()
+    (config_dir / "data" / "events.db").mkdir(parents=True)
+
+    result = runner.invoke(app, ["undo"])
+    assert result.exit_code == 1, result.output
+    assert "undo aborted" in result.output
+    _assert_files(config_dir, saved, ORIGINAL)
+
+
 @pytest.mark.parametrize("first_save", ["cli", "gui"])
 def test_consecutive_saves_undo_the_latest_change(config_dir: Path, first_save: str) -> None:
     if first_save == "gui":

@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 from typing import Any
@@ -320,17 +319,6 @@ def _managed_branch_name(repo_root: Path, durable_id: str) -> str:
     return branch
 
 
-def _repair_managed_path(repo_root: Path, worktree_path: Path) -> None:
-    if not worktree_path.exists():
-        return
-
-    known_worktrees = _list_worktrees(repo_root)
-    if str(worktree_path) in known_worktrees:
-        return
-
-    shutil.rmtree(worktree_path)
-
-
 def _ensure_worktree(
     repo_root: Path,
     worktree_path: Path,
@@ -349,7 +337,8 @@ def _ensure_worktree(
     if str(worktree_path) in worktrees:
         return
 
-    _repair_managed_path(repo_root, worktree_path)
+    # Git accepts an empty destination and refuses a nonempty one. An absent
+    # registration is not proof that existing files are disposable crash residue.
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
 
     if branch_path is not None and branch_path != worktree_path:
