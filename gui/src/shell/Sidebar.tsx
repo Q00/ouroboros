@@ -27,7 +27,7 @@ import { LANGUAGES, setLang, useT } from "../i18n";
 import { explain } from "../core/action";
 import { uptime } from "../core/format";
 import { jobs, openJobs } from "../core/jobs";
-import { useResource } from "../core/resource";
+import { useOverview } from "../core/overview";
 import type { PageId } from "../core/router";
 import { href, navigate, useRoute } from "../core/router";
 import { restartConsole, serverUptime, stopConsole } from "../core/server";
@@ -35,7 +35,6 @@ import { useStore } from "../core/store";
 import type { ThemeMode } from "../core/theme";
 import { setThemeMode, useThemeMode } from "../core/theme";
 import { toast } from "../core/toast";
-import type { Overview } from "../core/types";
 import { paletteOpen, sidebarCollapsed, toggleSidebar } from "../core/ui";
 import { Button, IconButton } from "../ui/Button";
 import { Mark, Spinner } from "../ui/Mark";
@@ -89,7 +88,7 @@ export function useGlobalKeys(): void {
 }
 
 function useBadges(): Partial<Record<PageId, { count: number; tone: "info" | "warn" | "fail" }>> {
-  const { data } = useResource<Overview>("/api/overview", { interval: 12_000 });
+  const { data } = useOverview();
   if (!data) return {};
   const badges: Partial<Record<PageId, { count: number; tone: "info" | "warn" | "fail" }>> = {};
   const active = data.runs.filter((run) => run.status === "running").length;
@@ -155,7 +154,7 @@ function Footer() {
   const theme = useThemeMode();
   const up = useStore(serverUptime);
   const jobState = useStore(jobs);
-  const { data } = useResource<Overview>("/api/overview");
+  const { data } = useOverview();
   const [confirm, setConfirm] = useState<"restart" | "stop" | null>(null);
   const [pending, setPending] = useState(false);
   const running = Object.values(jobState.jobs).filter((job) => job.status === "running").length;

@@ -5,6 +5,7 @@ import { useState } from "react";
 import { useT } from "../i18n";
 import { backendName } from "../core/format";
 import { useShortPath } from "../core/paths";
+import { useOverview } from "../core/overview";
 import { useResource } from "../core/resource";
 import type { PageId } from "../core/router";
 import { href } from "../core/router";
@@ -280,7 +281,7 @@ type Tab = "overview" | "setup";
 export function HomePage(_props: { rest: string }) {
   const shortPath = useShortPath();
   const { t } = useT();
-  const overview = useResource<Overview>("/api/overview", { interval: 12_000 });
+  const overview = useOverview();
   const settings = useResource<SettingsView>("/api/settings");
   const [tab, setTab] = useState<Tab>("overview");
   const data = overview.data;
