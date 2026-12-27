@@ -10,9 +10,15 @@
   align-items: stretch;
 }
 
+.home-wait-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--gap-3);
+}
+
 .loop-card {
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
+  grid-template-columns: 208px minmax(0, 1fr);
   gap: var(--gap-5);
   align-items: center;
   padding: 18px 20px;
@@ -74,17 +80,27 @@
   fill: var(--bg);
 }
 
-/* The head travels the ring once every fourteen seconds, forever. */
+/* The snake travels the ring once every fourteen seconds, and faster while a run is going. */
 .loop-head {
   transform-origin: 100px 100px;
   animation: turn 14s linear infinite;
   pointer-events: none;
 }
 
+.loop-ring[data-live] .loop-head {
+  animation-duration: 5s;
+}
+
+.loop-head path {
+  fill: none;
+}
+
 .loop-head circle {
   fill: var(--text);
-  stroke: var(--card);
-  stroke-width: 2.5;
+}
+
+.loop-head .loop-eye {
+  fill: var(--card);
 }
 
 .loop-center {

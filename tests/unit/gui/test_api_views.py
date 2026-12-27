@@ -19,7 +19,7 @@ def _state() -> api.ConsoleState:
 
 @pytest.fixture
 def no_client_probes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(api.clients_mod, "list_clients", lambda **_kwargs: [])
+    monkeypatch.setattr(api.clients_mod, "_detect_installed", dict)
 
 
 def _write(path: Path, text: str) -> None:

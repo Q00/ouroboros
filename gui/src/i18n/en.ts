@@ -55,6 +55,8 @@ const en = {
   "home.head.ok": "Ready to run",
   "home.head.warn": "A few things need attention",
   "home.head.fail": "Something needs fixing",
+  "home.head.loading": "Checking your setup…",
+  "home.head.unreachable": "Can't reach the console",
   "connect.search": "Search tools",
   "connect.back": "All tools",
   "connect.group.installed": "Installed",
