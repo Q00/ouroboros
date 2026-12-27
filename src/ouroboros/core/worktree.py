@@ -401,7 +401,8 @@ def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
     every task worktree. The file is copied only when it is still ignored at the
     destination, and an existing destination file is never replaced, so the
     worktree stays clean and task-owned edits survive reuse. Neither the
-    directory nor the file is followed through a link, and a failed write leaves
+    directory nor the file is followed through a link, the copy is readable by its
+    owner only, and a failed write leaves
     nothing behind that a later preparation would mistake for the config.
     """
     relative = f"{_PROJECT_CONFIG_DIR}/{_IGNORED_PROJECT_CONFIG}"
@@ -425,10 +426,10 @@ def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
             target_root = open_directory_anchor(target_dir)
             held.callback(target_root.close)
             with suppress(FileExistsError):
-                os.mkdir(_PROJECT_CONFIG_DIR, dir_fd=target_root.leaf_fd)
+                os.mkdir(_PROJECT_CONFIG_DIR, 0o700, dir_fd=target_root.leaf_fd)
             target = target_root.descend(_PROJECT_CONFIG_DIR)
             held.callback(target.close)
-            carried = target.create_exclusive(_IGNORED_PROJECT_CONFIG, config.data, mode=0o644)
+            carried = target.create_exclusive(_IGNORED_PROJECT_CONFIG, config.data)
     except (OSError, WorktreeError) as exc:
         # Best effort: a missing carry only degrades Stage 1 back to the detector.
         log.warning("worktree.ignored_project_config_carry_failed", path=relative, error=str(exc))

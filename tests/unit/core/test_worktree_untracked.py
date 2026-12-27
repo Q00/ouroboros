@@ -121,6 +121,9 @@ def test_prepare_task_workspace_carries_ignored_mechanical_toml(tmp_path: Path) 
         worktree = Path(workspace.worktree_path)
         carried = worktree / ".ouroboros" / "mechanical.toml"
         assert carried.read_text(encoding="utf-8") == 'test = "python3 -m pytest -q"\n'
+        # Private whatever the source allows: a worktree root may be traversable.
+        assert carried.stat().st_mode & 0o077 == 0
+        assert carried.parent.stat().st_mode & 0o077 == 0
         # Only the evaluate config is carried, and the worktree stays clean.
         assert not (worktree / ".ouroboros" / "context_pack.json").exists()
         assert _git(worktree, "status", "--porcelain") == ""
