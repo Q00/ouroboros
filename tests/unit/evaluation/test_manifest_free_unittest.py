@@ -519,8 +519,15 @@ def test_passing_top_level_cannot_hide_failing_nonpackage_in_space_path(
     assert "Ran 1 test" in run.stderr
     assert "test_top" in run.stderr and Path(filename).stem not in run.stderr
     assert unittest_discovery.manifest_free_unittest_proposal(project) is None
-    assert _run(ensure_mechanical_toml(project, None)) is False
-    assert not has_mechanical_toml(project)
+    # Only the complete, dynamically selected suite may reach Stage 1.
+    assert _run(ensure_mechanical_toml(project, None)) is True
+    config = build_mechanical_config(project)
+    result = _run(MechanicalVerifier(config).verify("mixed", checks=[CheckType.TEST]))
+    assert result.is_ok
+    mechanical, _ = result.value
+    assert mechanical.disposition is MechanicalDisposition.EXECUTED_FAIL
+    assert "Ran 2 tests" in mechanical.checks[0].details["stderr_tail"]
+    assert "FAILED (failures=1)" in mechanical.checks[0].details["stderr_tail"]
 
 
 @pytest.mark.parametrize("budget", ["entries", "depth"])
