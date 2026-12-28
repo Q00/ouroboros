@@ -9,7 +9,6 @@ The SemanticEvaluator uses the LiteLLM adapter for LLM calls.
 """
 
 from dataclasses import dataclass, field
-import json
 import math
 import threading
 from typing import TYPE_CHECKING
@@ -18,7 +17,7 @@ from ouroboros.config import get_llm_backend_for_role, get_llm_model_for_role
 from ouroboros.core.errors import ProviderError, ValidationError
 from ouroboros.core.types import Result
 from ouroboros.evaluation.executed_evidence import render_executed_evidence
-from ouroboros.evaluation.json_utils import extract_json_payload
+from ouroboros.evaluation.json_utils import decode_evaluation_object, extract_json_payload
 from ouroboros.evaluation.models import EvaluationContext, MechanicalResult, SemanticResult
 from ouroboros.events.base import BaseEvent
 from ouroboros.events.evaluation import (
@@ -259,15 +258,9 @@ def parse_semantic_response(response_text: str) -> Result[SemanticResult, Valida
         )
 
     try:
-        data = json.loads(json_str)
-    except json.JSONDecodeError as e:
-        return Result.err(
-            ValidationError(
-                f"Invalid JSON in response: {e}",
-                field="response",
-                value=json_str[:100],
-            )
-        )
+        data = decode_evaluation_object(json_str)
+    except ValueError as e:
+        return Result.err(ValidationError(f"Invalid JSON in response: {e}", field="response"))
 
     # Validate required fields
     required_fields = [
@@ -320,21 +313,16 @@ def parse_semantic_response(response_text: str) -> Result[SemanticResult, Valida
         uncertainty = bounded_number("uncertainty")
         reward_hacking_risk = bounded_number("reward_hacking_risk")
 
-        # Optional transparency fields (#367).  Accept missing/empty
-        # gracefully so the parser stays backward compatible with older
-        # evaluator responses that predate the prompt update.
-        raw_questions = data.get("questions_used") or []
-        raw_evidence = data.get("evidence") or []
-        questions_used = tuple(
-            str(item).strip()
-            for item in raw_questions
-            if isinstance(item, (str, int, float)) and str(item).strip()
-        )
-        evidence = tuple(
-            str(item).strip()
-            for item in raw_evidence
-            if isinstance(item, (str, int, float)) and str(item).strip()
-        )
+        # Older evaluators can omit these arrays. A supplied value must
+        # contain only strings so claims cannot be synthesized by coercion.
+        transparency: dict[str, tuple[str, ...]] = {}
+        for name in ("questions_used", "evidence"):
+            items = data.get(name, [])
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                return Result.err(
+                    ValidationError(f"'{name}' must be an array of strings", field=name)
+                )
+            transparency[name] = tuple(item.strip() for item in items if item.strip())
 
         return Result.ok(
             SemanticResult(
@@ -345,8 +333,8 @@ def parse_semantic_response(response_text: str) -> Result[SemanticResult, Valida
                 uncertainty=uncertainty,
                 reasoning=str(data["reasoning"]),
                 reward_hacking_risk=reward_hacking_risk,
-                questions_used=questions_used,
-                evidence=evidence,
+                questions_used=transparency["questions_used"],
+                evidence=transparency["evidence"],
             )
         )
     except (TypeError, ValueError, OverflowError) as e:

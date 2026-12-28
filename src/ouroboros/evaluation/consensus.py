@@ -34,7 +34,11 @@ from ouroboros.config.model_selection import backend_model_selection
 from ouroboros.core.errors import ProviderError, ValidationError
 from ouroboros.core.ontology_aspect import AnalysisResult
 from ouroboros.core.types import Result
-from ouroboros.evaluation.json_utils import extract_json_payload
+from ouroboros.evaluation.json_utils import (
+    DuplicateEvaluationKeyError,
+    decode_evaluation_object,
+    extract_json_payload,
+)
 from ouroboros.evaluation.models import (
     ConsensusResult,
     DeliberationResult,
@@ -88,6 +92,10 @@ def _has_multi_model_credentials() -> bool:
     key = os.environ.get("OPENROUTER_API_KEY", "")
     return bool(key and not key.startswith("YOUR_"))
 
+
+# Dropping an ambiguous vote could turn a dissent into an approval by
+# shrinking the denominator. Fail the review as for invalid confidence.
+_FATAL_VOTE_FIELDS = ("confidence", "duplicate_key")
 
 # JSON schema for consensus vote output
 VOTE_SCHEMA: dict[str, object] = {
@@ -231,12 +239,12 @@ def parse_vote_response(response_text: str, model: str) -> Result[Vote, Validati
         )
 
     try:
-        data = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        data = decode_evaluation_object(json_str)
+    except ValueError as e:
         return Result.err(
             ValidationError(
                 f"Invalid JSON in vote from {model}: {e}",
-                field="response",
+                field="duplicate_key" if isinstance(e, DuplicateEvaluationKeyError) else "response",
             )
         )
 
@@ -410,7 +418,10 @@ class ConsensusEvaluator:
                 errors.append(f"{model}: {result}")
                 continue
             if result.is_err:
-                if isinstance(result.error, ValidationError) and result.error.field == "confidence":
+                if (
+                    isinstance(result.error, ValidationError)
+                    and result.error.field in _FATAL_VOTE_FIELDS
+                ):
                     return Result.err(result.error)
                 errors.append(f"{model}: {result.error.message}")
                 continue
@@ -469,7 +480,10 @@ class ConsensusEvaluator:
                 errors.append(f"{label}: {result}")
                 continue
             if result.is_err:
-                if isinstance(result.error, ValidationError) and result.error.field == "confidence":
+                if (
+                    isinstance(result.error, ValidationError)
+                    and result.error.field in _FATAL_VOTE_FIELDS
+                ):
                     return Result.err(result.error)
                 errors.append(f"{label}: {result.error.message}")
                 continue
@@ -690,8 +704,8 @@ def _parse_judgment_response(
         )
 
     try:
-        data = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        data = decode_evaluation_object(json_str)
+    except ValueError as e:
         return Result.err(
             ValidationError(
                 f"Invalid JSON in judgment from {model}: {e}",
