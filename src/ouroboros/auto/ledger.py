@@ -87,6 +87,7 @@ instead of inventing a merge.
 # same facet is a correction and supersedes the earlier one in ``add_entry``,
 # as it also supersedes auto's own draft under the bare facet key.
 REQUESTER_KEY_SUFFIX = ".requester"
+REQUESTER_ROUND_PREFIX = "requester answer, interview round "
 
 # Key infix of a ledger entry written from a checked repository fact
 # (``auto/investigator.py``): ``<facet key>.repo_fact.<round>``. Such an entry
@@ -948,7 +949,8 @@ def _hydrate_explicit_goal_sections(ledger: SeedDraftLedger, goal: str) -> None:
 
 
 def _clean_goal_fact(value: str) -> str:
-    return re.sub(r"\s+", " ", value).strip(" ,:;")
+    # Newlines before list markers delimit independent Seed requirements.
+    return re.sub(r"[^\S\r\n]+", " ", value).strip(" ,:;\r\n")
 
 
 def _truncate(value: str, *, limit: int = 500) -> str:

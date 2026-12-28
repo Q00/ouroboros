@@ -33,6 +33,7 @@ import structlog
 from ouroboros.auto.answerer import AutoAnswer, AutoAnswerSource
 from ouroboros.auto.ledger import (
     REQUESTER_KEY_SUFFIX,
+    REQUESTER_ROUND_PREFIX,
     DecisionProvenance,
     LedgerEntry,
     LedgerSource,
@@ -48,9 +49,8 @@ log = structlog.get_logger(__name__)
 REQUESTER_COMMAND_ENV = "OUROBOROS_AUTO_REQUESTER_COMMAND"
 REQUESTER_TIMEOUT_ENV = "OUROBOROS_AUTO_REQUESTER_TIMEOUT_SECONDS"
 DEFAULT_REQUESTER_TIMEOUT_SECONDS = 300.0
-# Transcript prefix of a requester answer (``AutoAnswer.prefixed_text`` for
-# source ``requester``). The interview handler reads it to treat the answer as
-# the requester's own decision rather than a generated one.
+# AutoAnswer.prefixed_text emits this prefix so the interview handler
+# recognizes the requester's own decision.
 REQUESTER_ANSWER_PREFIX = "[from-auto][requester]"
 
 RequesterOutcome = Literal[
@@ -395,7 +395,7 @@ def requester_answer(
                 confidence=0.83,
                 status=LedgerStatus.CONFIRMED,
                 rationale="The requester answered this interview question.",
-                evidence=[f"requester answer, interview round {round_number}"],
+                evidence=[f"{REQUESTER_ROUND_PREFIX}{round_number}"],
                 provenance=DecisionProvenance.USER_CONFIRMED,
                 question=question,
             ),

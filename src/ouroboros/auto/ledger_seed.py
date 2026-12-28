@@ -12,8 +12,10 @@ from ouroboros.auto.grading import deterministic_floor
 from ouroboros.auto.ledger import (
     REPO_FACT_KEY_INFIX,
     REQUESTER_KEY_SUFFIX,
+    REQUESTER_ROUND_PREFIX,
     USER_GOAL_KEY,
     LedgerEntry,
+    LedgerSource,
     LedgerStatus,
     SeedDraftLedger,
 )
@@ -489,7 +491,13 @@ def _is_requester_answer(entry: LedgerEntry) -> bool:
     quoted question and answer (``Seed.requester_answers``), never rewritten
     into a constraint, criterion or ontology field.
     """
-    return entry.key.endswith(REQUESTER_KEY_SUFFIX)
+    # A question's subject can itself produce a facet named "requester".
+    # Keep retired replies for the verbatim record, but never a draft.
+    return (
+        entry.source is LedgerSource.USER_PREFERENCE
+        and (entry.binds_seed or entry.status is LedgerStatus.WEAK)
+        and entry.key.endswith(REQUESTER_KEY_SUFFIX)
+    )
 
 
 def _is_repo_fact(entry: LedgerEntry) -> bool:
@@ -499,7 +507,11 @@ def _is_repo_fact(entry: LedgerEntry) -> bool:
     requirement: it reaches the worker verbatim in ``Seed.repo_facts``, never
     as a constraint, criterion or ontology field.
     """
-    return REPO_FACT_KEY_INFIX in entry.key
+    return (
+        entry.source is LedgerSource.REPO_FACT
+        and entry.binds_seed
+        and REPO_FACT_KEY_INFIX in entry.key
+    )
 
 
 def _is_assumed_answer(entry: LedgerEntry) -> bool:
@@ -615,16 +627,23 @@ def _assumed_entries(ledger: SeedDraftLedger, section_name: str) -> tuple[Ledger
 
 
 def _decided_questions(ledger: SeedDraftLedger) -> frozenset[str]:
-    """Interviewer questions auto chose an answer for in at least one section.
+    """Interviewer questions answered in at least one active section.
 
     The refiner writes each section of an answer in its own call, and a call
     that fails leaves that section's template in place. The question is still
-    decided: its chosen answer reaches the worker, so it is not open.
+    decided: its chosen answer reaches the worker, so it is not open. A
+    requester reply or checked fact also resolves a prior unanswered round.
     """
     return frozenset(
         entry.question.strip()
         for section_name in _ASSUMPTION_SECTIONS
-        for entry in _assumed_entries(ledger, section_name)
+        for entry in _active_entries(ledger, section_name)
+        if entry.question.strip()
+        and (
+            _is_requester_answer(entry)
+            or _is_repo_fact(entry)
+            or (not entry.binds_seed and _is_assumed_answer(entry))
+        )
     )
 
 
@@ -681,19 +700,31 @@ def ledger_requester_answers(ledger: SeedDraftLedger) -> tuple[RequesterAnswer, 
     de-duplicated. A later answer for the same facet retires the earlier entry
     in ``add_entry``; both are still the requester's own words, so both are kept.
     """
-    pairs: dict[tuple[str, str], RequesterAnswer] = {}
+    # Sections are grouped by topic, not time. Use the round already recorded by
+    # requester_answer. The bounded question history can truncate distinct replies.
+    # Older entries without a round keep their relative ledger order.
+    rounds: dict[RequesterAnswer, int] = {}
     for section in ledger.sections.values():
         for entry in section.entries:
             if not _is_requester_answer(entry) or not entry.value.strip():
                 continue
-            key = (entry.question.strip(), entry.value.strip())
-            pairs.setdefault(key, RequesterAnswer(question=key[0], answer=key[1]))
-    return tuple(pairs.values())
+            pair = RequesterAnswer(question=entry.question.strip(), answer=entry.value.strip())
+            latest = rounds.get(pair, 0)
+            for item in entry.evidence:
+                if match := re.fullmatch(rf"{REQUESTER_ROUND_PREFIX}([0-9]{{1,9}})", item):
+                    latest = max(latest, int(match[1]))
+            rounds[pair] = latest
+    return tuple(sorted(rounds, key=rounds.__getitem__))
 
 
 def with_requester_answers(seed: Seed, ledger: SeedDraftLedger) -> Seed:
     """Carry the requester's answers into ``seed.requester_answers``, verbatim."""
-    merged = tuple(dict.fromkeys((*seed.requester_answers, *ledger_requester_answers(ledger))))
+    # A resumed Seed may still have the order from before a correction.
+    replies = ledger_requester_answers(ledger)
+    previous = dict.fromkeys(seed.requester_answers)
+    for reply in replies:
+        previous.pop(reply, None)
+    merged = (*previous, *replies)
     if merged == seed.requester_answers:
         return seed
     return seed.model_copy(update={"requester_answers": merged})
@@ -856,7 +887,9 @@ def _lines_from_section(
         value = entry.value.strip()
         parts = re.split(pattern, value)
         for part in parts:
-            cleaned = part.strip(" \t\r\n-*:;.")
+            # A list marker needs whitespace. Keep literal flags, signs,
+            # dotfiles and wildcards at the edges of a requirement.
+            cleaned = re.sub(r"^[-*]\s+", "", part.strip()).rstrip(" \t\r\n:;.")
             if cleaned:
                 lines.append(cleaned)
     return tuple(dict.fromkeys(lines))
