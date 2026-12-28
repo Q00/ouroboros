@@ -14,7 +14,7 @@ import pytest
 
 from ouroboros.config.models import OuroborosConfig
 from ouroboros.core.errors import ProviderError
-from ouroboros.providers.base import CompletionConfig, Message, MessageRole
+from ouroboros.providers.base import CompletionConfig, Message, MessageRole, UsageInfo
 from ouroboros.providers.codex_cli_adapter import CodexCliLLMAdapter
 from ouroboros.providers.codex_cli_stream import (
     DEFAULT_CLI_COMPLETION_TIMEOUT_SECONDS,
@@ -1099,6 +1099,87 @@ class TestCodexCliLLMAdapter:
         assert result.value.content == "Final answer"
         assert result.value.model == "default"
         assert result.value.raw_response["session_id"] == "thread-123"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("process_type", [_FakeProcess, _LegacyFakeProcess])
+    @pytest.mark.parametrize(
+        "file_content", ["", None, "File answer"], ids=["empty", "missing", "full"]
+    )
+    async def test_turn_usage_preserves_codex_reply(
+        self, process_type: type[_FakeProcess] | type[_LegacyFakeProcess], file_content: str | None
+    ) -> None:
+        events = [
+            {"type": "thread.started", "thread_id": "t1"},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Answer"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 4}},
+        ]
+
+        async def spawn(*command: str, **kwargs: Any) -> _FakeProcess | _LegacyFakeProcess:
+            output = Path(command[command.index("--output-last-message") + 1])
+            if file_content is None:
+                output.unlink()
+            else:
+                output.write_text(file_content, encoding="utf-8")
+            return process_type(stdout="\n".join(map(json.dumps, events)))
+
+        adapter = CodexCliLLMAdapter(cli_path="/unused/codex")
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            result = await adapter.complete(
+                [Message(role=MessageRole.USER, content="Question")],
+                CompletionConfig(model="default"),
+            )
+
+        assert result.is_ok
+        assert result.value.content == (file_content or "Answer")
+        assert result.value.usage == UsageInfo(
+            prompt_tokens=7, completion_tokens=4, total_tokens=11
+        )
+        assert result.value.raw_response["session_id"] == "t1"
+
+    @pytest.mark.asyncio
+    async def test_codex_fallback_uses_last_reply_even_if_it_looks_like_an_event_name(self) -> None:
+        items = [
+            {"type": "agent_message", "text": "Earlier reply"},
+            {"type": "agent_message", "content": [{"text": "turn.completed"}]},
+            {"type": "command_execution", "command": "echo done"},
+            {"type": "agent_message", "id": "empty", "text": ""},
+        ]
+        stdout = "\n".join(json.dumps({"type": "item.completed", "item": item}) for item in items)
+        adapter = CodexCliLLMAdapter(cli_path="/unused/codex")
+        with patch("asyncio.create_subprocess_exec", return_value=_FakeProcess(stdout=stdout)):
+            result = await adapter.complete(
+                [Message(role=MessageRole.USER, content="Question")],
+                CompletionConfig(model="default"),
+            )
+
+        assert result.is_ok
+        assert result.value.content == "turn.completed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("process_type", [_FakeProcess, _LegacyFakeProcess])
+    @pytest.mark.parametrize(
+        "stderr", ["", "Reading prompt from stdin..."], ids=["quiet", "banner"]
+    )
+    async def test_codex_lifecycle_events_alone_are_not_a_reply(
+        self, process_type: type[_FakeProcess] | type[_LegacyFakeProcess], stderr: str
+    ) -> None:
+        stdout = (
+            '{"type":"thread.started","thread_id":"t1"}\n'
+            '{"type":"turn.started"}\n'
+            '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":0}}\n'
+        )
+        adapter = CodexCliLLMAdapter(cli_path="/unused/codex")
+        process = process_type(stdout=stdout, stderr=stderr)
+        with patch("asyncio.create_subprocess_exec", return_value=process):
+            result = await adapter.complete(
+                [Message(role=MessageRole.USER, content="Question")],
+                CompletionConfig(model="default"),
+            )
+
+        assert result.is_err
+        assert "Empty response" in result.error.message
+        assert result.error.details["session_id"] == "t1"
 
     @pytest.mark.asyncio
     async def test_complete_passes_json_schema_output_constraints(self) -> None:

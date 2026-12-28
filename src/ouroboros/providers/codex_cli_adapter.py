@@ -1172,9 +1172,8 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
                 schema_path.unlink(missing_ok=True)
 
             if not content:
-                content = last_content or self._fallback_content(
-                    stdout_lines,
-                    "\n".join(stderr_lines),
+                content = self._completion_fallback(
+                    process.returncode, last_content, stdout_lines, stderr_lines
                 )
 
             if process.returncode != 0:
@@ -1340,7 +1339,9 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
             schema_path.unlink(missing_ok=True)
 
         if not content:
-            content = last_content or self._fallback_content(stdout_lines, "\n".join(stderr_lines))
+            content = self._completion_fallback(
+                process.returncode, last_content, stdout_lines, stderr_lines
+            )
 
         if process.returncode != 0:
             stdout_errors = self._extract_stdout_errors(stdout_lines)
@@ -1387,6 +1388,30 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
                 },
             )
         )
+
+    def _completion_fallback(
+        self,
+        returncode: int | None,
+        last_content: str,
+        stdout_lines: list[str],
+        stderr_lines: list[str],
+    ) -> str:
+        """Choose a response when the last-message file has no usable text."""
+        if returncode != 0 or self._provider_name != "codex_cli":
+            return last_content or self._fallback_content(stdout_lines, "\n".join(stderr_lines))
+
+        # Generic extraction can pick up event names or the CLI's stderr banner.
+        # Only a completed assistant message can stand in for Codex's output file.
+        for line in reversed(stdout_lines):
+            event = self._parse_json_event(line)
+            if not event or event.get("type") != "item.completed":
+                continue
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = self._extract_text(item.get("text") or item.get("content"))
+                if text:
+                    return text
+        return ""
 
     async def complete(
         self,
