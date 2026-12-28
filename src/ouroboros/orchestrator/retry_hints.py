@@ -149,6 +149,10 @@ def build_ac_retry_prompt(
 ) -> str:
     """Build assertion-safe retry coaching for one re-dispatched AC."""
 
+    # Keep the call signature, but let AtomicPromptBuilder supply the outcome.
+    # The Seed's raw criterion can be hidden, or just one of a shared attempt's
+    # criteria. Repeating it as the retry objective would change the assignment.
+    del ac_content
     parts: list[str] = []
     if failure_class:
         parts.append(f"### Prior failure classification\n{failure_class}")
@@ -168,7 +172,7 @@ def build_ac_retry_prompt(
     if is_final_attempt:
         parts.append(
             build_lateral_change_of_approach_directive(
-                problem_context=ac_content,
+                problem_context="",
                 current_approach=(
                     "The previous attempts failed as described above; the same "
                     "approach is not working."
