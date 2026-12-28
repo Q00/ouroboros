@@ -46,6 +46,8 @@ const ja: Catalog = {
   "home.head.ok": "実行の準備ができています",
   "home.head.warn": "確認が必要な項目があります",
   "home.head.fail": "修正が必要な問題があります",
+  "home.head.loading": "準備状況を確認しています",
+  "home.head.unreachable": "コンソールに接続できません",
   "connect.search": "ツールを検索",
   "connect.back": "すべてのツール",
   "connect.group.installed": "インストール済み",

@@ -46,6 +46,8 @@ const es: Catalog = {
   "home.head.ok": "Todo listo para ejecutar",
   "home.head.warn": "Hay cosas por revisar",
   "home.head.fail": "Hay algo que arreglar",
+  "home.head.loading": "Comprobando la configuración…",
+  "home.head.unreachable": "No se puede conectar con la consola",
   "connect.search": "Buscar herramientas",
   "connect.back": "Todas las herramientas",
   "connect.group.installed": "Instaladas",

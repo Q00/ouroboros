@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from ouroboros.evolution.focus import EvolutionFocus
 
 from ouroboros.config.models import RuntimeControlsConfig
+from ouroboros.core.cancellation import cancellation_cause
 from ouroboros.core.conductor import ConductorDirective, stable_payload_digest
 from ouroboros.core.lineage import (
     EvaluationSummary,
@@ -38,6 +39,12 @@ from ouroboros.persistence.event_store import EventStore
 logger = logging.getLogger(__name__)
 _PHASE_ORDER = ("wondering", "reflecting", "seeding", "executing", "evaluating")
 type GenerationClaimCallback = Callable[[int], Awaitable[None]]
+
+
+def cancellation_message() -> str:
+    """Describe a cancelled generation: the deadline that expired, or an outside cancel."""
+    cause = cancellation_cause() or "MCP transport disconnect or task cancellation"
+    return f"Generation cancelled ({cause})"
 
 
 class LineageWinnerAdvanced(RuntimeError):

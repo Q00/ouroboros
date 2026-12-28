@@ -39,6 +39,7 @@ class TestTransientDetection:
         "error",
         [
             "Anthropic 529 overloaded_error after 3 retries",
+            "Selected model is at capacity. Please try a different model.",
             "HTTP 429 Too Many Requests",
             "provider rate limit exceeded",
         ],

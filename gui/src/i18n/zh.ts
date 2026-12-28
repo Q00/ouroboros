@@ -46,6 +46,8 @@ const zh: Catalog = {
   "home.head.ok": "一切就绪",
   "home.head.warn": "有几项需要处理",
   "home.head.fail": "有问题需要修复",
+  "home.head.loading": "正在检查准备情况…",
+  "home.head.unreachable": "无法连接到控制台",
   "connect.search": "搜索工具",
   "connect.back": "全部工具",
   "connect.group.installed": "已安装",

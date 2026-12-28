@@ -10,6 +10,7 @@ module for ``credentials.yaml``.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import asdict
 import json
 import os
@@ -228,7 +229,6 @@ def _display_paths() -> dict[str, Any]:
 def get_overview(state: ConsoleState, *, query: dict[str, str], body: Any) -> dict[str, Any]:
     version = _version()
     latest = _latest_version()
-    cards = clients_mod.list_clients()
     surfaces = _doctor_surfaces()
     model = settings.SettingsModel()
     view_default = model.effective_default_runtime()
@@ -243,12 +243,7 @@ def get_overview(state: ConsoleState, *, query: dict[str, str], body: Any) -> di
         "config_path": str(Path.home() / ".ouroboros" / "config.yaml"),
         "default_runtime": view_default,
         "llm_backend": model.effective_completion_backend(settings.Stage.INTERVIEW),
-        "clients": {
-            "total": len(cards),
-            "installed": sum(1 for c in cards if c["installed"]),
-            "connected": sum(1 for c in cards if c["integration"]["state"] == "connected"),
-            "attention": sum(1 for c in cards if c["integration"]["state"] == "partial"),
-        },
+        "clients": clients_mod.summary(),
         "doctor": _doctor_counts(surfaces),
         "providers": providers.summary(),
         "runs": runs,
@@ -256,6 +251,14 @@ def get_overview(state: ConsoleState, *, query: dict[str, str], body: Any) -> di
         "running_jobs": [j for j in state.jobs.list() if j["status"] == "running"],
         **_display_paths(),
     }
+
+
+def warm_up() -> None:
+    """Import and read what the first overview needs while the browser opens."""
+    with suppress(Exception):  # the request itself reports any problem
+        clients_mod.summary()
+        _doctor_surfaces()
+        _recent_runs(limit=6)
 
 
 def get_doctor(state: ConsoleState, *, query: dict[str, str], body: Any) -> dict[str, Any]:

@@ -15,6 +15,7 @@ from ouroboros.config.models import RuntimeControlsConfig
 from ouroboros.core.errors import PersistenceError
 from ouroboros.events.base import BaseEvent
 from ouroboros.events.lineage import lineage_generation_failed, lineage_generation_phase_changed
+from ouroboros.evolution.loop_support import cancellation_message
 import ouroboros.evolution.watchdog as watchdog_module
 from ouroboros.evolution.watchdog import (
     WATCHDOG_CANCELLATION_MODE,
@@ -835,6 +836,25 @@ async def test_parent_cancellation_cancels_watched_generation() -> None:
     with pytest.raises(asyncio.CancelledError):
         await parent
     await asyncio.wait_for(child_cancelled.wait(), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_timed_out_generation_can_say_which_limit_expired() -> None:
+    """The cancelled task records the expired limit, not an outside disconnect."""
+    watchdog = _watchdog(await _store(), execution_id=None, generation_idle_timeout_seconds=0.05)
+    messages: list[str] = []
+
+    async def stuck() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            messages.append(cancellation_message())
+            raise
+
+    with pytest.raises(GenerationWatchdogTimeout) as timeout:
+        await watchdog.watch(stuck())
+
+    assert messages == [f"Generation cancelled ({timeout.value.message})"]
 
 
 @pytest.mark.asyncio
