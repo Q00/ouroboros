@@ -142,6 +142,9 @@ class MechanicalResult:
     passed: bool
     checks: tuple[CheckResult, ...]
     coverage_score: float | None = None
+    # A failing package can mask a preexisting aggregate failure. Keep the
+    # command verdict for reuse without adding it to the public constructor.
+    _commands_passed: bool | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         """Reconcile the aggregate verdict with its checks, fail-closed.
@@ -195,18 +198,27 @@ class MechanicalResult:
         """
         if any(check.check_type is not CheckType.CHECK_PACKAGE for check in recorded):
             raise ValueError("only check package results are recorded evidence")
-        checks = self.command_checks().checks + recorded
-        return MechanicalResult(
-            passed=all(check.passed is True for check in checks),
-            checks=checks,
+        commands = self.command_checks()
+        combined = MechanicalResult(
+            passed=commands.passed,
+            checks=commands.checks + recorded,
             coverage_score=self.coverage_score,
         )
+        object.__setattr__(combined, "_commands_passed", commands.passed)
+        return combined
 
     def command_checks(self) -> "MechanicalResult":
         """This result without recorded criterion evidence: what every criterion shares."""
         checks = tuple(c for c in self.checks if c.check_type is not CheckType.CHECK_PACKAGE)
+        passed = self._commands_passed
+        if passed is None:
+            # For a directly constructed result, only a removed package failure
+            # can explain an aggregate failure. __post_init__ checks retained rows.
+            passed = self.passed or any(
+                c.check_type is CheckType.CHECK_PACKAGE for c in self.failed_checks
+            )
         return MechanicalResult(
-            passed=all(check.passed is True for check in checks),
+            passed=passed,
             checks=checks,
             coverage_score=self.coverage_score,
         )
@@ -525,6 +537,14 @@ class EvaluationResult:
         )
 
 
+def format_gate_score(score: float, threshold: float) -> str:
+    """Keep two decimals unless rounding would contradict the strict comparison."""
+    rounded = round(score, 2)
+    if score < threshold <= rounded or score > threshold >= rounded:
+        return str(score)
+    return f"{score:.2f}"
+
+
 def model_review_withhold_reason(
     *,
     stage2_result: SemanticResult | None,
@@ -549,7 +569,8 @@ def model_review_withhold_reason(
     if stage2_result is not None and stage2_result.score < SEMANTIC_APPROVAL_SCORE:
         return (
             "Stage 2 failed: semantic score "
-            f"{stage2_result.score:.2f} < {SEMANTIC_APPROVAL_SCORE:.2f} "
+            f"{format_gate_score(stage2_result.score, SEMANTIC_APPROVAL_SCORE)} "
+            f"< {SEMANTIC_APPROVAL_SCORE:.2f} "
             "(ac_compliance=true; the score gate decided this)"
         )
     if (
@@ -649,6 +670,8 @@ def build_failure_reason(
             missing = "Stage 1 did not run"
         elif stage1_result.failed_checks:
             missing = "Stage 1 reported failures from no executed check"
+        elif stage1_result.executed_checks:
+            missing = "Stage 1 aggregate disagrees with the passing checks"
         else:
             missing = "Stage 1 ran no configured check"
         reason = f"Not approved: unverified. No executed verification evidence ({missing})."
