@@ -3,7 +3,7 @@
 from typing import Any
 
 from ouroboros.bigbang.ambiguity import AmbiguityScore
-from ouroboros.bigbang.answer_provenance import extraction_rounds
+from ouroboros.bigbang.answer_provenance import DECLARED_PROVENANCES, extraction_rounds
 from ouroboros.bigbang.interview import (
     INITIAL_CONTEXT_SUMMARY_QUESTION,
     MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS,
@@ -26,33 +26,93 @@ def _compute_transcript_chars(state: InterviewState) -> int:
     return total
 
 
+def _keep_ends(text: str, budget: int) -> str:
+    """Keep an opening instruction and a late correction within the dispatch budget."""
+    if len(text) <= budget:
+        return text
+    marker = " … [truncated] … "
+    keep = budget - len(marker)
+    return text[: keep // 2] + marker + text[-(keep - keep // 2) :]
+
+
+def _prior_history(state: InterviewState, budget: int) -> str:
+    """Keep the last decision and the most recent source together in a short history."""
+    answered = [r for r in state.rounds[:-1] if r.user_response]
+    if not answered:
+        return _keep_ends(state.initial_context or "", budget)
+    # Drop older question text before dropping a decision or a source marker.
+    replies: list[str] = []
+    latest_decision = state.initial_context or ""
+    for turn in answered:
+        label = f"[{turn.provenance}] " if turn.provenance in DECLARED_PROVENANCES else ""
+        reply = f"**A{turn.round_number}:** {label}{turn.user_response}"
+        if turn.provenance in {"user", "requester"}:
+            latest_decision = reply
+        replies.append(reply)
+    compact = "\n".join(replies)
+    if len(compact) <= budget:
+        if state.initial_context and len(state.initial_context) + len(compact) < budget:
+            return state.initial_context + "\n" + compact
+        return compact
+    recent = replies[-1]
+    if not latest_decision or latest_decision == recent:
+        return _keep_ends(recent, budget)
+    opening = _keep_ends(latest_decision, budget // 2)
+    return opening + "\n" + _keep_ends(recent, budget - len(opening) - 1)
+
+
+def _latest_prompt_answer(state: InterviewState | None, answer: str | None) -> str | None:
+    """Keep declared sources visible in the separate latest-answer section."""
+    if not answer or not state or not state.rounds:
+        return answer
+    turn = state.rounds[-1]
+    if turn.provenance == "user" or turn.user_response != answer:
+        return answer
+    from ouroboros.mcp.tools.subagent import _INTERVIEW_SUBAGENT_MAX_ANSWER_CHARS
+
+    return _keep_ends(f"[{turn.provenance}] {answer}", _INTERVIEW_SUBAGENT_MAX_ANSWER_CHARS)
+
+
 def _format_interview_transcript(
     state: InterviewState, *, withhold_observations: bool = False
 ) -> str:
-    """Format persisted interview rounds as a readable transcript for subagent context.
+    """Label sources for the interviewer. Keep Seed extraction separate and unabridged."""
+    from ouroboros.mcp.tools import subagent
 
-    Two call sites with different roles read this one formatter. Seed generation
-    is a requirement-producing consumer and passes ``withhold_observations``; the
-    interview subagent's conversation history does not, because the interview
-    keeps seeing observations in full — informing the next question is what they
-    were collected for (#1755). Question lines are unchanged either way.
-    """
-    if not state.rounds:
-        return ""
-    if withhold_observations:
-        rendered = [
-            (item.round_number, item.question, item.answer) for item in extraction_rounds(state)
-        ]
-    else:
-        rendered = [(r.round_number, r.question, r.user_response) for r in state.rounds]
+    history_budget = subagent._INTERVIEW_SUBAGENT_MAX_PREVIOUS_TRANSCRIPT_CHARS
+    answer_budget = subagent._INTERVIEW_SUBAGENT_MAX_TRANSCRIPT_ANSWER_CHARS
     lines: list[str] = []
     if state.initial_context:
-        lines.append(f"**Initial Context:** {state.initial_context}")
-        lines.append("")
-    for round_number, question, answer in rendered:
-        lines.append(f"**Q{round_number}:** {question}")
+        lines.extend([f"**Initial Context:** {state.initial_context}", ""])
+    if withhold_observations:
+        for item in extraction_rounds(state):
+            lines.append(f"**Q{item.round_number}:** {item.question}")
+            if item.answer:
+                lines.append(f"**A{item.round_number}:** {item.answer}")
+            lines.append("")
+        return "\n".join(lines).rstrip()
+
+    if not state.rounds:
+        return _keep_ends("\n".join(lines).rstrip(), history_budget)
+    for turn in state.rounds:
+        latest = turn is state.rounds[-1]
+        if latest and len("\n".join(lines).rstrip()) > history_budget:
+            # The dispatcher otherwise takes a raw tail, which can drop the
+            # provenance while retaining an assumption as apparent user text.
+            lines = [_prior_history(state, history_budget), ""]
+        question, answer = turn.question, turn.user_response
+        if answer and turn.provenance in DECLARED_PROVENANCES:
+            label = f"[{turn.provenance}] "
+            if len(label) + len(answer) <= answer_budget:
+                answer = label + answer
+            else:
+                # A label must never displace an otherwise intact answer.
+                question = f"[Answer source: {turn.provenance}] {question}"
+        if answer and latest and turn.provenance in {"user", "requester"}:
+            answer = _keep_ends(answer, answer_budget)
+        lines.append(f"**Q{turn.round_number}:** {question}")
         if answer:
-            lines.append(f"**A{round_number}:** {answer}")
+            lines.append(f"**A{turn.round_number}:** {answer}")
         lines.append("")
     return "\n".join(lines).rstrip()
 
