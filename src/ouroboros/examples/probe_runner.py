@@ -27,8 +27,10 @@ One run gives one ``OutcomeRecord``:
 A run the controller could not make is indeterminate: the sandbox or the
 interpreter pin refused the command (``check_env.CheckUnavailable``), the
 process could not be launched, the tree could not be copied, or the step's
-deadline left no room for a full per-run timeout. None of those says
-anything about the tree, so one indeterminate run makes the whole probe
+deadline left no room for a full per-run timeout. A command stream exceeding
+the capture limit, not reaching EOF, or containing non-UTF-8 bytes is also
+indeterminate: a truncated or lossy text representation cannot represent the
+full output. One indeterminate run makes the whole probe
 indeterminate: its remaining runs are skipped, every one of its records is
 ``not_run`` with no fields (so ``examples.disagreement`` drops it as not
 run), and its reason is reported in ``ProbePoolRun.indeterminate``. There is
@@ -80,6 +82,12 @@ LAUNCH_FAILED = "launch_failed"
 COPY_FAILED = "copy_failed"
 STEP_DEADLINE = "step_deadline"
 """The step's deadline left less than one full per-run timeout: the run never started."""
+OUTPUT_INCOMPLETE = "output_incomplete"
+"""A command output stream exceeded the limit or did not finish draining."""
+_INCOMPLETE_OUTPUT = "ouroboros.examples.probe_wrapper.IncompleteOutput"
+OUTPUT_UNDECODABLE = "output_undecodable"
+"""A command output stream is not valid UTF-8 and cannot be compared as text."""
+_UNDECODABLE_OUTPUT = "ouroboros.examples.probe_wrapper.UndecodableOutput"
 
 
 class ProbeKind(StrEnum):
@@ -223,6 +231,30 @@ def fits(deadline: float | None, timeout: int) -> bool:
     return deadline is None or time.monotonic() + timeout + REAP_MARGIN_SECONDS <= deadline
 
 
+async def _settle_owned[T](task: asyncio.Future[T]) -> T:
+    """Observe owned work to settlement, even through repeated cancellation.
+
+    File operations cannot be interrupted; settlement can outlast the deadline.
+    """
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = cancellation or exc
+        except BaseException:
+            break
+    try:
+        result = task.result()
+    except BaseException as error:
+        if cancellation is not None:
+            raise cancellation from error
+        raise
+    if cancellation is not None:
+        raise cancellation
+    return result
+
+
 async def run_probe(
     probe: Probe,
     tree: Path,
@@ -240,14 +272,15 @@ async def run_probe(
     launched only when a full ``timeout`` still fits before it, checked
     immediately before the launch, after the copy and the command are ready
     (``fits``); otherwise nothing runs and the run is indeterminate
-    (``STEP_DEADLINE``).
+    (``STEP_DEADLINE``). Cancellation waits for copying and removal to settle;
+    these file operations are not deadline-preemptible.
     """
     probe_id = probe.probe_id
     run_dir = Path(tempfile.mkdtemp(prefix="probe-run-", dir=work_dir))
     try:
         copy = run_dir / "tree"
         try:
-            await asyncio.to_thread(copy_checkout, tree, copy)
+            await _settle_owned(asyncio.create_task(asyncio.to_thread(copy_checkout, tree, copy)))
         except (OSError, shutil.Error) as exc:
             return ProbeRun(
                 _not_run(probe_id, tree_id, repeat), f"{COPY_FAILED}:{type(exc).__name__}"
@@ -271,7 +304,7 @@ async def run_probe(
                 return ProbeRun(_not_run(probe_id, tree_id, repeat), STEP_DEADLINE)
             completed = await _run_in_environment(command, timeout)
     finally:
-        await asyncio.to_thread(shutil.rmtree, run_dir, True)
+        await _settle_owned(asyncio.create_task(asyncio.to_thread(shutil.rmtree, run_dir, True)))
     if completed.unavailable is not None:
         return ProbeRun(_not_run(probe_id, tree_id, repeat), completed.unavailable)
     if completed.launch_error is not None:
@@ -281,6 +314,20 @@ async def run_probe(
     record = None
     if not completed.output_overflow:
         record = wrapper_record(completed.stdout, nonce, probe.kind, probe_id, tree_id, repeat)
+    if (
+        record is not None
+        and probe.kind is ProbeKind.COMMAND
+        and record.status is ProbeStatus.NOT_RUN
+        and record.fields.get("exception_type") == _INCOMPLETE_OUTPUT
+    ):
+        return ProbeRun(_not_run(probe_id, tree_id, repeat), OUTPUT_INCOMPLETE)
+    if (
+        record is not None
+        and probe.kind is ProbeKind.COMMAND
+        and record.status is ProbeStatus.NOT_RUN
+        and record.fields.get("exception_type") == _UNDECODABLE_OUTPUT
+    ):
+        return ProbeRun(_not_run(probe_id, tree_id, repeat), OUTPUT_UNDECODABLE)
     if record is None:
         fields = {"exit_code": completed.return_code}
         record = OutcomeRecord(probe_id, tree_id, repeat, ProbeStatus.EXITED, fields)
@@ -328,7 +375,8 @@ async def run_probe_pool(
     Copies and scratch directories are made in ``work_dir`` (default: a
     temporary directory, removed afterwards). The result satisfies
     ``examples.disagreement.find_disagreements``: exactly one record per
-    (probe, tree, repeat).
+    (probe, tree, repeat). On cancellation or a child failure, every run
+    settles before pool removal or return.
     """
     _check_trees(trees)
     if parallel < 1:
@@ -368,7 +416,14 @@ async def run_probe_pool(
             reasons.setdefault(probe_id, run.indeterminate)
 
     async def run_all(root: Path) -> None:
-        await asyncio.gather(*(run_cell(*cell, root) for cell in cells))
+        children = [asyncio.create_task(run_cell(*cell, root)) for cell in cells]
+        try:
+            await asyncio.gather(*children)
+        finally:
+            for child in children:
+                if not child.done():
+                    child.cancel()
+            await _settle_owned(asyncio.gather(*children, return_exceptions=True))
 
     if work_dir is not None:
         await run_all(work_dir)
@@ -377,7 +432,7 @@ async def run_probe_pool(
         try:
             await run_all(root)
         finally:
-            await asyncio.to_thread(shutil.rmtree, root, True)
+            await _settle_owned(asyncio.create_task(asyncio.to_thread(shutil.rmtree, root, True)))
     return _collect(cells, runs, reasons)
 
 
@@ -400,6 +455,8 @@ __all__ = [
     "COPY_FAILED",
     "DEFAULT_PARALLEL_RUNS",
     "LAUNCH_FAILED",
+    "OUTPUT_INCOMPLETE",
+    "OUTPUT_UNDECODABLE",
     "PROBE_TIMEOUT_SECONDS",
     "PROBE_WRAPPER_SOURCE",
     "STEP_DEADLINE",

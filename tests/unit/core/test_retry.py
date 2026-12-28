@@ -11,6 +11,7 @@ from ouroboros.core.retry import (
     DEFAULT_JITTER_RATIO,
     MIN_WAIT_SECONDS,
     _jittered_wait,
+    is_transient_error,
     retry_async,
 )
 
@@ -116,3 +117,8 @@ async def test_retry_async_logs_each_retry() -> None:
     assert kwargs["error"] == "transient boom"
     assert kwargs["delay"] > 0
     assert warn.call_args_list[1].kwargs["attempt"] == 2
+
+
+def test_codex_model_at_capacity_is_transient() -> None:
+    assert is_transient_error("Selected model is at capacity. Please try a different model.")
+    assert not is_transient_error("Event queue is full at capacity 100")

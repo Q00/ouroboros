@@ -170,7 +170,6 @@ def test_packaged_skill_frontmatter_exposes_tool_specific_context_keys() -> None
             "resume",
             "cwd",
             "max_interview_rounds",
-            "max_repair_rounds",
             "skip_run",
             "pipeline_timeout_seconds",
             "efficiency_mode",
@@ -225,8 +224,9 @@ def test_packaged_skill_bodies_expose_tool_specific_context_keys() -> None:
             "failed_attempts",
         ),
         # The seed skill declares both entrances: the interview session and
-        # the interview-less ``session_context`` object (RFC D6).
-        "ouroboros_generate_seed": ("session_context", "session_id"),
+        # the interview-less ``session_context`` object (RFC D6), plus the
+        # optional, explicitly approved Restate constraints for interviews.
+        "ouroboros_generate_seed": ("session_context", "session_id", "approved_constraints"),
         "ouroboros_session_status": ("session_id",),
         "ouroboros_measure_drift": (
             "session_id",
@@ -314,7 +314,6 @@ def test_discover_skill_context_keys_merges_packaged_frontmatter_and_body_usage(
         "resume",
         "cwd",
         "max_interview_rounds",
-        "max_repair_rounds",
         "skip_run",
         "pipeline_timeout_seconds",
         "efficiency_mode",

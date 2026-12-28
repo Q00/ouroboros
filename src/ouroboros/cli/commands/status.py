@@ -4,6 +4,7 @@ Check system status and execution history.
 """
 
 import asyncio
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ from ouroboros.cli.formatters.tables import (
 from ouroboros.config.loader import get_zcode_cli_path, load_config
 from ouroboros.config.models import resolve_event_store_path
 from ouroboros.config.zcode_model_config import inspect_zcode_model_config
+from ouroboros.core.errors import ConfigError
 from ouroboros.events.base import BaseEvent
 from ouroboros.mcp.tools.project_status_handler import ProjectStatusHandler
 from ouroboros.mcp.tools.projection_handlers import ProjectionQueryHandler
@@ -703,6 +705,9 @@ def _candidate_cli_paths(backend: str, data: dict) -> list[str]:
         env_path = os.environ.get(env_key, "").strip()
         if env_path:
             candidates.append(str(Path(env_path).expanduser()))
+            # get_codex_cli_path() uses the override even if the executable is missing.
+            if backend == "codex":
+                return candidates
 
     capability = get_backend_capability(backend)
     config_key = capability.cli_config_key if capability is not None else None
@@ -740,7 +745,7 @@ def _check_runtime_backend(data: dict) -> dict[str, str]:
     capability = get_backend_capability(backend)
     candidates = _candidate_cli_paths(backend, data)
     if backend == "claude" and not candidates:
-        return _health_row("Runtime backend", "ok", "claude: SDK default")
+        return _runtime_backend_health_row(backend, "claude: SDK default")
 
     for candidate in candidates:
         if not candidate:
@@ -774,7 +779,7 @@ def _check_runtime_backend(data: dict) -> dict[str, str]:
 
 
 def _runtime_backend_health_row(backend: str, detail: str) -> dict[str, str]:
-    """Augment the zcode runtime row with the CLI's own model readiness.
+    """Check the Claude SDK or zcode CLI's own model readiness.
 
     Finding the zcode executable is necessary but not sufficient: every
     headless invocation also needs ``model.main`` in ``~/.zcode/cli/config.json``
@@ -782,6 +787,13 @@ def _runtime_backend_health_row(backend: str, detail: str) -> dict[str, str]:
     has already launched it.
     """
 
+    if backend == "claude":
+        try:
+            sdk_available = importlib.util.find_spec("claude_agent_sdk") is not None
+        except (ImportError, ValueError):
+            sdk_available = False
+        if not sdk_available:
+            return _health_row("Runtime backend", "error", "Claude Agent SDK is not installed")
     if backend != "zcode":
         return _health_row("Runtime backend", "ok", detail)
     zcode_model = inspect_zcode_model_config()
@@ -879,11 +891,15 @@ def _check_credentials(data: dict, config_path: Path) -> dict[str, str]:
         return _health_row("Credentials", "error", f"missing {credentials_path} for {provider}")
 
     try:
-        raw_credentials = yaml.safe_load(credentials_path.read_text())
+        raw_credentials = yaml.safe_load(credentials_path.read_text(encoding="utf-8"))
         if raw_credentials is None:
             raw_credentials = {}
-    except (OSError, yaml.YAMLError) as exc:
-        return _health_row("Credentials", "error", f"cannot read credentials: {exc}")
+    except UnicodeDecodeError:
+        return _health_row("Credentials", "error", "credentials.yaml is not valid UTF-8")
+    except yaml.YAMLError:
+        return _health_row("Credentials", "error", "credentials.yaml contains invalid YAML")
+    except OSError:
+        return _health_row("Credentials", "error", "cannot read credentials.yaml")
 
     if not isinstance(raw_credentials, dict):
         return _health_row("Credentials", "error", "credentials.yaml must contain a mapping")
@@ -917,6 +933,17 @@ def health() -> None:
     try:
         data, config_path = _load_config()
         load_config(config_path)
+    except ConfigError:
+        # Validation details may contain configuration values or arbitrary keys.
+        # Health output is commonly copied into issue reports.
+        data = None
+        checks.append(
+            _health_row(
+                "Configuration",
+                "error",
+                "configuration validation failed; inspect config.yaml locally",
+            )
+        )
     except Exception as exc:
         checks.append(_health_row("Configuration", "error", str(exc)))
     else:
