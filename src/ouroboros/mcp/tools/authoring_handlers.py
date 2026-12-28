@@ -101,7 +101,12 @@ from ouroboros.mcp.tools.interview_transcript import (
     _provider_error_type,
 )
 from ouroboros.mcp.tools.question_advisory import required_advisory_personas
-from ouroboros.mcp.tools.seed_parameters import CLIENT_GATES_DESCRIPTION
+from ouroboros.mcp.tools.seed_parameters import (
+    approved_constraints_error,
+    interview_seed_parameters,
+    validate_approved_constraints,
+)
+from ouroboros.mcp.tools.session_seed_handler import handle_session_context_seed
 from ouroboros.mcp.tools.subagent import (
     DELEGATED_TO_SUBAGENT,
     FanoutRegistry,
@@ -956,42 +961,9 @@ class GenerateSeedHandler:
                     ),
                     required=False,
                 ),
-                MCPToolParameter(
-                    name="ambiguity_score",
-                    type=ToolInputType.NUMBER,
-                    description=(
-                        "Ambiguity score for the interview (0.0 = clear, 1.0 = ambiguous). "
-                        "Required if interview didn't calculate it. Generation fails if > 0.2."
-                    ),
-                    required=False,
-                ),
-                MCPToolParameter(
-                    name="client_gates",
-                    type=ToolInputType.ARRAY,
-                    description=CLIENT_GATES_DESCRIPTION,
-                    required=False,
-                    items={"type": "string"},
-                ),
-                MCPToolParameter(
-                    name="force",
-                    type=ToolInputType.BOOLEAN,
-                    description=(
-                        "Bypass the ambiguity-score threshold and generate the seed even "
-                        "when ambiguity_score > 0.2. Mirrors the CLI 'Generate Seed anyway' "
-                        "opt-in: the real score is still recorded in seed metadata for "
-                        "provenance, and the bypass is emitted to the audit log. "
-                        "Defaults to false."
-                    ),
-                    required=False,
-                ),
+                *interview_seed_parameters(),
             ),
         )
-
-    def _handle_session_context_seed(self, ctx: Any) -> Result[MCPToolResult, MCPServerError]:
-        """Interview-less crystallization (RFC D6) — see session_seed_handler."""
-        from ouroboros.mcp.tools.session_seed_handler import handle_session_context_seed
-
-        return handle_session_context_seed(ctx)
 
     async def handle(
         self,
@@ -1007,8 +979,17 @@ class GenerateSeedHandler:
         """
         session_id = arguments.get("session_id")
         session_context = arguments.get("session_context")
+        client_gate_status = get_client_gate_status(arguments)
+        plugin_dispatch = should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode)
+        approved = validate_approved_constraints(
+            arguments,
+            plugin_dispatch=plugin_dispatch,
+            missing_client_gates=client_gate_status["missing_client_gates"],
+        )
+        if approved.is_err:
+            return Result.err(approved.error)
         if session_context is not None and not session_id:
-            return self._handle_session_context_seed(session_context)
+            return handle_session_context_seed(session_context)
         if not session_id:
             return Result.err(
                 MCPToolError(
@@ -1019,7 +1000,6 @@ class GenerateSeedHandler:
 
         ambiguity_score_value = arguments.get("ambiguity_score")
         force = bool(arguments.get("force", False))
-        client_gate_status = get_client_gate_status(arguments)
         client_gate_error = _client_gate_error(client_gate_status)
         if client_gate_error is not None:
             return Result.err(client_gate_error)
@@ -1038,7 +1018,7 @@ class GenerateSeedHandler:
             )
 
         # --- Subagent dispatch: gate on runtime + opencode_mode ---
-        if should_dispatch_via_plugin(self.agent_runtime_backend, self.opencode_mode):
+        if plugin_dispatch:
             # Plugin mode: validate interview readiness server-side before
             # delegating.  The subprocess path loads state + computes/checks
             # ambiguity via litellm.  Plugin can't compute ambiguity (no
@@ -1229,6 +1209,12 @@ class GenerateSeedHandler:
                 )
 
             state: InterviewState = state_result.value
+            if approved.value and (not state.is_complete or state.reference_cues):
+                return Result.err(
+                    approved_constraints_error(
+                        "approved_constraints requires a completed interview without reference cues"
+                    )
+                )
             from ouroboros.mcp.tools.interview_batch import pending_batch
 
             if pending_batch(state):
@@ -1320,6 +1306,11 @@ class GenerateSeedHandler:
                 )
 
             seed = seed_result.value
+            if approved.value:
+                additions = tuple(
+                    item for item in dict.fromkeys(approved.value) if item not in seed.constraints
+                )
+                seed = seed.model_copy(update={"constraints": seed.constraints + additions})
             await record_forced_seed(self.event_store, state, ambiguity_score, force=force)
             # Convert seed to YAML
             seed_dict = seed.to_dict()

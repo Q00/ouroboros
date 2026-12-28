@@ -86,6 +86,7 @@ def serve(
     """
     import time
 
+    from ouroboros.gui import api
     from ouroboros.gui.server import make_server
 
     state = read_state()
@@ -120,6 +121,7 @@ def serve(
     address = url_for(host, actual, token=server.token if public else None, page=page)
     if callable(on_ready):
         on_ready(address, False)
+    threading.Thread(target=api.warm_up, name="ouroboros-gui-warm-up", daemon=True).start()
     if open_browser:
         threading.Timer(0.6, webbrowser.open, args=(address,)).start()
     from ouroboros.gui.daemon import load_settings

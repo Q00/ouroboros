@@ -446,7 +446,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     # Ouroboros console (`ouroboros gui`): every child is a code-owned argv run on
     # the user's behalf from the local console, so it needs the user's PATH/HOME
     # and agent logins exactly as a terminal invocation would.
-    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 402, 15): (
+    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 403, 15): (
         "implicit inherit; `claude auth status` / `codex login status` read-only probes."
     ),
     ("src/ouroboros/gui/daemon.py", "count_stdio_servers", "subprocess.run", 248, 14): (
@@ -472,7 +472,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "surface marker; runs `ouroboros setup|auto` or a fixed vendor installer the "
         "user confirmed in the console."
     ),
-    ("src/ouroboros/gui/launcher.py", "serve", "os.execv", 152, 8): (
+    ("src/ouroboros/gui/launcher.py", "serve", "os.execv", 154, 8): (
         "implicit inherit; re-execs this same console (restart after installing a component)."
     ),
     ("src/ouroboros/gui/service.py", "_run", "subprocess.run", 72, 15): (
@@ -559,8 +559,8 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/cli/commands/codex.py",
         "_list_stdio_mcp_tool_names_with_framing",
         "asyncio.create_subprocess_exec",
-        982,
-        17,
+        983,
+        8,
     ): "os.environ.copy()+server env from $CODEX_HOME/config.toml (denied root); doctor probe.",
     (
         "src/ouroboros/cli/commands/megacode_setup.py",
@@ -685,14 +685,14 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/core/worktree.py",
         "_run_git_process",
         "subprocess.run",
-        128,
+        129,
         15,
     ): "implicit inherit; `git worktree add/remove/status`. GIT_* is denied from the untrusted .env by the loader.",
     (
         "src/ouroboros/core/worktree.py",
         "_run_git_bytes",
         "subprocess.run",
-        157,
+        158,
         17,
     ): "implicit inherit; git plumbing with bytes output. GIT_* is denied from the untrusted .env by the loader.",
     (
@@ -706,8 +706,8 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/evaluation/mechanical.py",
         "run_command",
         "asyncio.create_subprocess_exec",
-        177,
-        24,
+        212,
+        12,
     ): "os.environ.copy() minus _OUROBOROS_NESTED; runs .ouroboros/mechanical.toml commands; the repo already controls the command text, so env from the same repo adds no capability. Not routed through sanitized_verify_environment.",
     (
         "src/ouroboros/evolution/frugality.py",
@@ -874,21 +874,21 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/runtime/exec_sandbox.py",
         "_probe_matrix",
         "subprocess.run",
-        690,
+        709,
         17,
     ): "Sandbox capability probe uses fixed _bootstrap_environment (os.defpath plus serialized command environment), not inherited loaders.",
     (
         "src/ouroboros/runtime/exec_sandbox.py",
         "_unshare_prefix",
         "subprocess.run",
-        826,
+        851,
         17,
     ): "Sandbox capability probe uses fixed _bootstrap_environment (os.defpath plus serialized command environment), not inherited loaders.",
     (
         "src/ouroboros/runtime/exec_sandbox.py",
         "_private_mounts_unshare",
         "subprocess.run",
-        894,
+        919,
         17,
     ): "Sandbox capability probe uses fixed _bootstrap_environment (os.defpath plus serialized command environment), not inherited loaders.",
     (
@@ -916,9 +916,9 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/cli/codex_plugin.py",
         "inspect_codex_plugin",
         "subprocess.run",
-        146,
+        156,
         17,
-    ): "Operator-selected Codex executable with literal plugin list --marketplace ouroboros --json, no shell; inherited CODEX_HOME intentionally selects the operator profile and is denied from project .env with PATH/loader controls. 5s timeout; spawn/nonzero/invalid inventory yields advisory unknown.",
+    ): "Operator-selected Codex executable with literal plugin list --marketplace ouroboros --json, no shell; CODEX_HOME is inherited or explicitly set to the diagnostic profile in the child only and is denied from project .env with PATH/loader controls. 5s timeout; spawn/nonzero/invalid inventory yields advisory unknown.",
     (
         "src/ouroboros/providers/worker_process_tree.py",
         "_scan_ps",
