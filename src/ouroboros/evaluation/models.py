@@ -22,7 +22,7 @@ from enum import StrEnum
 from typing import Any
 
 from ouroboros.core.acceptance import AcceptanceState
-from ouroboros.core.seed import AcceptanceCriterionSpec
+from ouroboros.core.seed import AcceptanceCriterionSpec, Seed
 from ouroboros.events.base import BaseEvent
 
 # Above this reward-hacking risk the final gate vetoes an otherwise-passing
@@ -437,6 +437,31 @@ class ArtifactBundle:
     total_chars: int = 0
     scan_complete: bool = True
     scan_error: str | None = None
+
+
+def review_scope(seed: Seed) -> tuple[str, tuple[str, ...]]:
+    """Show judges the worker's stated goal and limits alongside the verification Seed.
+
+    Keep the original criterion and its executable contract unchanged. A model's
+    rewrite is useful verification context, but cannot authorize extra work.
+    Private interview answers and repository investigations stay with the worker.
+    """
+    scope = getattr(seed, "sourced_scope", None)
+    goal = scope.goal if scope is not None else seed.goal
+    if getattr(seed, "requester_answers", ()):
+        goal += (
+            "\nRequester replies are recorded separately. "
+            "Do not infer their contents or treat a rewrite as confirmation."
+        )
+    if scope is None:
+        return goal, tuple(seed.constraints)
+    if seed.goal != scope.goal:
+        goal += f"\nDerived verification goal (defer to the stated request): {seed.goal}"
+    constraints = list(scope.constraints)
+    for limit in seed.constraints:
+        if limit not in scope.constraints:
+            constraints.append(f"Derived verification context (not user-confirmed): {limit}")
+    return goal, tuple(constraints)
 
 
 @dataclass(frozen=True, slots=True)
