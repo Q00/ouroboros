@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiFailure, get } from "./api";
+import { ResourceHub } from "./hub";
 
-// Last good response per path, so returning to a page paints at once and
-// refreshes underneath.
-const cache = new Map<string, unknown>();
-// When each path last answered, for the "updated" clock in the top bar.
-const stamps = new Map<string, number>();
+// Keeps the last good response per path, so returning to a page paints at once
+// and refreshes underneath, and answers every reader of a path with one request.
+const hub = new ResourceHub((path) => get(path));
 
 export interface Resource<T> {
   data: T | undefined;
@@ -28,52 +27,62 @@ interface Options {
   enabled?: boolean;
 }
 
+function asFailure(failure: unknown): ApiFailure | null {
+  if (failure === undefined) return null;
+  return failure instanceof ApiFailure ? failure : new ApiFailure(0, "error", String(failure));
+}
+
 export function useResource<T>(path: string, options: Options = {}): Resource<T> {
   const { interval, enabled = true } = options;
-  const [data, setData] = useState<T | undefined>(() => cache.get(path) as T | undefined);
-  const [error, setError] = useState<ApiFailure | null>(null);
+  const [data, setData] = useState<T | undefined>(() => hub.peek(path).data as T | undefined);
+  const [error, setError] = useState<ApiFailure | null>(() => asFailure(hub.peek(path).failure));
   const [refreshing, setRefreshing] = useState(false);
-  const [updatedAt, setUpdatedAt] = useState(() => stamps.get(path) ?? 0);
+  const [updatedAt, setUpdatedAt] = useState(() => hub.peek(path).at);
   const pathRef = useRef(path);
   pathRef.current = path;
 
-  const reload = useCallback(async () => {
-    const requested = path;
+  const settle = useCallback(async (request: Promise<void>) => {
     setRefreshing(true);
-    try {
-      const fresh = await get<T>(requested);
-      cache.set(requested, fresh);
-      stamps.set(requested, Date.now());
-      if (pathRef.current === requested) {
-        setData(fresh);
-        setUpdatedAt(Date.now());
-        setError(null);
-      }
-    } catch (failure) {
-      if (pathRef.current === requested) {
-        setError(failure instanceof ApiFailure ? failure : new ApiFailure(0, "error", String(failure)));
-      }
-    } finally {
-      if (pathRef.current === requested) setRefreshing(false);
-    }
+    await request;
+    if (pathRef.current === path) setRefreshing(false);
   }, [path]);
+  // An explicit reload follows a change, so it always asks again.
+  const reload = useCallback(() => settle(hub.start(path)), [path, settle]);
+
+  // Listens even while disabled, so an explicit reload still lands.
+  useEffect(
+    () =>
+      hub.subscribe(path, (reply) => {
+        if ("data" in reply) {
+          setData(reply.data as T);
+          setUpdatedAt(hub.peek(path).at);
+          setError(null);
+        } else {
+          setError(asFailure(reply.failure));
+        }
+      }),
+    [path],
+  );
 
   useEffect(() => {
     if (!enabled) return;
-    setData(cache.get(path) as T | undefined);
-    void reload();
+    const known = hub.peek(path);
+    setData(known.data as T | undefined);
+    setUpdatedAt(known.at);
+    setError(asFailure(known.failure));
+    void settle(hub.open(path, interval));
     if (!interval) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void reload();
+      if (document.visibilityState === "visible") hub.poll(path, interval);
     }, interval);
     return () => window.clearInterval(timer);
-  }, [path, enabled, interval, reload]);
+  }, [path, enabled, interval, settle]);
 
   const mutate = useCallback<Resource<T>["mutate"]>(
     (next) => {
       setData((prev) => {
         const resolved = typeof next === "function" ? (next as (p: T | undefined) => T | undefined)(prev) : next;
-        if (resolved !== undefined) cache.set(path, resolved);
+        if (resolved !== undefined) hub.keep(path, resolved);
         return resolved;
       });
     },
@@ -85,7 +94,5 @@ export function useResource<T>(path: string, options: Options = {}): Resource<T>
 
 /** Drop cached replies whose path starts with any of the prefixes. */
 export function invalidate(...prefixes: string[]): void {
-  for (const key of [...cache.keys()]) {
-    if (prefixes.some((prefix) => key.startsWith(prefix))) cache.delete(key);
-  }
+  hub.forget((path) => prefixes.some((prefix) => path.startsWith(prefix)));
 }

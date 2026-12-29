@@ -40,6 +40,7 @@ _TRANSIENT_EXHAUSTION_MARKERS: tuple[str, ...] = (
     "429",
     "529",
     "overloaded",
+    "model is at capacity",
     "rate limit",
     "rate_limit",
     "too many requests",

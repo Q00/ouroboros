@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import threading
 
 from ouroboros.gui import clients
 
@@ -68,3 +69,38 @@ def test_sign_in_parsing(monkeypatch) -> None:
     assert codex is not None and codex.state == "signed_out" and codex.fix == "codex login"
     assert clients._sign_in("goose", "/x/goose") is None
     assert clients._sign_in("claude", None) is None
+
+
+def test_overview_summary_counts_without_starting_any_cli(isolated_home: Path, monkeypatch) -> None:
+    (isolated_home / ".codex" / "skills" / "ouroboros-run").mkdir(parents=True)
+    monkeypatch.setattr(clients, "_detect_installed", lambda: {"codex": "/x/codex", "pi": None})
+
+    def no_cli(argv):
+        raise AssertionError(f"started {argv}")
+
+    monkeypatch.setattr(clients, "_run_quiet", no_cli)
+
+    assert clients.summary() == {
+        "total": len(clients.CLIENTS),
+        "installed": 1,
+        "connected": 0,
+        "attention": 1,
+    }
+
+
+def test_sign_ins_run_side_by_side_and_land_on_their_own_card(monkeypatch) -> None:
+    both_running = threading.Barrier(2, timeout=5)
+
+    def fake(client_id: str, cli_path: str | None) -> clients.SignIn:
+        both_running.wait()  # breaks unless the two checks overlap
+        return clients.SignIn("signed_in", client_id)
+
+    monkeypatch.setattr(
+        clients, "_detect_installed", lambda: {"claude": "/x/claude", "codex": "/x/codex"}
+    )
+    monkeypatch.setattr(clients, "_sign_in", fake)
+
+    details = {card.id: card.sign_in and card.sign_in.detail for card in clients.build_cards()}
+    assert details["claude"] == "claude"
+    assert details["codex"] == "codex"
+    assert details["goose"] is None

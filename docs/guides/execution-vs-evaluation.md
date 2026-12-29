@@ -29,6 +29,8 @@ Those two states answer different questions.
 A completed task is only evidence that execution finished. It is not proof that the AC passed.
 A failed task is only evidence that execution did not finish. It is not proof of semantic drift.
 
+For example, 477 manually passing tests do not prove that the evaluator ran any checks. If it reports `NO CHECKS EXECUTED`, follow the [Stage 1 troubleshooting workflow](evaluation-pipeline.md#troubleshooting-no-checks-executed) to inspect its configuration and verify execution.
+
 ## Terminology rules
 
 Use these terms consistently in reports, TUI surfaces, events, and docs.

@@ -46,6 +46,8 @@ const ko: Catalog = {
   "home.head.ok": "실행할 준비가 됐어요",
   "home.head.warn": "확인할 항목이 있어요",
   "home.head.fail": "고쳐야 할 문제가 있어요",
+  "home.head.loading": "준비 상태를 확인하고 있어요",
+  "home.head.unreachable": "콘솔에 연결할 수 없어요",
   "connect.search": "도구 검색",
   "connect.back": "전체 도구",
   "connect.group.installed": "설치됨",
