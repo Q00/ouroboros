@@ -229,6 +229,32 @@ def test_the_recheck_receives_the_worker_changed_code_summary() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("length", [10, completion_pass.MAX_RECHECK_DIFF_CHARS])
+async def test_recheck_covers_late_worker_edits_when_diff_is_bounded(tmp_path, length) -> None:
+    (tmp_path / "z.js").write_text("list.hidden = !hasItems")
+    edit = _rewrites(tmp_path, a__css="x" * length, z__js="list.hidden = hasItems")
+    factory = _Factory(["- z.js: broken list", "done", "NONE"], actions={1: edit})
+
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    assert "z.js" in prompt
+    summary = prompt.split("Changed code to inspect:\n", 1)[1].split("\nReply with", 1)[0]
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+    if length == 10:
+        assert "+list.hidden = hasItems" in summary
+    else:
+        assert "Inspect every listed file" in summary
+
+
+def test_oversized_changed_file_list_requests_full_review(tmp_path) -> None:
+    before = {f"deleted-{i:04}.js": "a" for i in range(1000)}
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+    assert "Inspect all state updates" in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+@pytest.mark.asyncio
 async def test_a_clean_review_runs_no_worker() -> None:
     factory = _Factory(["NONE"])
 

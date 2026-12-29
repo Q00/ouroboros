@@ -319,25 +319,33 @@ def _source_snapshot(root: Path) -> dict[str, str]:
 def _changed_source_summary(before: dict[str, str], root: Path) -> str:
     """Render bounded unified diffs for files changed since the worker began."""
     after = _source_snapshot(root)
-    chunks: list[str] = []
-    for name in sorted(set(before) | set(after)):
-        if before.get(name) == after.get(name):
-            continue
-        chunks.extend(
-            difflib.unified_diff(
-                before.get(name, "").splitlines(),
-                after.get(name, "").splitlines(),
-                fromfile=f"a/{name}",
-                tofile=f"b/{name}",
-                lineterm="",
-            )
-        )
-    if not chunks:
-        return "Changed-file summary unavailable. Inspect all state updates in the running code."
-    summary = "Changed code to inspect:\n" + "\n".join(chunks)
-    if len(summary) > MAX_RECHECK_DIFF_CHARS:
-        return summary[:MAX_RECHECK_DIFF_CHARS] + "\n[changed-code summary truncated]"
-    return summary
+    names = [
+        name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
+    ]
+    summary = ""
+    for name in names:
+        for line in difflib.unified_diff(
+            before.get(name, "").splitlines(),
+            after.get(name, "").splitlines(),
+            fromfile=f"a/{name}",
+            tofile=f"b/{name}",
+            lineterm="",
+        ):
+            if len(summary) + len(line) + 1 > MAX_RECHECK_DIFF_CHARS:
+                # Preserve the complete file list even when the first edit fills the budget.
+                header = (
+                    "Diff truncated. Inspect every listed file, including changes omitted below:\n"
+                    + "\n".join(names)
+                    + "\n"
+                )
+                if len(header) > MAX_RECHECK_DIFF_CHARS:
+                    return "File list truncated. Inspect all state updates in the running code."
+                return header + summary[: MAX_RECHECK_DIFF_CHARS - len(header)]
+            summary += line + "\n"
+    return (
+        summary
+        or "Changed-file summary unavailable. Inspect all state updates in the running code."
+    )
 
 
 def build_play_plan_prompt(seed: Seed) -> str:
