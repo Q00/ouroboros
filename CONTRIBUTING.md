@@ -41,7 +41,7 @@ Thank you for your interest in contributing to Ouroboros! This guide covers ever
 git clone https://github.com/Q00/ouroboros && cd ouroboros
 uv sync
 uv run ouroboros --version   # verify
-uv run pytest tests/unit/ -q # run tests
+uv run --group mcp-test pytest tests/unit/ -q # run tests
 ```
 
 > **`uv sync` is not the whole loop.** The checked-in `.mcp.json` points at the
@@ -92,13 +92,13 @@ git checkout -b docs/your-changes   # for documentation
 
 ```bash
 # Full unit test suite
-uv run pytest tests/unit/ -v
+uv run --group mcp-test pytest tests/unit/ -v
 
 # Specific module
 uv run pytest tests/unit/evaluation/ -v
 
 # With coverage
-uv run pytest tests/unit/ --cov=src/ouroboros --cov-report=term-missing
+uv run --group mcp-test pytest tests/unit/ --cov=src/ouroboros --cov-report=term-missing
 ```
 
 See [Testing Guide](./docs/contributing/testing-guide.md) for more details.
@@ -380,11 +380,11 @@ cp .env.example .env
 ### Running Tests
 
 ```bash
-# Unit tests (fast, no network)
-uv run pytest tests/unit/ -v
+# All unit tests
+uv run --group mcp-test pytest tests/unit/ -v
 
 # Integration tests (requires MCP server)
-uv run pytest tests/integration/ -v
+uv run --group mcp-test pytest tests/integration/ -v
 
 # E2E tests (full system)
 uv run pytest tests/e2e/ -v

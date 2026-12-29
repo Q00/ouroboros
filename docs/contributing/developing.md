@@ -239,7 +239,7 @@ See the [guard](../../tests/_checkout_worktree_guard.py) and
 ```bash
 uv run ruff format src/ tests/ && uv run ruff check src/ tests/ --fix
 uv run mypy src/ouroboros
-uv run pytest
+uv run --group mcp-test pytest
 ```
 
 Then read [Review Conventions](./review-conventions.md) — the reviewer is
