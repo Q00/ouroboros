@@ -1600,6 +1600,8 @@ def _run_result(cwd: str, run_session_id: object) -> dict[str, Any] | None:
             ["git", "-C", cwd, "worktree", "list", "--porcelain"],
             capture_output=True,
             text=True,
+            encoding="utf-8",  # as in workspace._git
+            errors="replace",
             timeout=10,
             check=False,
         ).stdout
@@ -1618,7 +1620,13 @@ def _run_result(cwd: str, run_session_id: object) -> dict[str, Any] | None:
     def git(*args: str) -> str:
         try:
             return subprocess.run(  # noqa: S603 - fixed git arguments
-                ["git", *args], capture_output=True, text=True, timeout=10, check=False
+                ["git", *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
             ).stdout
         except (OSError, subprocess.TimeoutExpired):
             return ""

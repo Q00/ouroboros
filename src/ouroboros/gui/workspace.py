@@ -53,6 +53,10 @@ def _git(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        # Git for Windows prints paths as UTF-8. Decoding them with the ANSI
+        # code page (cp949 on Korean Windows) garbles them or leaves stdout None.
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
