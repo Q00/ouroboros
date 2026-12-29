@@ -32,6 +32,8 @@ def _keep_ends(text: str, budget: int) -> str:
         return text
     marker = " … [truncated] … "
     keep = budget - len(marker)
+    if keep < 2:
+        return ""
     return text[: keep // 2] + marker + text[-(keep - keep // 2) :]
 
 
@@ -51,9 +53,19 @@ def _prior_history(state: InterviewState, budget: int) -> str:
         replies.append(reply)
     compact = "\n".join(replies)
     if len(compact) <= budget:
-        if state.initial_context and len(state.initial_context) + len(compact) < budget:
-            return state.initial_context + "\n" + compact
-        return compact
+        # Reserve space for the brief before restoring recent questions, so a
+        # short reply such as "No" can keep its meaning alongside the decision.
+        brief = state.initial_context or ""
+        remaining = budget - len(compact) - (1 if brief else 0)
+        reserved = min(len(brief), budget // 2)
+        for index in reversed(range(len(answered))):
+            turn = answered[index]
+            question = f"**Q{turn.round_number}:** {turn.question}\n"
+            if len(question) <= remaining - reserved:
+                replies[index] = question + replies[index]
+                remaining -= len(question)
+        opening = _keep_ends(brief, remaining)
+        return "\n".join([opening, *replies] if opening else replies)
     recent = replies[-1]
     if not latest_decision or latest_decision == recent:
         return _keep_ends(recent, budget)

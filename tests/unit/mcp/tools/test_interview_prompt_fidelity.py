@@ -25,6 +25,42 @@ def test_plugin_resume_before_first_answer_keeps_initial_request() -> None:
     assert "**A1:**" not in prompt
 
 
+@pytest.mark.parametrize(
+    ("question", "answer"),
+    [("Format?", "Markdown."), ("May we publish it publicly?", "No.")],
+)
+def test_resume_keeps_both_ends_of_brief_and_prior_question(question: str, answer: str) -> None:
+    brief = (
+        "Write the monthly report. " + "Include unit numbers. " * 8 + "Draft only. Do not publish."
+    )
+    state = InterviewState(interview_id="iv", initial_context=brief)
+    state.record_answer(question, answer)
+    state.record_answer("Audience?", "Staff.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q2:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    assert "Write the monthly report." in history and "Draft only. Do not publish." in history
+    assert "[truncated]" in history
+    assert f"**Q1:** {question}\n**A1:** {answer}" in history
+    assert "**Q2:** Audience?\n**A2:** Staff." in prompt
+
+
+def test_resume_tiny_remaining_budget_does_not_displace_source_or_answer() -> None:
+    state = InterviewState(interview_id="iv", initial_context="Original brief. " * 20)
+    answer = "Candidate. " * 15 + "Unconfirmed."
+    declare_provenance(
+        state.record_answer("Publish? " * 40, answer), {"answer_provenance": "assumption"}
+    )
+    state.record_answer("Audience?", "Staff.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q2:**", 1)[0].rstrip()
+    assert history == f"**A1:** [assumption] {answer}"
+
+
 def test_plugin_seed_without_rounds_keeps_request_when_gate_bypassed() -> None:
     state = InterviewState(interview_id="iv", initial_context="Outline only. No publication.")
     prompt = build_generate_seed_subagent(
