@@ -100,6 +100,11 @@ def batch_view(state: InterviewState, page_size: int | None = None) -> MCPToolRe
         lines.append(
             f"\n{number}. {presentation['question']} [question_id={item['question_id']}; {label}]"
         )
+        lines.append(
+            "  Multiple choices allowed. Separate labels with commas or use '-' for none."
+            if presentation["multi_select"]
+            else "  Single choice."
+        )
         lines.extend(
             f"  {chr(97 + i)}. {choice}" for i, choice in enumerate(presentation["choices"])
         )
