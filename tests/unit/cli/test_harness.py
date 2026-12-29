@@ -114,7 +114,8 @@ def _write_trace(
         for i, q in enumerate(questions or ["What is the goal?", "Which backend?"])
     ]
     (trace_dir / QUESTIONS_FILE).write_text(
-        "\n".join(json.dumps(r, sort_keys=True) for r in q_rows) + "\n"
+        "\n".join(json.dumps(r, sort_keys=True, ensure_ascii=False) for r in q_rows) + "\n",
+        encoding="utf-8",
     )
 
     # decisions.jsonl
@@ -268,6 +269,56 @@ def test_trace_grep_matches_with_file_line_prefix(tmp_path: Path) -> None:
     assert "backend" in result.output
 
 
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_trace_grep_preserves_unicode_in_json_strings(tmp_path: Path, separator: str) -> None:
+    questions = [f"alpha{separator}omega", "deadline"]
+    _write_trace(tmp_path, "auto_grep", questions=questions)
+
+    result = runner.invoke(
+        app,
+        [
+            "harness",
+            "trace",
+            "auto_grep",
+            "--grep",
+            "alpha.*omega|deadline",
+            "--traces-root",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    first, second = result.output.rstrip("\n").split("\n")
+    assert first.startswith(f"{QUESTIONS_FILE}:1: ")
+    assert questions[0] in first
+    assert second.startswith(f"{QUESTIONS_FILE}:2: ")
+    assert questions[1] in second
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_trace_grep_keeps_raw_physical_lines(tmp_path: Path, newline: bytes) -> None:
+    trace_dir = _write_trace(tmp_path, "auto_raw")
+    (trace_dir / QUESTIONS_FILE).write_bytes(newline.join([b"", b"bad row", b"  {}  "]))
+
+    result = runner.invoke(
+        app,
+        [
+            "harness",
+            "trace",
+            "auto_raw",
+            "--stream",
+            "questions",
+            "--grep",
+            ".*",
+            "--traces-root",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        f"{QUESTIONS_FILE}:1: \n{QUESTIONS_FILE}:2: bad row\n{QUESTIONS_FILE}:3:   {{}}  \n"
+    )
+
+
 def test_trace_grep_stream_filter_and_no_match(tmp_path: Path) -> None:
     traces_root = tmp_path / "traces"
     _write_trace(traces_root, "auto_grep2")
@@ -329,6 +380,21 @@ def test_trace_unknown_stream_errors(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # diff                                                                        #
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_diff_counts_objects_with_unicode_separators(tmp_path: Path, separator: str) -> None:
+    _write_trace(tmp_path, "auto_a", questions=[f"alpha{separator}omega", "deadline"])
+    _write_trace(tmp_path, "auto_b", questions=["alpha omega", "deadline"])
+
+    result = runner.invoke(
+        app,
+        ["harness", "diff", "auto_a", "auto_b", "--traces-root", str(tmp_path)],
+    )
+    assert result.exit_code == 0, result.output
+    disk = result.output.partition("## Stream line counts")[2]
+    rows = [line.split() for line in disk.split("\n") if line.lstrip().startswith("questions")]
+    assert rows == [["questions", "2", "2", "+0"]]
+
+
 def test_diff_two_runs(tmp_path: Path) -> None:
     traces_root = tmp_path / "traces"
     _write_trace(
