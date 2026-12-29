@@ -158,7 +158,8 @@ uv run --python 3.13 --no-sync pytest
 
 <p align="center">
   <strong>메인 스폰서</strong><br>
-  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a>
+  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a><br>
+  <a href="https://www.megacode.ai/">www.megacode.ai</a>
 </p>
 
 [기업 후원 및 현물 지원](https://ouroboros.page/#sponsorship)은 [partner@ourolabs.ai](mailto:partner@ourolabs.ai)로 문의해 주세요.

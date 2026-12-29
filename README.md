@@ -163,7 +163,8 @@ uv run --python 3.13 --no-sync pytest
 
 <p align="center">
   <strong>Main sponsor</strong><br>
-  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a>
+  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a><br>
+  <a href="https://www.megacode.ai/">www.megacode.ai</a>
 </p>
 
 For [company sponsorships and in-kind support](https://ouroboros.page/#sponsorship), contact [partner@ourolabs.ai](mailto:partner@ourolabs.ai).
