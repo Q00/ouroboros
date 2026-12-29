@@ -26,7 +26,6 @@
   <a href="https://pypi.org/project/ouroboros-ai/"><img src="https://img.shields.io/pypi/v/ouroboros-ai?color=blue" alt="PyPI"></a>
   <a href="https://github.com/Q00/ouroboros/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/Q00/ouroboros/test.yml?branch=main" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
-  <a href="https://github.com/sponsors/Q00"><img src="https://img.shields.io/github/sponsors/Q00?logo=githubsponsors&color=EA4AAA&label=sponsors" alt="GitHub Sponsors"></a>
 </p>
 
 <p align="center">
@@ -150,11 +149,7 @@ uv run --python 3.13 --no-sync pytest
   <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a>
 </p>
 
-Ouroboros 采用 MIT 许可证，完全开源开发。如果它为你减少了返工，欢迎赞助支持。赞助资金将用于项目维护、新运行时集成，以及赞助者专属深度内容。
-
-<p align="center">
-  <a href="https://github.com/sponsors/Q00"><img src="https://img.shields.io/badge/%E2%9D%A4%EF%B8%8E%20Sponsor%20on%20GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor Q00 on GitHub"></a>
-</p>
+如需了解[企业赞助和实物支持](https://ouroboros.page/#sponsorship)，请联系 [partner@ourolabs.ai](mailto:partner@ourolabs.ai)。
 
 ## 活跃度
 
