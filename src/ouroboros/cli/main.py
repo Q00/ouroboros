@@ -15,11 +15,12 @@ Plugin dispatch (v0.10+):
 
 Lazy registration:
     Top-level commands are declared in ``_COMMANDS`` and their modules are
-    imported only when Click looks the command up, so ``ouroboros --version``
+    imported only when Click runs the command, so ``ouroboros --version``
     or ``ouroboros job wait`` no longer imports every command module. Each
     command is converted exactly as ``app.add_typer`` / ``app.command``
     registration converted it, and ``--help``, completion, and dispatch see the
-    same commands in the same order.
+    same commands in the same order. Root ``--help`` and TAB completion only
+    list commands, so they print the table's own summaries and import nothing.
 """
 
 from collections.abc import Iterator, Mapping, MutableMapping
@@ -27,7 +28,9 @@ import importlib
 from typing import Annotated, Any, NamedTuple
 
 import click
+from click.shell_completion import CompletionItem
 import typer
+import typer.core
 import typer.main
 
 from ouroboros import __version__, telemetry
@@ -42,11 +45,16 @@ import ouroboros.config.loader  # noqa: F401
 
 
 class _Group(NamedTuple):
-    """A Typer sub-app, registered as ``app.add_typer(<module>.<attribute>, name=name)``."""
+    """A Typer sub-app, registered as ``app.add_typer(<module>.<attribute>, name=name)``.
+
+    ``summary`` repeats the first line of the sub-app's own help, so the root
+    ``--help`` and TAB completion can list the command without importing it.
+    """
 
     name: str
     module: str
     attribute: str = "app"
+    summary: str = ""
 
 
 class _Command(NamedTuple):
@@ -77,43 +85,111 @@ _COMMANDS: tuple[_Group | _Command, ...] = (
             "  ouroboros job result JOB_ID"
         ),
     ),
-    _Group("init", f"{_COMMANDS_PACKAGE}.init"),
-    _Group("interview", f"{_COMMANDS_PACKAGE}.init"),
+    _Group(
+        "init",
+        f"{_COMMANDS_PACKAGE}.init",
+        summary="Start interactive interview to refine requirements.",
+    ),
+    _Group(
+        "interview",
+        f"{_COMMANDS_PACKAGE}.init",
+        summary="Start interactive interview to refine requirements.",
+    ),
     _Command(
         "seed",
         f"{_COMMANDS_PACKAGE}.seed",
         "seed_command",
         help="Generate a Seed YAML specification from an interview.",
     ),
-    _Group("run", f"{_COMMANDS_PACKAGE}.run"),
-    _Group("job", f"{_COMMANDS_PACKAGE}.job"),
-    _Group("artifacts", f"{_COMMANDS_PACKAGE}.artifacts"),
-    _Group("harness", f"{_COMMANDS_PACKAGE}.harness"),
-    _Group("config", f"{_COMMANDS_PACKAGE}.config"),
-    _Group("status", f"{_COMMANDS_PACKAGE}.status"),
-    _Group("cancel", f"{_COMMANDS_PACKAGE}.cancel"),
-    _Group("cleanup", f"{_COMMANDS_PACKAGE}.cleanup"),
-    _Group("codex", f"{_COMMANDS_PACKAGE}.codex"),
-    _Group("doctor", f"{_COMMANDS_PACKAGE}.doctor"),
-    _Group("mcp", f"{_COMMANDS_PACKAGE}.mcp"),
-    _Group("setup", f"{_COMMANDS_PACKAGE}.setup"),
-    _Group("detect", f"{_COMMANDS_PACKAGE}.detect"),
-    _Group("tui", f"{_COMMANDS_PACKAGE}.tui"),
-    _Group("gui", f"{_COMMANDS_PACKAGE}.gui"),
-    _Group("service", f"{_COMMANDS_PACKAGE}.service"),
-    _Group("pm", f"{_COMMANDS_PACKAGE}.pm"),
+    _Group("run", f"{_COMMANDS_PACKAGE}.run", summary="Execute Ouroboros workflows."),
+    _Group("job", f"{_COMMANDS_PACKAGE}.job", summary="Inspect background Ouroboros jobs."),
+    _Group(
+        "artifacts",
+        f"{_COMMANDS_PACKAGE}.artifacts",
+        summary="Fetch, replay, and conservatively prune Disposable Memory artifacts.",
+    ),
+    _Group(
+        "harness",
+        f"{_COMMANDS_PACKAGE}.harness",
+        summary="Inspect A2 interview traces (list/show/trace/diff/frontier).",
+    ),
+    _Group("config", f"{_COMMANDS_PACKAGE}.config", summary="Manage Ouroboros configuration."),
+    _Group("status", f"{_COMMANDS_PACKAGE}.status", summary="Check Ouroboros system status."),
+    _Group("cancel", f"{_COMMANDS_PACKAGE}.cancel", summary="Cancel stuck or orphaned executions."),
+    _Group(
+        "cleanup",
+        f"{_COMMANDS_PACKAGE}.cleanup",
+        summary="Prune leftover auto-session worktrees, branches, locks, and state files.",
+    ),
+    _Group(
+        "codex",
+        f"{_COMMANDS_PACKAGE}.codex",
+        summary="Manage Ouroboros Codex CLI integration artifacts.",
+    ),
+    _Group(
+        "doctor",
+        f"{_COMMANDS_PACKAGE}.doctor",
+        summary="Run read-only diagnostics for Ouroboros installations.",
+    ),
+    _Group(
+        "mcp", f"{_COMMANDS_PACKAGE}.mcp", summary="MCP (Model Context Protocol) server commands."
+    ),
+    _Group("setup", f"{_COMMANDS_PACKAGE}.setup", summary="Set up Ouroboros for your environment."),
+    _Group(
+        "detect",
+        f"{_COMMANDS_PACKAGE}.detect",
+        summary="Generate .ouroboros/mechanical.toml via one AI call.",
+    ),
+    _Group(
+        "tui",
+        f"{_COMMANDS_PACKAGE}.tui",
+        summary="Interactive TUI monitor for Ouroboros workflows.",
+    ),
+    _Group(
+        "gui",
+        f"{_COMMANDS_PACKAGE}.gui",
+        summary="Open the Ouroboros console in your browser (connect tools, settings, runs, chat).",
+    ),
+    _Group(
+        "service",
+        f"{_COMMANDS_PACKAGE}.service",
+        summary="Run the Ouroboros console (and its shared MCP server) in the background at login.",
+    ),
+    _Group(
+        "pm",
+        f"{_COMMANDS_PACKAGE}.pm",
+        summary="Generate a Product Requirements Document through guided interview.",
+    ),
     _Command(
         "qa",
         f"{_COMMANDS_PACKAGE}.qa",
         "qa_command",
         help="General-purpose QA verdict for any artifact.",
     ),
-    _Group("plugin", f"{_COMMANDS_PACKAGE}.plugin"),
-    _Group("resume", f"{_COMMANDS_PACKAGE}.resume"),
-    _Group("uninstall", f"{_COMMANDS_PACKAGE}.uninstall"),
-    _Group("update", f"{_COMMANDS_PACKAGE}.update"),
-    _Group("workflow-ir", f"{_COMMANDS_PACKAGE}.workflow_ir"),
-    _Group("zcode", f"{_COMMANDS_PACKAGE}.zcode"),
+    _Group("plugin", f"{_COMMANDS_PACKAGE}.plugin", summary="Manage UserLevel plugins (#725)."),
+    _Group(
+        "resume",
+        f"{_COMMANDS_PACKAGE}.resume",
+        summary="List in-flight sessions and re-attach after MCP disconnect.",
+    ),
+    _Group(
+        "uninstall",
+        f"{_COMMANDS_PACKAGE}.uninstall",
+        summary="Cleanly remove Ouroboros from your system.",
+    ),
+    _Group(
+        "update", f"{_COMMANDS_PACKAGE}.update", summary="Update Ouroboros to the latest version."
+    ),
+    _Group(
+        "workflow-ir",
+        f"{_COMMANDS_PACKAGE}.workflow_ir",
+        summary="Inspect read-only Workflow IR projections.",
+    ),
+    _Group(
+        "zcode",
+        f"{_COMMANDS_PACKAGE}.zcode",
+        summary="Convenience commands that use Zcode automatically.",
+    ),
     _Command("dispatch", f"{_COMMANDS_PACKAGE}.dispatch", "dispatch_command", hidden=True),
     # Top-level convenience alias, defined below.
     _Command("monitor", __name__, "monitor", hidden=True),
@@ -128,6 +204,16 @@ _APP_SETTINGS: dict[str, Any] = {
     "no_args_is_help": True,
     "rich_markup_mode": "rich",
 }
+
+
+def _listing_entry(registration: _Group | _Command) -> click.Command:
+    """What root ``--help`` and completion print for a command, without importing it.
+
+    Hidden commands carry no text because neither surface shows them.
+    """
+    text = registration.summary if isinstance(registration, _Group) else registration.help
+    hidden = isinstance(registration, _Command) and registration.hidden
+    return typer.core.TyperCommand(registration.name, help=text, hidden=hidden)
 
 
 def _convert(registration: _Group | _Command) -> click.Command:
@@ -166,6 +252,11 @@ class _LazyCommands(MutableMapping[str, click.Command]):
             entry = self._entries[name] = _convert(entry)
         return entry
 
+    def listed(self, name: str) -> click.Command | None:
+        """The command's name and summary for a listing; never imports its module."""
+        entry = self._entries.get(name)
+        return _listing_entry(entry) if isinstance(entry, _Group | _Command) else entry
+
     def __setitem__(self, name: str, command: click.Command) -> None:
         self._entries[name] = command
 
@@ -203,9 +294,31 @@ class _PluginAwareGroup(UnicodeSafeTyperGroup):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.commands = _LazyCommands(self.commands)
+        self._lazy_commands = _LazyCommands(self.commands)
+        self.commands = self._lazy_commands
+        self._listing = False
+
+    def list_commands(self, ctx: click.Context) -> list[str]:  # noqa: ARG002
+        # Typer reads ``commands.items()`` here, which would import every module.
+        return list(self.commands)
+
+    def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        self._listing = True
+        try:
+            super().format_help(ctx, formatter)
+        finally:
+            self._listing = False
+
+    def shell_complete(self, ctx: click.Context, incomplete: str) -> list[CompletionItem]:
+        self._listing = True
+        try:
+            return super().shell_complete(ctx, incomplete)
+        finally:
+            self._listing = False
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        if self._listing and (listed := self._lazy_commands.listed(cmd_name)) is not None:
+            return listed
         cmd = super().get_command(ctx, cmd_name)
         if cmd is not None:
             return cmd

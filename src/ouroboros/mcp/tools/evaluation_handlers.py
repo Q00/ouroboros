@@ -1103,6 +1103,7 @@ class EvaluateHandler:
                 MCPToolError(
                     f"Evaluation failed: {rendered}",
                     tool_name="ouroboros_evaluate",
+                    failure_meta=_failure_reason_details(err),
                 )
             )
 
@@ -1156,6 +1157,7 @@ class EvaluateHandler:
                     MCPToolError(
                         f"Evaluation failed during multi-AC run: {entry}",
                         tool_name="ouroboros_evaluate",
+                        failure_meta=_failure_reason_details(entry),
                     )
                 )
             if entry.is_err:  # type: ignore[union-attr]
@@ -1176,6 +1178,7 @@ class EvaluateHandler:
                     MCPToolError(
                         f"Evaluation failed: {rendered}",
                         tool_name="ouroboros_evaluate",
+                        failure_meta=_failure_reason_details(err),
                     )
                 )
 

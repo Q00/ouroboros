@@ -447,3 +447,109 @@ def test_encoded_package_init_keeps_ordinary_child_tests_discoverable(
         "-s",
         "tests",
     )
+
+
+def test_space_path_src_layout_and_unimportable_nested_tests(tmp_path: Path) -> None:
+    """Never propose a command that silently omits a nested test directory."""
+    project = tmp_path / "Users" / "Example User" / "project with spaces"
+    (project / "src" / "example").mkdir(parents=True)
+    _write_unittest(project / "tests" / "test_top.py", fail=True)
+    _write_unittest(project / "tests" / "nested" / "test_nested.py")
+
+    # Demonstrate the stdlib omission: it executes the failing top-level test
+    # but does not report the nested one.
+    run = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode != 0
+    assert "test_top" in run.stderr
+    assert "test_nested" not in run.stderr
+    assert unittest_discovery.manifest_free_unittest_proposal(project) is None
+
+    # Once the nested directory is importable, both tests run and the failure
+    # propagates through the mechanical verifier.
+    (project / "tests" / "nested" / "__init__.py").write_text("")
+    assert _run(ensure_mechanical_toml(project, None)) is True
+    config = build_mechanical_config(project)
+    result = _run(MechanicalVerifier(config).verify("spaces", checks=[CheckType.TEST]))
+    assert result.is_ok
+    assert result.value[0].disposition is MechanicalDisposition.EXECUTED_FAIL
+    run = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode != 0
+    assert "test_top" in run.stderr and "test_nested" in run.stderr
+
+
+def test_passing_top_level_cannot_hide_failing_nonpackage_in_space_path(tmp_path: Path) -> None:
+    project = tmp_path / "project with spaces"
+    _write_unittest(project / "tests" / "test_top.py")
+    _write_unittest(project / "tests" / "nested directory" / "test_nested.py", fail=True)
+    run = subprocess.run(
+        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0
+    assert "test_top" in run.stderr and "test_nested" not in run.stderr
+    assert unittest_discovery.manifest_free_unittest_proposal(project) is None
+    assert _run(ensure_mechanical_toml(project, None)) is False
+    assert not has_mechanical_toml(project)
+
+
+@pytest.mark.parametrize("budget", ["entries", "depth"])
+def test_nonpackage_walk_consumes_budget_even_without_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    _write_unittest(tmp_path / "tests" / "test_top.py")
+    nested = tmp_path / "tests" / "nonpackage" / "deeper"
+    nested.mkdir(parents=True)
+    (nested / "notes.txt").write_text("no tests", encoding="utf-8")
+    assert unittest_discovery.manifest_free_unittest_proposal(tmp_path) is not None
+    if budget == "entries":
+        # top test, nonpackage, deeper, and notes are four entries.
+        monkeypatch.setattr(unittest_discovery, "_MAX_UNITTEST_DISCOVERY_ENTRIES", 3)
+    else:
+        monkeypatch.setattr(unittest_discovery, "_MAX_UNITTEST_DISCOVERY_DEPTH", 1)
+    assert unittest_discovery.manifest_free_unittest_proposal(tmp_path) is None
+    assert _run(ensure_mechanical_toml(tmp_path, None)) is False
+
+
+@pytest.mark.parametrize("package_hook", [False, True])
+def test_custom_loader_scope_does_not_block_separate_test(
+    tmp_path: Path, package_hook: bool
+) -> None:
+    _write_unittest(tmp_path / "tests" / "test_visible.py")
+    directory = tmp_path / "tests" / "custom" if package_hook else tmp_path / "tests"
+    hidden = directory / ("nested/test_hidden.py" if package_hook else "test_hidden.py")
+    _write_unittest(hidden, fail=True)
+    hook = (
+        "import unittest\n"
+        "def load_tests(loader, tests, pattern):\n"
+        "    return unittest.TestSuite()\n"
+    )
+    hook_file = directory / "__init__.py" if package_hook else hidden
+    if package_hook:
+        hook_file.write_text(hook, encoding="utf-8")
+    else:
+        hook_file.write_text(hook_file.read_text(encoding="utf-8") + hook, encoding="utf-8")
+    assert unittest_discovery.manifest_free_unittest_proposal(tmp_path) is not None
+    run = subprocess.run(
+        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0
+    assert "Ran 1 test" in run.stderr and "test_hidden" not in run.stderr

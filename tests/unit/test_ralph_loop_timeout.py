@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from ouroboros.core.types import Result
+from ouroboros.evolution.loop_support import cancellation_message
 from ouroboros.mcp.tools.ralph_handlers import RalphHandler
 from ouroboros.mcp.types import ContentType, MCPContentItem, MCPToolResult
 from ouroboros.ralph_loop import RalphLoopConfig, RalphLoopRunner
@@ -342,3 +343,54 @@ async def test_iteration_timeout_after_successful_iteration_replaces_terminal_re
     assert tool_result.meta["status"] == "failed"
     assert tool_result.meta["stop_reason"] == "iteration_timeout"
     assert "iter1-output" not in tool_result.text_content
+
+
+@dataclass
+class _RecordingEvolveHandler:
+    """Runs the generation in a child task, as the real watchdog does."""
+
+    messages: list[str] = field(default_factory=list)
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def handle(self, arguments: dict[str, Any]):
+        async def generation() -> None:
+            self.started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                self.messages.append(cancellation_message())
+                raise
+
+        await asyncio.create_task(generation())
+
+
+@pytest.mark.asyncio
+async def test_generation_cancelled_by_the_iteration_limit_names_that_limit() -> None:
+    evolve = _RecordingEvolveHandler()
+
+    result = await RalphLoopRunner(evolve).run(
+        RalphLoopConfig(lineage_id="lin_cause", per_iteration_timeout_seconds=0.05)
+    )
+
+    assert result.stop_reason == "iteration_timeout"
+    assert evolve.messages == [
+        "Generation cancelled (Ralph iteration 1 exceeded its 0s time limit)"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generation_cancelled_from_outside_keeps_the_disconnect_message() -> None:
+    evolve = _RecordingEvolveHandler()
+    run = asyncio.create_task(
+        RalphLoopRunner(evolve).run(
+            RalphLoopConfig(lineage_id="lin_outside", per_iteration_timeout_seconds=60)
+        )
+    )
+    await asyncio.wait_for(evolve.started.wait(), timeout=5)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    assert evolve.messages == [
+        "Generation cancelled (MCP transport disconnect or task cancellation)"
+    ]
