@@ -543,6 +543,12 @@ def _determine_loop_action(verdict: QAVerdict, pass_threshold: float) -> str:
     return "escalate"
 
 
+def _format_qa_number(value: float) -> str:
+    """Keep two decimals unless rounding would change the value used for the verdict."""
+    rounded = f"{value:.2f}"
+    return rounded if float(rounded) == value else str(value)
+
+
 def _format_verdict_text(
     verdict: QAVerdict,
     pass_threshold: float,
@@ -556,9 +562,9 @@ def _format_verdict_text(
         f"QA Verdict [Iteration {iteration}]",
         "=" * 60,
         f"Session: {qa_session_id}",
-        f"Score: {verdict.score:.2f} / 1.00 [{status_label}]",
+        f"Score: {_format_qa_number(verdict.score)} / 1.00 [{status_label}]",
         f"Verdict: {verdict.verdict}",
-        f"Threshold: {pass_threshold:.2f}",
+        f"Threshold: {_format_qa_number(pass_threshold)}",
         "",
     ]
 
