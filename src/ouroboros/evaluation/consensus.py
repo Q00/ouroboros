@@ -95,10 +95,6 @@ def _has_multi_model_credentials() -> bool:
     return bool(key and not key.startswith("YOUR_"))
 
 
-# Dropping an ambiguous vote could turn a dissent into an approval by
-# shrinking the denominator. Fail the review as for invalid confidence.
-_FATAL_VOTE_FIELDS = ("confidence", "duplicate_key")
-
 # JSON schema for consensus vote output
 VOTE_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -450,10 +446,8 @@ class ConsensusEvaluator:
                 errors.append(f"{model}: {result}")
                 continue
             if result.is_err:
-                if (
-                    isinstance(result.error, ValidationError)
-                    and result.error.field in _FATAL_VOTE_FIELDS
-                ):
+                # Dropping an invalid vote as a provider outage could turn dissent into approval.
+                if isinstance(result.error, ValidationError):
                     return Result.err(result.error)
                 errors.append(f"{model}: {result.error.message}")
                 continue
@@ -512,10 +506,8 @@ class ConsensusEvaluator:
                 errors.append(f"{label}: {result}")
                 continue
             if result.is_err:
-                if (
-                    isinstance(result.error, ValidationError)
-                    and result.error.field in _FATAL_VOTE_FIELDS
-                ):
+                # Dropping an invalid vote as a provider outage could turn dissent into approval.
+                if isinstance(result.error, ValidationError):
                     return Result.err(result.error)
                 errors.append(f"{label}: {result.error.message}")
                 continue
