@@ -846,14 +846,14 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/providers/codex_cli_adapter.py",
         "CodexCliLLMAdapter._codex_version",
         "subprocess.run",
-        736,
+        744,
         21,
     ): "implicit inherit; `<codex> --version` diagnostic.",
     (
         "src/ouroboros/providers/codex_cli_adapter.py",
         "CodexCliLLMAdapter._complete_once",
         "asyncio.create_subprocess_exec",
-        1066,
+        1074,
         28,
     ): "Reviewed polymorphic dispatch: GooseCliLLMAdapter._build_env_for_instance when present, otherwise backend _build_child_env; no untrusted helper-name selection.",
     (

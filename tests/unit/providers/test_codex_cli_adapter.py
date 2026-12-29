@@ -1645,6 +1645,76 @@ class TestCodexCliLLMAdapter:
         assert context["openai_api_key_present"] is False
         assert "CODEX_HOME/auth.json" in result.error.details["remediation"]
 
+    @pytest.mark.skipif(os.name != "nt", reason="Windows resolves the home from USERPROFILE")
+    def test_codex_auth_failure_finds_files_under_userprofile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.delenv("HOME", raising=False)
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        codex_dir = tmp_path / ".codex"
+        codex_dir.mkdir()
+        (codex_dir / "auth.json").touch()
+        (codex_dir / "config.toml").touch()
+
+        details = CodexCliLLMAdapter._codex_failure_details(
+            returncode=1,
+            session_id=None,
+            stderr="",
+            stdout_errors=[],
+            message="401 Unauthorized from https://api.openai.com/v1/responses",
+        )
+
+        assert details["failure_category"] == "codex_auth"
+        context = details["codex_auth_context"]
+        assert context["codex_auth_json_exists"] is True
+        assert context["codex_config_toml_exists"] is True
+        assert context["home"] == context["codex_home"] == ""
+        assert tmp_path.name not in str(details)
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows home resolution")
+    @pytest.mark.parametrize("profile", [None, ""])
+    def test_codex_auth_context_does_not_probe_cwd_without_a_windows_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str | None
+    ) -> None:
+        for key in ("CODEX_HOME", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+            monkeypatch.delenv(key, raising=False)
+        if profile is not None:
+            monkeypatch.setenv("USERPROFILE", profile)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".codex").mkdir()
+        (tmp_path / ".codex" / "auth.json").touch()
+
+        context = CodexCliLLMAdapter._codex_auth_context()
+
+        assert context["codex_auth_json_exists"] is False
+        assert context["codex_config_toml_exists"] is False
+
+    def test_codex_auth_context_respects_explicit_home_over_userprofile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        home = tmp_path / "explicit"
+        monkeypatch.setenv("HOME", str(home))
+        (tmp_path / ".codex").mkdir()
+        (tmp_path / ".codex" / "auth.json").touch()
+        (home / ".codex").mkdir(parents=True)
+        (home / ".codex" / "config.toml").touch()
+
+        context = CodexCliLLMAdapter._codex_auth_context()
+
+        assert context["home"] == str(home)
+        assert context["codex_auth_json_exists"] is False
+        assert context["codex_config_toml_exists"] is True
+
+    def test_codex_auth_context_handles_an_inaccessible_file(self) -> None:
+        with patch.object(Path, "exists", side_effect=[PermissionError, True]):
+            context = CodexCliLLMAdapter._codex_auth_context()
+
+        assert context["codex_auth_json_exists"] is False
+        assert context["codex_config_toml_exists"] is True
+
     def test_codex_failure_details_does_not_classify_endpoint_only_errors_as_auth(
         self,
     ) -> None:
