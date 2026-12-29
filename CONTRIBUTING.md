@@ -532,34 +532,15 @@ Closes #42"
 
 ## Project Structure
 
-```
-src/ouroboros/
-  core/          # Foundation: Result type, Seed, errors, context
-  bigbang/       # Phase 0: Interview and seed generation
-  routing/       # Phase 1: PAL Router (model tier selection)
-  execution/     # Phase 2: Double Diamond execution
-  resilience/    # Phase 3: Stagnation detection, lateral thinking
-  evaluation/    # Phase 4: Three-stage evaluation pipeline
-  secondary/     # Phase 5: TODO registry
-  orchestrator/  # Runtime abstraction and orchestration
-  providers/     # LLM provider adapters (LiteLLM)
-  persistence/   # Event sourcing, checkpoints
-  tui/           # Terminal UI (Textual)
-  cli/           # CLI commands (Typer)
-  mcp/           # Model Context Protocol server/client
-  config/        # Configuration management
+Use the [Module Responsibility Map](./docs/contributing/architecture-overview.md#module-responsibility-map)
+to find the package in [`src/ouroboros/`](./src/ouroboros/) that owns the behavior you want to change.
 
-tests/
-  unit/          # Fast, isolated tests (no network, no DB)
-  integration/   # Tests with real dependencies
-  e2e/           # End-to-end CLI tests
-  fixtures/      # Shared test data
-
-.claude-plugin/  # Plugin definitions (skills, agents, hooks)
-  agents/        # Custom agent prompts
-  skills/        # Plugin skill definitions
-  hooks/         # Plugin hooks
-```
+- Tests are grouped into [unit](./tests/unit/), [integration](./tests/integration/),
+  and [end-to-end](./tests/e2e/) suites, with [shared fixtures](./tests/fixtures/).
+- Claude plugin manifests live in [`.claude-plugin/`](./.claude-plugin/).
+  See [`skills/`](./skills/) for skill definitions and [`hooks/hooks.json`](./hooks/hooks.json)
+  for the hook configuration.
+- Bundled agent prompts live in [`src/ouroboros/agents/`](./src/ouroboros/agents/).
 
 ---
 
