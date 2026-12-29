@@ -95,6 +95,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 import contextlib
 import difflib
+import hashlib
 import inspect
 import json
 import os
@@ -294,12 +295,12 @@ def build_recheck_prompt(seed: Seed, changed: str = "") -> str:
     )
 
 
-def _source_snapshot(root: Path) -> dict[str, str]:
+def _source_snapshot(root: Path) -> dict[str, str | bytes]:
     """Capture readable app files so a recheck can focus on the worker's edits."""
     if not root.is_dir():
         return {}
     ignored = {".git", ".ouroboros", ".venv", "node_modules"}
-    files: dict[str, str] = {}
+    files: dict[str, str | bytes] = {}
     for path in root.rglob("*"):
         if not path.is_file() or path.is_symlink():
             continue
@@ -307,41 +308,59 @@ def _source_snapshot(root: Path) -> dict[str, str]:
         if ignored.intersection(relative.parts):
             continue
         try:
-            data = path.read_bytes()
-            if len(data) > 512 * 1024:
-                continue
-            files[relative.as_posix()] = data.decode("utf-8")
+            name = relative.as_posix()
+            with path.open("rb") as source:
+                data = source.read(512 * 1024 + 1)
+            if len(data) <= 512 * 1024:
+                files[name] = data.decode("utf-8")
+            else:
+                # Track large UTF-8 edits without retaining their contents in the snapshot.
+                digest = hashlib.sha256()
+                with path.open(encoding="utf-8", newline="") as text:
+                    while block := text.read(64 * 1024):
+                        digest.update(block.encode("utf-8"))
+                files[name] = digest.digest()
         except (OSError, UnicodeDecodeError):
             continue
     return files
 
 
-def _changed_source_summary(before: dict[str, str], root: Path) -> str:
+def _changed_source_summary(before: Mapping[str, str | bytes], root: Path) -> str:
     """Render bounded unified diffs for files changed since the worker began."""
     after = _source_snapshot(root)
     names = [
         name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
     ]
     summary = ""
+
+    def partial_summary() -> str:
+        header = (
+            "Diff incomplete. Inspect every listed file, including changes omitted below:\n"
+            + "\n".join(names)
+            + "\n"
+        )
+        if len(header) > MAX_RECHECK_DIFF_CHARS:
+            return "File list truncated. Inspect all state updates in the running code."
+        return header + summary[: MAX_RECHECK_DIFF_CHARS - len(header)]
+
+    omitted = False
     for name in names:
+        old, new = before.get(name, ""), after.get(name, "")
+        if isinstance(old, bytes) or isinstance(new, bytes):
+            omitted = True
+            continue
         for line in difflib.unified_diff(
-            before.get(name, "").splitlines(),
-            after.get(name, "").splitlines(),
+            old.splitlines(),
+            new.splitlines(),
             fromfile=f"a/{name}",
             tofile=f"b/{name}",
             lineterm="",
         ):
             if len(summary) + len(line) + 1 > MAX_RECHECK_DIFF_CHARS:
-                # Preserve the complete file list even when the first edit fills the budget.
-                header = (
-                    "Diff truncated. Inspect every listed file, including changes omitted below:\n"
-                    + "\n".join(names)
-                    + "\n"
-                )
-                if len(header) > MAX_RECHECK_DIFF_CHARS:
-                    return "File list truncated. Inspect all state updates in the running code."
-                return header + summary[: MAX_RECHECK_DIFF_CHARS - len(header)]
+                return partial_summary()
             summary += line + "\n"
+    if omitted:
+        return partial_summary()
     return (
         summary
         or "Changed-file summary unavailable. Inspect all state updates in the running code."

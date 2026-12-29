@@ -247,6 +247,41 @@ async def test_recheck_covers_late_worker_edits_when_diff_is_bounded(tmp_path, l
         assert "Inspect every listed file" in summary
 
 
+@pytest.mark.asyncio
+async def test_recheck_names_large_worker_edits_alongside_small_changes(tmp_path) -> None:
+    prefix = "//" + "x" * (600 * 1024) + "\n"
+    (tmp_path / "bundle.js").write_text(prefix + "list.hidden = !hasItems")
+    (tmp_path / "untouched.js").write_text(prefix)
+    edit = _rewrites(tmp_path, bundle__js=prefix + "list.hidden = hasItems ", a__css="body {}")
+    factory = _Factory(["- app: broken list", "done", "NONE"], actions={1: edit})
+
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    summary = prompt.split("Changed code to inspect:\n", 1)[1].split("\nReply with", 1)[0]
+    assert "bundle.js" in summary
+    assert "Inspect every listed file" in summary
+    assert "+body {}" in summary
+    assert "untouched.js" not in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+@pytest.mark.parametrize("old_size,new_size", [(0, 524289), (524289, 0), (524288, 524289)])
+def test_large_source_add_delete_and_threshold_crossing(tmp_path, old_size, new_size) -> None:
+    source = tmp_path / "large.js"
+    if old_size:
+        source.write_bytes(b"x" * old_size)
+    before = completion_pass._source_snapshot(tmp_path)
+    if new_size:
+        source.write_bytes(b"x" * new_size)
+    else:
+        source.unlink()
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+    assert "large.js" in summary
+    assert "Inspect every listed file" in summary
+    assert "xxx" not in summary
+
+
 def test_oversized_changed_file_list_requests_full_review(tmp_path) -> None:
     before = {f"deleted-{i:04}.js": "a" for i in range(1000)}
     summary = completion_pass._changed_source_summary(before, tmp_path)
