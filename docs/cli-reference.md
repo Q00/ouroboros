@@ -1058,7 +1058,9 @@ Safety rules:
   an unreadable record is not evidence that the workspace is idle.
 - Dirty worktrees are never removed, even with `--force`.
 - Branches are only deleted via safe `git branch -d` (fully merged); unmerged branches always survive.
-- Without `--force`, only worktrees whose branch is fully merged are removed.
+- Without `--force`, cleanup requires the expected `ooo/*` branch to be checked
+  out and fully merged. It keeps worktrees on another branch or a detached
+  HEAD, even when the original task branch is merged.
 - State files are pruned only when the session is terminal and its worktree is gone (default: `complete` only).
 - `--dry-run` also lists state files that would become eligible when the same
   cleanup removes their worktrees. A worktree kept for the same session ID in
