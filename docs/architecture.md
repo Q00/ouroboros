@@ -361,16 +361,26 @@ criteria. So after a run of such a Seed completes, and before evaluation,
    version it becomes the best so far. The best is written back at the end;
    files made after it stay, and a write that fails part-way is undone.
 
-Each play is bounded (180 s, then the browser is killed); each session has a
-hang guard and one retry after a provider error. A delegated run's parent
-bounds both sessions as it bounded the run. The pass is best effort and never
-changes the run verdict: a Seed without expected experience, a run that did not
-complete, a backend that dispatches through a host plugin, or a failed session
-leaves the product as the run left it. It adds a `completion_pass` record to
-the run result and an `execution.completion_pass.updated` event each time a
-stage starts, a retry included, then `done`
-([events](./events.md#executioncompletion_passupdated)). The module docstrings
-are the contract.
+**Limits and skip conditions**
+
+The research timeout is the smaller of the interview budget and
+`OUROBOROS_AUTO_EXPECTATIONS_TIMEOUT` (default 180 s). Set the variable to
+`0` to disable research. An interview backend that delegates to a host plugin
+also skips research. See [research outcomes](./events.md#autoexpectationsresearched)
+for the events to expect.
+
+The completion pass requires a completed run, a Seed with expected experience
+and a runtime that can run the sessions without host plugin dispatch. A
+delegating parent limits both sessions to its tools. If the worker has no
+writing tool, the pass is skipped.
+
+Each play has a 180 s limit, after which the host stops the browser. Each
+session has a hang guard and one retry after a provider error. The pass
+leaves the run verdict unchanged, even if the review fails. When it runs,
+it adds a `completion_pass` record to the run result and announces each
+stage, including retries and the final `done`, with an
+[`execution.completion_pass.updated` event](./events.md#executioncompletion_passupdated).
+The module docstrings are the contract.
 
 ### Phase 3: Resilience
 
