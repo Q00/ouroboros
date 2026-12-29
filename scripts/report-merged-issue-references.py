@@ -27,6 +27,7 @@ ISSUES = """query($cursor: String) {
 REFERENCES = """query($number: Int!, $cursor: String) {
   repository(owner: "Q00", name: "ouroboros") {
     issue(number: $number) {
+      number repository { nameWithOwner }
       state
       timelineItems(first: 100, after: $cursor, itemTypes: [CROSS_REFERENCED_EVENT]) {
         nodes { ... on CrossReferencedEvent {
@@ -119,6 +120,19 @@ def audit(read: Callable[[str, dict[str, Any]], dict[str, Any]] = graphql) -> li
                 current = read(REFERENCES, {"number": number, "cursor": cursor})["repository"][
                     "issue"
                 ]
+                # A transfer can leave an open issue at a different repository or number.
+                if not isinstance(current, dict):
+                    raise AuditError("Issue or timeline unavailable")
+                current_number = current.get("number")
+                repository = current.get("repository")
+                if (
+                    type(current_number) is not int
+                    or current_number != number
+                    or not isinstance(repository, dict)
+                    or not isinstance(repository.get("nameWithOwner"), str)
+                    or repository["nameWithOwner"].casefold() != REPO.casefold()
+                ):
+                    raise AuditError(f"Issue #{number} identity changed or unavailable; retry")
                 if current["state"] != "OPEN":
                     raise AuditError("An issue changed state during the audit; retry")
                 return current["timelineItems"]
