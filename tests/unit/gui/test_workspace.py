@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -56,6 +58,28 @@ def test_states_are_read_without_changing_the_folder(tmp_path: Path) -> None:
     _git(folder, "add", "a.txt")
     _commit(folder)
     assert workspace.git_state(str(folder)).kind == "ready"
+
+
+@pytest.mark.parametrize("name", ["문서", "한글"])
+def test_git_state_under_a_korean_path_with_a_cp949_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    folder = _folder(tmp_path, name)
+    _git(folder, "init", "-q")
+    # Exercise real Git pipes with the Korean Windows default even on UTF-8 hosts.
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp949")
+
+    assert workspace.git_state(str(folder)).kind == "no_commits"
+    assert workspace.prepare_git(str(folder)) == "committed"
+    assert workspace.git_state(str(folder)).kind == "ready"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires byte-oriented filenames")
+def test_git_state_preserves_non_utf8_root_bytes(tmp_path: Path) -> None:
+    folder = _folder(tmp_path, os.fsdecode(b"repo-\xff"))
+    _git(folder, "init", "-q")
+
+    assert workspace.git_state(str(folder)).kind == "no_commits"
 
 
 def test_a_plain_folder_becomes_a_repository_with_one_empty_commit(

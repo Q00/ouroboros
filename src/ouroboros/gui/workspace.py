@@ -53,6 +53,10 @@ def _git(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        # Git for Windows emits UTF-8 paths even on CP949. Preserve raw POSIX
+        # path bytes too, since git_state compares the root with the nearest .git.
+        encoding="utf-8",
+        errors="surrogateescape",
         timeout=timeout,
         check=False,
     )
