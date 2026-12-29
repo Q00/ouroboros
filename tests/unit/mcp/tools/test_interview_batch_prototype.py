@@ -718,6 +718,8 @@ async def test_batch_effort_survives_replay_without_counting_generated_labels(tm
     )
     handler._create_interview_engine = lambda: (engine, adapter)
     try:
+        # Finish schema setup before timing background event writes.
+        await handler._ensure_initialized()
         started = await handler.handle(
             {
                 "initial_context": "Build a useful tool",
