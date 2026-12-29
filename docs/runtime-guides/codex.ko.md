@@ -266,7 +266,7 @@ sandbox = "workspace-write"
 
 런타임 식별 지문은 사용자가 관리하는 규칙과 스킬을 계속 추적합니다. 다만 Codex Desktop이 자체적으로 갱신하는 예약 경로 `~/.codex/skills/.system`은 제외하며, 같은 `skills` 디렉터리의 사용자 스킬 변경은 이전처럼 런타임 식별 지문을 무효화합니다.
 
-현재 스냅숏 기준 `resolve_packaged_codex_assets()`는 `skills/*/SKILL.md` 번들 **22개**를 해석해 설치합니다(맨 `ooo`와 `welcome` 포함). 아래 표는 그 전부와, 터미널만 쓰는 사람을 위한 CLI 대응입니다.
+`resolve_packaged_codex_assets()`가 패키지에서 찾는 스킬 번들(`skills/*/SKILL.md`)은 인자 없이 쓰는 `ooo`와 `ooo welcome`을 포함해 **23개**입니다. 아래 표에서 전체 스킬 목록과 터미널에서 쓸 수 있는 대응 명령을 확인하세요.
 
 | `ooo` 스킬 | Codex 세션 | CLI 대응 (터미널) |
 |-------------|---------------|--------------------------|
@@ -277,6 +277,7 @@ sandbox = "workspace-write"
 | `ooo pm` | O | `ouroboros pm` |
 | `ooo resume-session` | O | `ouroboros resume` (진행 중 세션을 나열합니다. `run workflow --resume`는 그 탐색 단계를 건너뜁니다) |
 | `ooo interview` | O | `ouroboros init start --llm-backend codex "your idea"` |
+| `ooo idk` | O | *(인터뷰 MCP에 모르는 용어나 익숙한 개념을 알려 이후 질문의 표현을 조정합니다)* |
 | `ooo seed` | O | *(`ouroboros init start`에 포함됨)* |
 | `ooo run` | O | `ouroboros run workflow --runtime codex seed.yaml` |
 | `ooo status` | O | `ouroboros status execution <execution_id>` |

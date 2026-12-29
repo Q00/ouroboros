@@ -194,12 +194,16 @@ When `runtime_profile` is unset (the default), Ouroboros emits `codex exec` exac
 
 ### `ooo` Skill Availability on Codex
 
-After running `ouroboros setup --runtime codex`, the bundled `ooo` skills are installed into `~/.codex/skills/ouroboros-*` and the routing rules into `~/.codex/rules/`. To refresh only those artifacts after upgrading Ouroboros, run `ouroboros codex refresh`; it does not modify `~/.codex/config.toml` or `~/.ouroboros/config.yaml`. `resolve_packaged_codex_assets()` currently resolves and installs 22 `skills/*/SKILL.md` bundles. The table below is a **subset** — the ones most often driven from a terminal — with their CLI equivalents. See the Korean guide for the complete 22-row table.
+After running `ouroboros setup --runtime codex`, the bundled `ooo` skills are installed into `~/.codex/skills/ouroboros-*` and the routing rules into `~/.codex/rules/`. To refresh only those artifacts after upgrading Ouroboros, run `ouroboros codex refresh`; it does not modify `~/.codex/config.toml` or `~/.ouroboros/config.yaml`.
 
 Runtime identity fingerprints continue to cover user-managed rules and skills.
 Codex Desktop's reserved `~/.codex/skills/.system` subtree is excluded because
 the app refreshes those bundled skills in place; changes to sibling user skills
 still invalidate the runtime identity as before.
+
+`resolve_packaged_codex_assets()` finds 23 `skills/*/SKILL.md` bundles in the package.
+The table below shows selected skills and their CLI equivalents where available.
+The [Korean guide](./codex.ko.md#codex에서-쓸-수-있는-ooo-스킬) lists all the bundled skills.
 
 | `ooo` Skill | Codex session | CLI equivalent (Terminal) |
 |-------------|---------------|--------------------------|
