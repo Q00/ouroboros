@@ -3071,9 +3071,11 @@ class TestCodexCliRuntime:
         assert messages[1].data["execution_id"] == "exec-router"
 
     @pytest.mark.asyncio
-    async def test_execute_task_nonzero_exit_after_partial_progress_is_error(self) -> None:
+    async def test_execute_task_nonzero_exit_after_partial_progress_is_error(
+        self, tmp_path: Path
+    ) -> None:
         """A failed process preserves streamed progress and cannot report success."""
-        runtime = CodexCliRuntime(cli_path="codex", cwd="/tmp/project")
+        runtime = CodexCliRuntime(cli_path="codex", cwd=str(tmp_path))
 
         async def fake_create_subprocess_exec(*command: str, **kwargs: Any) -> _FakeProcess:
             del command, kwargs

@@ -44,8 +44,8 @@ class _CommunicateProcess:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("process_type", [_StreamingProcess, _CommunicateProcess])
-@pytest.mark.parametrize("trailing_event", ["none", "repeat", "sparse"], ids=str)
-async def test_native_usage_survives_success_paths(process_type, trailing_event) -> None:
+@pytest.mark.parametrize("final_repetitions", [1, 2], ids=["single-final", "repeat-final"])
+async def test_native_usage_survives_success_paths(process_type, final_repetitions) -> None:
     # Official Usage/TurnCompletedEvent: openai/codex@26ad281fd1ca712e4f0c7920a6273cf18c961b8a.
     event = {
         "type": "turn.completed",
@@ -57,12 +57,7 @@ async def test_native_usage_survives_success_paths(process_type, trailing_event)
             "reasoning_output_tokens": 7,
         },
     }
-    events = [event]
-    if trailing_event == "repeat":
-        events.append(event)
-    elif trailing_event == "sparse":
-        events.append({"type": "turn.completed", "usage": {"output_tokens": 20}})
-    text = "\n".join(json.dumps(item) for item in events)
+    text = "\n".join(json.dumps(event) for _ in range(final_repetitions))
 
     async def create(*command: str, **kwargs: object):
         Path(command[command.index("--output-last-message") + 1]).write_text("Answer")
@@ -77,6 +72,43 @@ async def test_native_usage_survives_success_paths(process_type, trailing_event)
     assert result.value.content == "Answer"
     assert result.value.usage == UsageInfo(
         prompt_tokens=100, completion_tokens=20, total_tokens=120
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("process_type", [_StreamingProcess, _CommunicateProcess])
+@pytest.mark.parametrize(
+    "partial",
+    [{"output_tokens": 20}, {"output_tokens": 17}, {"input_tokens": 13}],
+    ids=["same-output", "different-output", "missing-output"],
+)
+async def test_incomplete_turn_cannot_replace_part_of_complete_usage(process_type, partial) -> None:
+    # The extra counters must not inflate the reported input or output totals.
+    # A different partial value also catches combining fields across reports.
+    complete = {
+        "input_tokens": 100,
+        "cached_input_tokens": 80,
+        "cache_write_input_tokens": 5,
+        "output_tokens": 20,
+        "reasoning_output_tokens": 7,
+    }
+    text = "\n".join(
+        json.dumps({"type": "turn.completed", "usage": usage}) for usage in (complete, partial)
+    )
+
+    async def create(*command: str, **kwargs: object):
+        Path(command[command.index("--output-last-message") + 1]).write_text("Answer")
+        return process_type(text)
+
+    adapter = CodexCliLLMAdapter(cli_path="/unused/codex")
+    with patch("asyncio.create_subprocess_exec", side_effect=create):
+        result = await adapter.complete(
+            [Message(role=MessageRole.USER, content="Question")], CompletionConfig(model="default")
+        )
+    assert result.is_ok
+    assert result.value.content == "Answer"
+    assert result.value.usage == UsageInfo(
+        prompt_tokens=100, completion_tokens=20, total_tokens=120, unallocated_tokens=0
     )
 
 
