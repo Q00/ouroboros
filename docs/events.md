@@ -419,7 +419,11 @@ input and output the journal stores.
 An unrecognized value falls back to `off`. Hashes and call metadata remain
 available in all three modes.
 
-To omit previews, set the variable before starting a new diagnostic run.
+The environment variable supplies the default. A caller that passes an
+explicit `privacy` mode to `shape_preview` overrides that default, even
+when the environment variable is `off`.
+
+To disable previews by default, set the variable before starting a new run.
 
 ```bash
 export OUROBOROS_IO_JOURNAL_PREVIEWS=off
