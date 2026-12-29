@@ -162,6 +162,11 @@ uv run --python 3.13 --no-sync pytest
 
 ## Sponsors
 
+<p align="center">
+  <strong>Main sponsor</strong><br>
+  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a>
+</p>
+
 Ouroboros is MIT-licensed and built in the open. If it saves you rework, consider
 sponsoring: it funds maintenance, new runtime integrations, and sponsor-only
 deep-dive content.

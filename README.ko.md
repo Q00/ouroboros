@@ -157,6 +157,11 @@ uv run --python 3.13 --no-sync pytest
 
 ## 후원하기
 
+<p align="center">
+  <strong>메인 스폰서</strong><br>
+  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a>
+</p>
+
 Ouroboros는 MIT 라이선스로 공개 개발되는 오픈소스입니다. 재작업을 줄여 줬다면
 후원을 고려해 주세요. 후원금은 유지보수, 새로운 런타임 통합, 후원자 전용 심층
 콘텐츠 제작에 쓰입니다.

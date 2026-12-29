@@ -145,6 +145,11 @@ uv run --python 3.13 --no-sync pytest
 
 ## 赞助支持
 
+<p align="center">
+  <strong>主要赞助商</strong><br>
+  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="208" alt="MEGA Code"></a>
+</p>
+
 Ouroboros 采用 MIT 许可证，完全开源开发。如果它为你减少了返工，欢迎赞助支持。赞助资金将用于项目维护、新运行时集成，以及赞助者专属深度内容。
 
 <p align="center">
