@@ -58,6 +58,14 @@ def _wide_rich_console() -> Iterator[None]:
         console._height = previous_height  # noqa: SLF001
 
 
+@pytest.fixture(autouse=True)
+def _available_claude_sdk(monkeypatch, tmp_path: Path) -> None:
+    """These status tests model a locally installed SDK, including subprocesses."""
+    (tmp_path / "claude_agent_sdk.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+
 def _clear_auth_env(monkeypatch) -> None:
     for key in API_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
@@ -1156,6 +1164,41 @@ def test_health_honors_agent_runtime_and_cli_path_environment_overrides(
     assert f"codex: {codex_cli}" in result.output
     assert str(stale_claude) not in result.output
     assert "codex OAuth file present" in result.output
+
+
+@pytest.mark.parametrize(
+    ("saved", "override", "expected", "exit_code"),
+    [
+        ("saved", "missing", "missing", 1),
+        ("missing", "override", "override", 0),
+        ("saved", "override", "override", 0),
+        ("saved", None, "saved", 0),
+        ("saved", "   ", "saved", 0),
+    ],
+)
+def test_health_checks_effective_codex_cli_path(
+    monkeypatch, tmp_path: Path, saved: str, override: str | None, expected: str, exit_code: int
+) -> None:
+    _clear_auth_env(monkeypatch)
+    paths = {
+        "saved": _make_cli(tmp_path / "saved" / "codex"),
+        "override": _make_cli(tmp_path / "override" / "codex"),
+        "missing": tmp_path / "missing" / "codex",
+    }
+    _write_config(
+        tmp_path, backend="codex", extra_orchestrator={"codex_cli_path": str(paths[saved])}
+    )
+    _write_credentials(tmp_path)
+    monkeypatch.setattr("ouroboros.config.models.get_config_dir", lambda: tmp_path)
+    if override is not None:
+        value = str(paths[override]) if override.strip() else override
+        monkeypatch.setenv("OUROBOROS_CODEX_CLI_PATH", value)
+
+    result = runner.invoke(app, ["health"])
+
+    assert result.exit_code == exit_code, result.output
+    detail = "error - codex CLI not found" if exit_code else "ok - codex"
+    assert f"Runtime backend: {detail}: {paths[expected]}" in result.output.splitlines()
 
 
 def test_health_honors_gjc_cli_path_environment_override(monkeypatch, tmp_path: Path) -> None:
