@@ -92,7 +92,7 @@ with the most it can take (``bound_seconds``); stage ``done`` ends the pass.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 import contextlib
 import difflib
 import hashlib
@@ -295,20 +295,26 @@ def build_recheck_prompt(seed: Seed, changed: str = "") -> str:
     )
 
 
+def _source_paths(root: Path) -> Iterator[Path]:
+    """Prune dependency and metadata trees before descending into them."""
+    ignored = {".git", ".ouroboros", ".venv", "node_modules"}
+    for directory, dirs, names in root.walk():
+        dirs[:] = [name for name in dirs if name not in ignored]
+        for name in names:
+            if name not in ignored:
+                yield directory / name
+
+
 def _source_snapshot(root: Path) -> dict[str, str | bytes]:
     """Capture readable app files so a recheck can focus on the worker's edits."""
     if not root.is_dir():
         return {}
-    ignored = {".git", ".ouroboros", ".venv", "node_modules"}
     files: dict[str, str | bytes] = {}
-    for path in root.rglob("*"):
-        if not path.is_file() or path.is_symlink():
-            continue
-        relative = path.relative_to(root)
-        if ignored.intersection(relative.parts):
-            continue
+    for path in _source_paths(root):
         try:
-            name = relative.as_posix()
+            if path.is_symlink() or not path.is_file():
+                continue
+            name = path.relative_to(root).as_posix()
             with path.open("rb") as source:
                 data = source.read(512 * 1024 + 1)
             if len(data) <= 512 * 1024:
@@ -911,12 +917,12 @@ async def complete_after_run(
             versions: dict[int, app_versions.AppVersion | None] = {}
             if 1 in played:
                 versions[1] = await keep_version()
-            before_fix = _source_snapshot(working_dir)
+            before_fix = await asyncio.to_thread(_source_snapshot, working_dir)
             fixed = await fix("fix", found, shots)
             record["status"] = "fixed" if fixed is not None else "fix_failed"
             # A worker that rewrote a file, or stopped part-way, can break what worked,
             # and a worker cannot be sure what the page shows now.
-            changed = _changed_source_summary(before_fix, working_dir)
+            changed = await asyncio.to_thread(_changed_source_summary, before_fix, working_dir)
             recheck = await review("recheck", build_recheck_prompt(seed, changed))
             regressions = parse_defects(recheck) if recheck is not None else ()
             record["recheck"] = (

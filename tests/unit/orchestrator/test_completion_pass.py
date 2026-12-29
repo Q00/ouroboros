@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -280,6 +281,57 @@ def test_large_source_add_delete_and_threshold_crossing(tmp_path, old_size, new_
     assert "large.js" in summary
     assert "Inspect every listed file" in summary
     assert "xxx" not in summary
+
+
+def test_source_snapshot_prunes_ignored_directories_before_scanning(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "site"
+    app = root / "app"
+    app.mkdir(parents=True)
+    (app / "main.js").write_text("before")
+    ignored = {".git", ".ouroboros", ".venv", "node_modules"}
+    for name in ignored:
+        for parent in (root, app):
+            folder = parent / name / "deep"
+            folder.mkdir(parents=True)
+            (folder / "ignored.js").write_text("ignored")
+    (app / "node_modules.js").write_text("included")
+    scandir = os.scandir
+
+    def track(path):
+        assert not ignored.intersection(Path(path).relative_to(root).parts)
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", track)
+    before = completion_pass._source_snapshot(root)
+    assert before == {"app/main.js": "before", "app/node_modules.js": "included"}
+    (app / "main.js").write_text("after")
+    assert "+after" in completion_pass._changed_source_summary(before, root)
+
+
+def test_source_snapshot_skips_worktree_git_file(tmp_path) -> None:
+    (tmp_path / ".git").write_text("gitdir: elsewhere")
+    assert ".git" not in completion_pass._source_snapshot(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_worker_snapshots_run_off_the_event_loop(tmp_path, monkeypatch) -> None:
+    loop_thread = threading.get_ident()
+    threads = []
+    snapshot = completion_pass._source_snapshot
+
+    def track(root):
+        threads.append(threading.get_ident())
+        return snapshot(root)
+
+    monkeypatch.setattr(completion_pass, "_source_snapshot", track)
+    edit = _rewrites(tmp_path, app__js="list.hidden = hasItems")
+    factory = _Factory(["- app.js: broken list", "done", "NONE"], actions={1: edit})
+
+    await _complete(factory, working_dir=tmp_path, browser_finder=lambda: None)
+
+    assert len(threads) == 2
+    assert loop_thread not in threads
+    assert "+list.hidden = hasItems" in factory.calls[2]["prompt"]
 
 
 def test_oversized_changed_file_list_requests_full_review(tmp_path) -> None:
