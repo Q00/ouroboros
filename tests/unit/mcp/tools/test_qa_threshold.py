@@ -62,6 +62,9 @@ async def test_qa_omitted_threshold_keeps_default():
 @pytest.mark.parametrize(
     ("score", "threshold", "verdict", "action"),
     [
+        ("0.00008", "0.00009", "fail", "escalate"),
+        ("0.00008", "0.00008", "pass", "done"),
+        ("0.00", "0.00", "pass", "done"),
         ("0.799", "0.80", "revise", "continue"),
         ("0.80", "0.801", "revise", "continue"),
         ("0.399", "0.80", "fail", "escalate"),
