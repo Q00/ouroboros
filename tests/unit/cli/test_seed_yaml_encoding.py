@@ -15,7 +15,7 @@ from ouroboros.cli.commands import init, run
 def _assert_encoding_error(output: str, seed: Path) -> None:
     # Rich can fold a long CI path across panel rows, even inside the basename.
     plain = Text.from_ansi(output).plain
-    message = "".join(line.strip("│ ") for line in plain.splitlines())
+    message = "".join(line.strip("│| ") for line in plain.splitlines())
     assert seed.name in message
     assert "UTF-8" in message
     assert "Traceback" not in plain
@@ -138,9 +138,7 @@ def test_discovered_invalid_pm_seed_only_fails_when_selected(
     assert "Valid Product" in result.output
     if select_broken:
         assert result.exit_code != 0
-        assert broken.name in result.output
-        assert "UTF-8" in result.output
-        assert "Traceback" not in result.output
+        _assert_encoding_error(result.output, broken)
         assert contexts == []
     else:
         assert result.exit_code == 0, result.output
