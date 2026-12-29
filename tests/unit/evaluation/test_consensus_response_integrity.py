@@ -39,7 +39,7 @@ def test_fenced_judgment_requires_one_unambiguous_object(payload: str) -> None:
         ('{"approved":false,"confidence":0.9,"confidence":0.2}', "duplicate_key"),
         ('{"approved":false}\n{"approved":true}', "response"),
         ('["approved"]', "response"),
-        ('{"approved":"false"}', "approved"),
+        (r'{"approved":false,"approv\u0065d":true}', "duplicate_key"),
         ("No decision", "response"),
     ],
 )

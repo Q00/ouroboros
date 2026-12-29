@@ -95,6 +95,10 @@ def _has_multi_model_credentials() -> bool:
     return bool(key and not key.startswith("YOUR_"))
 
 
+# An absent or non-boolean approval is a non-vote under the two-vote quorum.
+# An ambiguous payload or invalid confidence invalidates the review itself.
+_FATAL_VOTE_FIELDS = ("confidence", "duplicate_key", "response")
+
 # JSON schema for consensus vote output
 VOTE_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -446,8 +450,10 @@ class ConsensusEvaluator:
                 errors.append(f"{model}: {result}")
                 continue
             if result.is_err:
-                # Dropping an invalid vote as a provider outage could turn dissent into approval.
-                if isinstance(result.error, ValidationError):
+                if (
+                    isinstance(result.error, ValidationError)
+                    and result.error.field in _FATAL_VOTE_FIELDS
+                ):
                     return Result.err(result.error)
                 errors.append(f"{model}: {result.error.message}")
                 continue
@@ -506,8 +512,10 @@ class ConsensusEvaluator:
                 errors.append(f"{label}: {result}")
                 continue
             if result.is_err:
-                # Dropping an invalid vote as a provider outage could turn dissent into approval.
-                if isinstance(result.error, ValidationError):
+                if (
+                    isinstance(result.error, ValidationError)
+                    and result.error.field in _FATAL_VOTE_FIELDS
+                ):
                     return Result.err(result.error)
                 errors.append(f"{label}: {result.error.message}")
                 continue
