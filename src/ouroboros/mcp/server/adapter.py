@@ -2270,12 +2270,14 @@ def create_ouroboros_server(
             delivery_queue=None,  # Detached worker imports at its safe boundary.
         )
     )
-    evolve_step = EvolveStepHandler(
+    build_evolve_step = partial(
+        EvolveStepHandler,
         evolutionary_loop=evolutionary_loop,
         event_store=event_store,
         agent_runtime_backend=execute_runtime_backend,
-        opencode_mode=opencode_mode,
+        llm_backend=llm_backend,
     )
+    evolve_step = build_evolve_step(opencode_mode=opencode_mode)
     auto_mcp_manager = mcp_bridge.manager if mcp_bridge is not None else None
     auto_mcp_prefix = (
         mcp_bridge.tool_prefix
@@ -2306,12 +2308,7 @@ def create_ouroboros_server(
     # Automatic convergence is parent-owned even in passive plugin mode. Its
     # private Ralph surface must therefore enqueue a real pollable job and use
     # an evolve handler that does not emit another plugin delegation envelope.
-    parent_evolve_step = EvolveStepHandler(
-        evolutionary_loop=evolutionary_loop,
-        event_store=event_store,
-        agent_runtime_backend=execute_runtime_backend,
-        opencode_mode=None,
-    )
+    parent_evolve_step = build_evolve_step(opencode_mode=None)
     parent_start_ralph_handler = StartRalphHandler(
         evolve_handler=parent_evolve_step,
         event_store=event_store,

@@ -525,6 +525,7 @@ class RalphHandler:
             detached_tool_name="ouroboros_ralph",
             detached_arguments=arguments,
             runtime_backend=self.agent_runtime_backend,
+            llm_backend=getattr(self._evolve_handler, "llm_backend", None),
             opencode_mode=self.opencode_mode,
         )
 
