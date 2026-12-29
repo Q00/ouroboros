@@ -162,8 +162,9 @@ uv run --python 3.13 --no-sync pytest
 ## Sponsors
 
 <p>
-  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.svg" width="164" align="middle" alt="MEGA Code"></a>
-  &nbsp; Main sponsor · <a href="https://www.megacode.ai/">www.megacode.ai</a>
+  <a href="https://www.megacode.ai/"><img src="./docs/images/sponsors/mega-code.png" width="48" align="left" alt="MEGA Code"></a>
+  <strong>MEGA Code</strong> by Mind AI<br>
+  Main sponsor · <a href="https://www.megacode.ai/">www.megacode.ai</a>
 </p>
 
 For [company sponsorships and in-kind support](https://ouroboros.page/#sponsorship), contact [partner@ourolabs.ai](mailto:partner@ourolabs.ai).
