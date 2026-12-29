@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -979,6 +979,14 @@ def _report_codex_plugin_version(
             )
 
 
+def _running_uv_launcher_on_windows(identity: InstallationIdentity) -> bool:
+    """uv's Windows launcher can strip the .exe suffix from argv[0]."""
+    if sys.platform != "win32" or identity.manager != "uv":
+        return False
+    name = PureWindowsPath(sys.argv[0]).name.casefold()
+    return name in {"ooo", "ooo.exe", "ouroboros", "ouroboros.exe"}
+
+
 # ── CLI Command ──────────────────────────────────────────────────
 
 
@@ -1111,6 +1119,32 @@ def update(
             markup=False,
         )
         raise typer.Exit(1) from exc
+
+    if not dry_run and _running_uv_launcher_on_windows(identity):
+        # The launcher stays locked until this process exits. A child process
+        # started here would still leave uv unable to replace the launcher.
+        print_warning(
+            "Windows locks the running launcher. No changes were made. "
+            "After this command exits, run the following in PowerShell."
+        )
+        # Use the same interpreter and ignore packages in the working directory.
+        retry = [
+            sys.executable,
+            "-I",
+            "-X",
+            "utf8",
+            "-m",
+            "ouroboros",
+            "update",
+            "--runtime",
+            runtime,
+        ]
+        if yes:
+            retry.append("--yes")
+        if prerelease is not None:
+            retry.append("--prerelease" if prerelease else "--no-prerelease")
+        _print_step_recovery(retry, None, None)
+        raise typer.Exit(1)
 
     if not yes and not dry_run:
         if not typer.confirm(f"Update to v{latest}?", default=True):

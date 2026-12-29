@@ -19,8 +19,14 @@ def manifest_free_unittest_proposal(working_dir: Path) -> dict[str, str] | None:
 
     This follows the same importable-package boundary as ``unittest discover``:
     it checks ``tests/test*.py`` and recurses into subdirectories containing
-    ``__init__.py``. Symlinks are never followed, and bounded entry/depth
-    limits make an unusually large package tree fail closed. A filename alone
+    ``__init__.py``. Test files under non-package directories cause the
+    proposal to fail closed, rather than silently omitting them. Symlinks are
+    never followed. Walking non-package directories also consumes the shared
+    entry and depth budgets, even when they contain no tests; exhaustion fails
+    closed. A package with a custom ``load_tests`` hook owns its descendants
+    and is not inspected; a module hook cannot prove its own tests run. Other
+    discoverable modules can still establish a proposal, so this does not
+    guarantee that custom loaders include every test. A filename alone
     is not enough: unittest exits successfully when discovery finds zero
     tests, so the source is parsed to confirm a real TestCase test method.
     """
@@ -29,10 +35,10 @@ def manifest_free_unittest_proposal(working_dir: Path) -> dict[str, str] | None:
         return None
 
     test_files: list[Path] = []
-    pending: list[tuple[Path, int]] = [(tests_dir, 0)]
+    pending: list[tuple[Path, int, bool]] = [(tests_dir, 0, True)]
     examined_entries = 0
     while pending:
-        directory, depth = pending.pop()
+        directory, depth, discoverable = pending.pop()
         try:
             with os.scandir(directory) as entries:
                 children = []
@@ -51,21 +57,21 @@ def manifest_free_unittest_proposal(working_dir: Path) -> dict[str, str] | None:
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     init_file = path / "__init__.py"
-                    if (
-                        path.name.isidentifier()
-                        and init_file.is_file()
-                        and not init_file.is_symlink()
-                        and _package_uses_default_discovery(init_file)
-                    ):
-                        next_depth = depth + 1
-                        if next_depth > _MAX_UNITTEST_DISCOVERY_DEPTH:
-                            return None
-                        pending.append((path, next_depth))
+                    package = discoverable and init_file.is_file() and not init_file.is_symlink()
+                    if package and not _package_uses_default_discovery(init_file):
+                        continue
+                    next_depth = depth + 1
+                    if next_depth > _MAX_UNITTEST_DISCOVERY_DEPTH:
+                        return None
+                    importable = package and path.name.isidentifier()
+                    pending.append((path, next_depth, importable))
                 elif (
                     entry.is_file(follow_symlinks=False)
                     and fnmatch.fnmatchcase(entry.name, "test*.py")
                     and path.stem.isidentifier()
                 ):
+                    if not discoverable:
+                        return None
                     test_files.append(path)
             except OSError:
                 return None

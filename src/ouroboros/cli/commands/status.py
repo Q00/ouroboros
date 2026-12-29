@@ -4,6 +4,7 @@ Check system status and execution history.
 """
 
 import asyncio
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -704,6 +705,9 @@ def _candidate_cli_paths(backend: str, data: dict) -> list[str]:
         env_path = os.environ.get(env_key, "").strip()
         if env_path:
             candidates.append(str(Path(env_path).expanduser()))
+            # get_codex_cli_path() uses the override even if the executable is missing.
+            if backend == "codex":
+                return candidates
 
     capability = get_backend_capability(backend)
     config_key = capability.cli_config_key if capability is not None else None
@@ -741,7 +745,7 @@ def _check_runtime_backend(data: dict) -> dict[str, str]:
     capability = get_backend_capability(backend)
     candidates = _candidate_cli_paths(backend, data)
     if backend == "claude" and not candidates:
-        return _health_row("Runtime backend", "ok", "claude: SDK default")
+        return _runtime_backend_health_row(backend, "claude: SDK default")
 
     for candidate in candidates:
         if not candidate:
@@ -775,7 +779,7 @@ def _check_runtime_backend(data: dict) -> dict[str, str]:
 
 
 def _runtime_backend_health_row(backend: str, detail: str) -> dict[str, str]:
-    """Augment the zcode runtime row with the CLI's own model readiness.
+    """Check the Claude SDK or zcode CLI's own model readiness.
 
     Finding the zcode executable is necessary but not sufficient: every
     headless invocation also needs ``model.main`` in ``~/.zcode/cli/config.json``
@@ -783,6 +787,13 @@ def _runtime_backend_health_row(backend: str, detail: str) -> dict[str, str]:
     has already launched it.
     """
 
+    if backend == "claude":
+        try:
+            sdk_available = importlib.util.find_spec("claude_agent_sdk") is not None
+        except (ImportError, ValueError):
+            sdk_available = False
+        if not sdk_available:
+            return _health_row("Runtime backend", "error", "Claude Agent SDK is not installed")
     if backend != "zcode":
         return _health_row("Runtime backend", "ok", detail)
     zcode_model = inspect_zcode_model_config()

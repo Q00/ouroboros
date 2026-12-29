@@ -5,6 +5,7 @@ import { useState } from "react";
 import { useT } from "../i18n";
 import { backendName } from "../core/format";
 import { useShortPath } from "../core/paths";
+import { useOverview } from "../core/overview";
 import { useResource } from "../core/resource";
 import type { PageId } from "../core/router";
 import { href } from "../core/router";
@@ -37,13 +38,35 @@ function ringArc(from: number, to: number, radius: number): string {
   return `M${x0.toFixed(2)} ${y0.toFixed(2)}A${radius} ${radius} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
 }
 
+const TAIL = 36;
+
+/** The snake behind the head: opaque arcs laid tail first, thickening and brightening toward it. */
+function LoopTail() {
+  return (
+    <>
+      {Array.from({ length: TAIL }, (_, index) => {
+        const near = (index + 1) / TAIL;
+        const to = -(TAIL - 1 - index) * 3;
+        return (
+          <path
+            key={index}
+            d={ringArc(to - 4, to, 78)}
+            strokeWidth={1.5 + 6.5 * near}
+            style={{ stroke: `color-mix(in srgb, var(--text) ${Math.round(near ** 1.3 * 100)}%, var(--line-strong))` }}
+          />
+        );
+      })}
+    </>
+  );
+}
+
 /** The pipeline as it runs: four stages on one ring, the head chasing the tail. */
-function LoopRing({ stages, active, onActive }: { stages: StageView[]; active: number | null; onActive: (index: number | null) => void }) {
+function LoopRing({ stages, live, active, onActive }: { stages: StageView[]; live: boolean; active: number | null; onActive: (index: number | null) => void }) {
   const count = Math.max(stages.length, 1);
   const span = 360 / count;
   const gap = 9;
   return (
-    <svg className="loop-ring" viewBox="0 0 200 200" aria-hidden>
+    <svg className="loop-ring" data-live={live || undefined} viewBox="0 0 200 200" aria-hidden>
       <circle cx="100" cy="100" r="78" className="loop-track" />
       {stages.map((stage, index) => (
         <motion.path
@@ -60,7 +83,9 @@ function LoopRing({ stages, active, onActive }: { stages: StageView[]; active: n
       ))}
       {/* The head runs over the arcs and passes under each numbered stage. */}
       <g className="loop-head">
-        <circle cx="100" cy="22" r="4.5" />
+        <LoopTail />
+        <circle cx="100" cy="22" r="6" />
+        <circle cx="102" cy="20.5" r="1.2" className="loop-eye" />
       </g>
       {stages.map((stage, index) => {
         const [nx, ny] = ringPoint(index * span + span / 2, 78);
@@ -87,14 +112,14 @@ function LoopRing({ stages, active, onActive }: { stages: StageView[]; active: n
   );
 }
 
-function LoopCard({ settings }: { settings: SettingsView | undefined }) {
+function LoopCard({ settings, live }: { settings: SettingsView | undefined; live: boolean }) {
   const { t, tx } = useT();
   const [active, setActive] = useState<number | null>(null);
   const stages = settings?.stages ?? [];
   return (
     <motion.section className="card loop-card" variants={RISE} aria-labelledby="loop-title">
       <div className="loop-figure">
-        <LoopRing stages={stages} active={active} onActive={setActive} />
+        <LoopRing stages={stages} live={live} active={active} onActive={setActive} />
         <div className="loop-center">
           <span className="loop-center-label">{t("home.loop.default")}</span>
           <strong>{settings ? backendName(settings.default_runtime.effective) : "…"}</strong>
@@ -256,12 +281,15 @@ type Tab = "overview" | "setup";
 export function HomePage(_props: { rest: string }) {
   const shortPath = useShortPath();
   const { t } = useT();
-  const overview = useResource<Overview>("/api/overview", { interval: 12_000 });
+  const overview = useOverview();
   const settings = useResource<SettingsView>("/api/settings");
   const [tab, setTab] = useState<Tab>("overview");
   const data = overview.data;
   // Not connecting a tool is a choice, not something to fix (#3046); no agent CLI at all is.
-  const state = !data ? "ok" : data.doctor.fail ? "fail" : data.doctor.warn || data.clients.attention || data.clients.installed === 0 ? "warn" : "ok";
+  // A failed request outranks the older data still on screen: it is no longer known to be true.
+  const state = overview.error
+    ? overview.error.code === "offline" ? "unreachable" : "fail"
+    : !data ? "loading" : data.doctor.fail ? "fail" : data.doctor.warn || data.clients.attention || data.clients.installed === 0 ? "warn" : "ok";
 
   return (
     <>
@@ -277,7 +305,7 @@ export function HomePage(_props: { rest: string }) {
             ]}
           />
         }
-        dot={state}
+        dot={state === "loading" ? "muted" : state === "unreachable" ? "fail" : state}
         dotPulse={state === "ok"}
         title={t(`home.head.${state}`)}
         actions={
@@ -292,10 +320,23 @@ export function HomePage(_props: { rest: string }) {
           </>
         }
       />
-      {overview.error && !data ? <LoadError error={overview.error} onRetry={() => void overview.reload()} /> : null}
+      {overview.error ? <LoadError error={overview.error} onRetry={() => void overview.reload()} /> : null}
       {!data && overview.loading ? (
-        <div className="card card-pad">
-          <Skeleton lines={5} />
+        <div className="stack">
+          <div className="home-wait-kpis">
+            {[0, 1, 2, 3].map((slot) => (
+              <div key={slot} className="card card-pad">
+                <Skeleton lines={2} />
+              </div>
+            ))}
+          </div>
+          <div className="home-grid">
+            {[0, 1].map((slot) => (
+              <div key={slot} className="card card-pad">
+                <Skeleton lines={5} tall />
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
       {data ? (
@@ -318,7 +359,7 @@ export function HomePage(_props: { rest: string }) {
           {tab === "overview" ? (
             <>
               <div className="home-grid">
-                <LoopCard settings={settings.data} />
+                <LoopCard settings={settings.data} live={data.runs.some((run) => run.status === "running")} />
                 <motion.section className="card card-pad" variants={RISE} aria-labelledby="recent-title">
                   <SectionTitle aside={<a className="more-link" href={href("runs")}>{t("home.runs.all")}</a>}>
                     <span id="recent-title">{t("home.runs.title")}</span>
