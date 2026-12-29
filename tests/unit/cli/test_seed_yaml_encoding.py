@@ -66,14 +66,19 @@ def test_invalid_utf8_seed_remains_a_cli_error(tmp_path: Path) -> None:
         run._load_seed_from_yaml(seed)
 
 
+@pytest.fixture(params=["broken.yaml", "초안.yaml", "pm_seed_[draft].yaml", "pm_seed_[rev2].yaml"])
+def invalid_seed_path(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
+    return tmp_path / request.param
+
+
 def test_workflow_ir_invalid_utf8_is_actionable_and_does_not_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    invalid_seed_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from typer.testing import CliRunner
 
     from ouroboros.cli.commands import workflow_ir
 
-    seed = tmp_path / "broken.yaml"
+    seed = invalid_seed_path
     seed.write_bytes(b"acceptance_criteria: \xff\n")
     called = False
 
@@ -88,10 +93,11 @@ def test_workflow_ir_invalid_utf8_is_actionable_and_does_not_project(
     assert not called
 
 
-def test_initial_context_invalid_utf8_is_actionable(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["pm_seed_broken.yaml", "pm_seed_[draft].yaml"])
+def test_initial_context_invalid_utf8_is_actionable(tmp_path: Path, name: str) -> None:
     from ouroboros.core.initial_context import resolve_initial_context_input
 
-    seed = tmp_path / "pm_seed_broken.yaml"
+    seed = tmp_path / name
     seed.write_bytes(b"acceptance_criteria: \xff\n")
     result = resolve_initial_context_input(str(seed))
     assert result.is_err
@@ -101,9 +107,9 @@ def test_initial_context_invalid_utf8_is_actionable(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("reader", [init._load_pm_seed_as_context, run._load_seed_from_yaml])
 def test_invalid_seed_readers_report_utf8_and_stop(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], reader: object
+    invalid_seed_path: Path, capsys: pytest.CaptureFixture[str], reader: object
 ) -> None:
-    seed = tmp_path / "broken.yaml"
+    seed = invalid_seed_path
     seed.write_bytes(b"goal: \xff\n")
     with pytest.raises(typer.Exit) as exc:
         reader(seed)  # type: ignore[operator]
@@ -146,11 +152,11 @@ def test_discovered_invalid_pm_seed_only_fails_when_selected(
 
 
 def test_init_rejects_invalid_context_before_interview(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    invalid_seed_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from typer.testing import CliRunner
 
-    seed = tmp_path / "broken.yaml"
+    seed = invalid_seed_path
     seed.write_bytes(b"goal: \xff\n")
     monkeypatch.setattr(init, "_has_dev_seed", lambda _: True)
     called = False

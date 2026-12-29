@@ -36,7 +36,7 @@ def inspect_seed(
         spec = workflow_spec_from_seed(seed)
         validation = WorkflowValidationResult(ok=True)
     except Exception as exc:
-        print_error(f"Workflow IR inspection failed: {exc}")
+        print_error(f"Workflow IR inspection failed: {exc}", markup=False)
         raise typer.Exit(1) from exc
 
     payload = {
