@@ -702,3 +702,61 @@ async def test_text_only_host_can_recover_ids_and_answer(tmp_path):
     )
     assert answered.is_ok
     assert (await engine.load_state(sid)).value.rounds[0].question_id == ids[0]
+
+
+@pytest.mark.asyncio
+async def test_batch_effort_survives_replay_without_counting_generated_labels(tmp_path):
+    from ouroboros.persistence.event_store import EventStore
+
+    adapter = SimpleNamespace(
+        complete=AsyncMock(return_value=Result.ok(SimpleNamespace(content=_proposal())))
+    )
+    engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path, model="synthetic")
+    store = EventStore(f"sqlite+aiosqlite:///{tmp_path / 'effort.sqlite'}")
+    handler = InterviewHandler(
+        interview_engine=engine, llm_adapter=adapter, data_dir=tmp_path, event_store=store
+    )
+    handler._create_interview_engine = lambda: (engine, adapter)
+    try:
+        started = await handler.handle(
+            {
+                "initial_context": "Build a useful tool",
+                "structured_first_batch": True,
+                "cwd": str(tmp_path),
+            }
+        )
+        meta = started.value.meta
+        sid = meta["session_id"]
+        ids = [q["question_id"] for q in meta["questions"]]
+        text = "한글" * 110
+        payload = {
+            "session_id": sid,
+            "batch_confirm_digest": meta["batch_digest"],
+            "batch_independence_confirmed": True,
+            "batch_answers": [
+                {"question_id": ids[0], "selected_choices": [1, 2]},
+                {"question_id": ids[1], "answer": text},
+            ],
+        }
+        assert (await handler.handle(payload)).is_ok
+        assert (await handler.handle(payload)).is_ok
+        last = {**payload, "batch_answers": [{"question_id": ids[2], "selected_choices": [1]}]}
+        assert (await handler.handle(last)).is_ok
+        await handler._drain_bg_tasks()
+        rows = [
+            e.data
+            for e in await store.replay("interview", sid)
+            if e.type == "interview.response.recorded"
+        ]
+        assert len(rows) == 3
+        by_id = {row["question_id"]: row for row in rows}
+        first, second, third = (by_id[q] for q in ids)
+        assert first["batch_submission_id"] == second["batch_submission_id"]
+        assert third["batch_submission_id"] != first["batch_submission_id"]
+        assert [by_id[q]["selected_count"] for q in ids] == [2, 0, 1]
+        assert [by_id[q]["input_chars"] for q in ids] == [0, len(text), 0]
+        assert len(second["response_preview"]) == 200
+        assert text not in json.dumps(rows, ensure_ascii=False)
+    finally:
+        await handler._drain_bg_tasks()
+        await store.close()
