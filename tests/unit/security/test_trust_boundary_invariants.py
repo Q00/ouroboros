@@ -459,7 +459,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     ("src/ouroboros/gui/harness.py", "_run_result", "subprocess.run", 1599, 18): (
         "implicit inherit; read-only `git worktree list`."
     ),
-    ("src/ouroboros/gui/harness.py", "_run_result.git", "subprocess.run", 1620, 19): (
+    ("src/ouroboros/gui/harness.py", "_run_result.git", "subprocess.run", 1622, 19): (
         "implicit inherit; read-only `git diff --name-only` / `git status`."
     ),
     ("src/ouroboros/gui/workspace.py", "_git", "subprocess.run", 51, 11): (
