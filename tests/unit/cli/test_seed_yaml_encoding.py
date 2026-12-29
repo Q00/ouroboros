@@ -6,9 +6,19 @@ import builtins
 from pathlib import Path
 
 import pytest
+from rich.text import Text
 import typer
 
 from ouroboros.cli.commands import init, run
+
+
+def _assert_encoding_error(output: str, seed: Path) -> None:
+    # Rich can fold a long CI path across panel rows, even inside the basename.
+    plain = Text.from_ansi(output).plain
+    message = "".join(line.strip("│ ") for line in plain.splitlines())
+    assert seed.name in message
+    assert "UTF-8" in message
+    assert "Traceback" not in plain
 
 
 @pytest.mark.parametrize("codepage", ["cp949", "cp1252"])
@@ -74,9 +84,7 @@ def test_workflow_ir_invalid_utf8_is_actionable_and_does_not_project(
     monkeypatch.setattr(workflow_ir, "workflow_spec_from_seed", project)
     result = CliRunner().invoke(workflow_ir.app, [str(seed)])
     assert result.exit_code != 0
-    assert seed.name in result.output
-    assert "UTF-8" in result.output
-    assert "Traceback" not in result.output
+    _assert_encoding_error(result.output, seed)
     assert not called
 
 
@@ -101,9 +109,7 @@ def test_invalid_seed_readers_report_utf8_and_stop(
         reader(seed)  # type: ignore[operator]
     assert exc.value.exit_code != 0
     output = capsys.readouterr().out
-    assert seed.name in output
-    assert "UTF-8" in output
-    assert "Traceback" not in output
+    _assert_encoding_error(output, seed)
 
 
 @pytest.mark.parametrize("select_broken", [False, True])
@@ -158,7 +164,5 @@ def test_init_rejects_invalid_context_before_interview(
     monkeypatch.setattr(init, "_run_interview", interview)
     result = CliRunner().invoke(init.app, ["start", str(seed)])
     assert result.exit_code != 0
-    assert seed.name in result.output
-    assert "UTF-8" in result.output
-    assert "Traceback" not in result.output
+    _assert_encoding_error(result.output, seed)
     assert not called
