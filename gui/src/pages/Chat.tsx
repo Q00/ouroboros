@@ -1125,6 +1125,7 @@ function Thread({ id }: { id: string }) {
   const seedReady = !!session.seed_ready || status === "seed_ready_to_write";
   const canRun = mode === "interview" && !!session.seed_yaml && status !== "running" && status !== "thinking" && status !== "done";
   const busyAction = (name: string) => acting && lastAction === name;
+  const showGitOffer = canRun && gitOffer && !busyAction("run");
   let questionNumber = 0;
   const auto = mode === "auto" ? (session.auto ?? null) : null;
   const autoLog = auto ? session.messages.find((message) => message.kind === "log") : undefined;
@@ -1299,6 +1300,19 @@ function Thread({ id }: { id: string }) {
           ) : null}
         </AnimatePresence>
 
+        {/* Hide the offer immediately during hand-off. Keep its reason for retry on a transient failure. */}
+        {showGitOffer ? (
+          <div className="next-step" role="alert">
+            <div>
+              <strong>{gitOffer === "no_commits" ? t("chat.git.noCommits.title") : t("chat.git.notRepo.title")}</strong>
+              <span>{gitOffer === "no_commits" ? t("chat.git.noCommits.body") : t("chat.git.notRepo.body")}</span>
+            </div>
+            <Button variant="primary" icon={<FolderGit2 size={15} aria-hidden />} onClick={() => void run("run", { prepare_git: true })}>
+              {gitOffer === "no_commits" ? t("chat.git.prepare.noCommits") : t("chat.git.prepare.notRepo")}
+            </Button>
+          </div>
+        ) : null}
+
         <AnimatePresence initial={false} mode="popLayout">
           {canWriteSeed && seedReady ? (
             <motion.div key="seed" className="next-step" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
@@ -1311,17 +1325,7 @@ function Thread({ id }: { id: string }) {
               </Button>
             </motion.div>
           ) : null}
-          {canRun && gitOffer ? (
-            <motion.div key="run-git" className="next-step" role="alert" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-              <div>
-                <strong>{gitOffer === "no_commits" ? t("chat.git.noCommits.title") : t("chat.git.notRepo.title")}</strong>
-                <span>{gitOffer === "no_commits" ? t("chat.git.noCommits.body") : t("chat.git.notRepo.body")}</span>
-              </div>
-              <Button variant="primary" icon={<FolderGit2 size={15} aria-hidden />} pending={busyAction("run")} onClick={() => void run("run", { prepare_git: true })}>
-                {gitOffer === "no_commits" ? t("chat.git.prepare.noCommits") : t("chat.git.prepare.notRepo")}
-              </Button>
-            </motion.div>
-          ) : canRun ? (
+          {canRun && !showGitOffer ? (
             <motion.div key="run" className="next-step" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
               <div>
                 <strong>{t("chat.next.run.title")}</strong>

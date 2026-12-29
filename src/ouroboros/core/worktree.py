@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
@@ -18,6 +19,7 @@ from ouroboros.config.loader import load_config
 from ouroboros.config.models import OrchestratorConfig
 from ouroboros.core.errors import ConfigError, OuroborosError
 from ouroboros.core.file_lock import file_lock
+from ouroboros.core.filesystem_capability import open_directory_anchor
 from ouroboros.core.project_identity import (
     ProjectIdentityGitVersionError,
     ProjectIdentityUnavailableError,
@@ -386,6 +388,56 @@ def _record_task_provenance(worktree_path: Path) -> None:
     marker.write_text(f"{worktree_path.name}\n", encoding="utf-8")
 
 
+_PROJECT_CONFIG_DIR = ".ouroboros"
+_IGNORED_PROJECT_CONFIG = "mechanical.toml"
+"""Per-project Ouroboros config that projects commonly keep git-ignored."""
+
+
+def _carry_ignored_project_config(source_dir: Path, target_dir: Path) -> None:
+    """Copy git-ignored per-project Ouroboros config into a task worktree.
+
+    ``git worktree add`` materializes tracked files only, so a project that keeps
+    ``.ouroboros/`` ignored left evaluate Stage 1 with no configured commands in
+    every task worktree. The file is copied only when it is still ignored at the
+    destination, and an existing destination file is never replaced, so the
+    worktree stays clean and task-owned edits survive reuse. Neither the
+    directory nor the file is followed through a link, the copy is readable by its
+    owner only, and a failed write leaves
+    nothing behind that a later preparation would mistake for the config.
+    """
+    relative = f"{_PROJECT_CONFIG_DIR}/{_IGNORED_PROJECT_CONFIG}"
+    if not target_dir.is_dir() or not os.path.lexists(source_dir / relative):
+        return
+    if os.path.lexists(target_dir / relative):
+        return
+    try:
+        ignored = _run_git_process(["check-ignore", "-q", relative], target_dir)
+        if ignored.returncode == 1:  # not ignored; anything above 1 is a Git error
+            return
+        if ignored.returncode != 0:
+            raise OSError(f"git check-ignore exited with {ignored.returncode}")
+        with ExitStack() as held:
+            source_root = open_directory_anchor(source_dir)
+            held.callback(source_root.close)
+            source = source_root.descend(_PROJECT_CONFIG_DIR)
+            held.callback(source.close)
+            config = source.read_regular_file(_IGNORED_PROJECT_CONFIG)
+
+            target_root = open_directory_anchor(target_dir)
+            held.callback(target_root.close)
+            with suppress(FileExistsError):
+                os.mkdir(_PROJECT_CONFIG_DIR, 0o700, dir_fd=target_root.leaf_fd)
+            target = target_root.descend(_PROJECT_CONFIG_DIR)
+            held.callback(target.close)
+            carried = target.create_exclusive(_IGNORED_PROJECT_CONFIG, config.data)
+    except (OSError, WorktreeError) as exc:
+        # Best effort: a missing carry only degrades Stage 1 back to the detector.
+        log.warning("worktree.ignored_project_config_carry_failed", path=relative, error=str(exc))
+        return
+    if carried:
+        log.info("worktree.ignored_project_config_carried", path=relative, worktree=str(target_dir))
+
+
 def _lock_path(repo_name: str, durable_id: str) -> Path:
     root = _worktree_root() / ".locks" / repo_name
     root.mkdir(parents=True, exist_ok=True)
@@ -747,6 +799,10 @@ def prepare_task_workspace(
     owner = _acquire_lock(Path(workspace.lock_path), workspace)
     try:
         _ensure_worktree(repo_root, worktree_path, branch)
+        source_dir = Path(workspace.original_cwd)
+        _carry_ignored_project_config(
+            source_dir, worktree_path / _relative_subdir(repo_root, source_dir)
+        )
         if not allow_dirty:
             _ensure_clean_checkout(worktree_path)
     except BaseException:
