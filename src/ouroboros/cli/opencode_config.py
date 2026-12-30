@@ -108,7 +108,6 @@ def _debug_paths_config_dir() -> Path | None:
             [str(opencode), "debug", "paths"],
             capture_output=True,
             check=False,
-            text=True,
             timeout=5,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
@@ -117,8 +116,13 @@ def _debug_paths_config_dir() -> Path | None:
         return None
     for line in result.stdout.splitlines():
         parts = line.split(None, 1)
-        if len(parts) == 2 and parts[0] == "config":
-            return _expand_config_dir(parts[1])
+        if len(parts) == 2 and parts[0] == b"config":
+            # OpenCode emits UTF-8. Lossy or locale-based decoding can redirect writes.
+            try:
+                raw = parts[1].decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+            return _expand_config_dir(raw)
     return None
 
 
