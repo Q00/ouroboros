@@ -554,6 +554,12 @@ class TestRemoveDataDir:
 class TestUninstallCLI:
     """Integration tests for the uninstall command."""
 
+    @pytest.fixture(autouse=True)
+    def _isolate_opencode(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Explicit paths and OpenCode's own path discovery bypass the mocked home.
+        monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "opencode"))
+
     def test_nothing_to_remove(self, tmp_path: Path) -> None:
         with (
             patch("pathlib.Path.home", return_value=tmp_path),
@@ -603,7 +609,8 @@ class TestUninstallCLI:
         assert "has been removed" in result.output
         assert not data_dir.exists()
 
-    def test_keep_data_preserves_data_dir(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    def test_keep_data_preserves_data_dir(self, tmp_path: Path, option: str) -> None:
         home_dir = tmp_path / "home"
         home_dir.mkdir()
         project_dir = tmp_path / "project"
@@ -612,17 +619,20 @@ class TestUninstallCLI:
 
         data_dir = home_dir / ".ouroboros"
         data_dir.mkdir()
-        (data_dir / "config.yaml").write_text("test")
+        config = data_dir / "config.yaml"
+        config.write_bytes(b"{}\n")
 
         with (
             patch("pathlib.Path.home", return_value=home_dir),
             patch("pathlib.Path.cwd", return_value=project_dir),
         ):
-            result = runner.invoke(app, ["--keep-data", "-y"])
+            result = runner.invoke(app, ["--keep-data", option])
 
-        assert result.exit_code == 0
-        assert data_dir.exists()
-        assert not project_config.exists()
+        assert result.exit_code == 0, result.output
+        assert "Project config" in result.output
+        assert "Data directory" not in result.output
+        assert config.read_bytes() == b"{}\n"
+        assert project_config.exists() == (option == "--dry-run")
 
     @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
     def test_keep_data_from_home_preserves_state(self, tmp_path: Path, option: str) -> None:
