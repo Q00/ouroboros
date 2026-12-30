@@ -3,6 +3,7 @@
 import hashlib
 import json
 from typing import Literal
+import unicodedata
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -58,6 +59,12 @@ class InterpretationProposal(BaseModel):
         return value
 
 
+def _comparison_key(text: str) -> str:
+    """Match canonical spellings across case folding without changing the proposal."""
+    decomposed = unicodedata.normalize("NFD", text)
+    return unicodedata.normalize("NFD", decomposed.casefold())
+
+
 class ProviderOpening(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -65,10 +72,8 @@ class ProviderOpening(BaseModel):
 
     @model_validator(mode="after")
     def distinct(self) -> "ProviderOpening":
-        if (
-            self.interpretations[0].interpretation.casefold()
-            == self.interpretations[1].interpretation.casefold()
-        ):
+        first, second = self.interpretations
+        if _comparison_key(first.interpretation) == _comparison_key(second.interpretation):
             raise ValueError("interpretations must be distinct")
         return self
 
