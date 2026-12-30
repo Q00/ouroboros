@@ -384,7 +384,7 @@ class TestCheckCodexOauthAuth:
             (codex_home / "auth.json").mkdir(parents=True)
         return codex_home
 
-    def test_passes_when_codex_auth_json_exists_without_openai_key(self, tmp_path, monkeypatch):
+    def test_regular_auth_json_file_passes_without_openai_key(self, tmp_path, monkeypatch):
         codex_home = tmp_path / "codex-home"
         codex_home.mkdir()
         (codex_home / "auth.json").write_text("{}", encoding="utf-8")
