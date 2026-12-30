@@ -327,7 +327,7 @@ def _git(path: Path, *arguments: str) -> str:
         errors="replace",
         timeout=10,
     )
-    return completed.stdout.strip()
+    return completed.stdout.removesuffix("\n")
 
 
 def comparison_key(

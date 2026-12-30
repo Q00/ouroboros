@@ -164,7 +164,7 @@ def _evaluation(*passed: bool, seed: Seed | None = None) -> EvaluationSummary:
     )
 
 
-@pytest.mark.parametrize("name", ["한글", "문서"])
+@pytest.mark.parametrize("name", ["한글", "문서", "문서\u3000"])
 def test_project_baseline_preserves_utf8_git_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
