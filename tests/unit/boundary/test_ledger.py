@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import sys
@@ -34,6 +35,7 @@ from ouroboros.boundary.ledger import (
     BoundaryLeakError,
     BoundaryLedger,
     BoundaryOrderError,
+    Phase,
     RecoveryBound,
     RecoveryOff,
     RecoveryUndecidable,
@@ -319,6 +321,37 @@ async def test_admission_must_replay_after_the_seal(
         await ledger.record_admission("b", admission)
         assert [e.id for e in await ledger.events("b")] == [frozen.id, event.id]
     version_state(await ledger.events("b"))
+
+
+@pytest.mark.parametrize(("micros", "event_id"), [(-1, "c"), (0, "a")])
+async def test_refused_admission_preserves_replay_after_reopen(
+    tmp_path: Path, package, admission, monkeypatch, micros: int, event_id: str
+) -> None:
+    @asynccontextmanager
+    async def open_store():
+        store = EventStore(f"sqlite+aiosqlite:///{tmp_path / 'events.db'}")
+        await store.initialize()
+        try:
+            yield store
+        finally:
+            await store.close()
+
+    frozen = package_frozen_event("b", package).model_copy(update={"id": "b"})
+    event = admission_completed_event("b", admission).model_copy(
+        update={"timestamp": frozen.timestamp + timedelta(microseconds=micros), "id": event_id}
+    )
+    monkeypatch.setattr("ouroboros.boundary.ledger.admission_completed_event", lambda *_: event)
+    async with open_store() as store:
+        await store.append(frozen)
+        ledger = BoundaryLedger(store)
+        before = await ledger.events("b")
+        with pytest.raises(BoundaryOrderError, match="replay"):
+            await ledger.record_admission("b", admission)
+
+    async with open_store() as reopened:
+        rows = await BoundaryLedger(reopened).events("b")
+        assert rows == before
+        assert version_state(rows).phase is Phase.FROZEN
 
 
 async def test_candidate_must_replay_after_the_last_binding(
