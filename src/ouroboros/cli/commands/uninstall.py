@@ -557,7 +557,20 @@ def uninstall(
         pass
 
     ooo_dir = cwd / ".ouroboros"
-    if ooo_dir.exists():
+    data_dir = Path.home() / ".ouroboros"
+    # Home data follows --keep-data even when reached through a project path.
+    remove_project = False
+    if ooo_dir != data_dir and ooo_dir.exists():
+        try:
+            remove_project = not ooo_dir.samefile(data_dir)
+        except FileNotFoundError:
+            # A project can exist without a home data directory.
+            remove_project = True
+        except OSError:
+            manual_cleanup.append(
+                f"Project config ({ooo_dir} — could not verify directory identity)"
+            )
+    if remove_project:
         targets.append(f"Project config ({ooo_dir}/)")
 
     bridge_plugin_dir = opencode_config_dir() / "plugins" / "ouroboros-bridge"
@@ -577,12 +590,16 @@ def uninstall(
             ):
                 targets.append(f"OpenCode bridge plugin entry in {opencode_config}")
 
-    data_dir = Path.home() / ".ouroboros"
     if not keep_data and data_dir.exists():
         targets.append("Data directory (~/.ouroboros/)")
 
     if not targets and not manual_cleanup:
-        console.print("[green]Nothing to remove — Ouroboros is not installed.[/green]\n")
+        if keep_data and data_dir.exists():
+            console.print(
+                "[green]Nothing to remove — keeping ~/.ouroboros/ (--keep-data).[/green]\n"
+            )
+        else:
+            console.print("[green]Nothing to remove — Ouroboros is not installed.[/green]\n")
         raise typer.Exit()
 
     if targets:
@@ -639,9 +656,8 @@ def uninstall(
         if any("CLAUDE.md" in t for t in targets):
             failed.append("CLAUDE.md block")
 
-    if not _remove_project_dir(cwd, dry_run=False):
-        if any("Project config" in t for t in targets):
-            failed.append(f"{cwd}/.ouroboros/")
+    if remove_project and not _remove_project_dir(cwd, dry_run=False):
+        failed.append(f"{ooo_dir}/")
 
     if any("OpenCode bridge plugin" in t for t in targets) and not _remove_opencode_bridge_plugin(
         dry_run=False

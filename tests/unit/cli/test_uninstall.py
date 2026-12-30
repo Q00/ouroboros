@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -603,11 +604,11 @@ class TestUninstallCLI:
         assert not data_dir.exists()
 
     def test_keep_data_preserves_data_dir(self, tmp_path: Path) -> None:
-        # Use separate dirs for home and project to avoid path overlap
         home_dir = tmp_path / "home"
         home_dir.mkdir()
         project_dir = tmp_path / "project"
-        project_dir.mkdir()
+        project_config = project_dir / ".ouroboros"
+        project_config.mkdir(parents=True)
 
         data_dir = home_dir / ".ouroboros"
         data_dir.mkdir()
@@ -621,6 +622,100 @@ class TestUninstallCLI:
 
         assert result.exit_code == 0
         assert data_dir.exists()
+        assert not project_config.exists()
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    def test_keep_data_from_home_preserves_state(self, tmp_path: Path, option: str) -> None:
+        data = tmp_path / ".ouroboros"
+        state = data / "data" / "auto_example.json"
+        state.parent.mkdir(parents=True)
+        state.write_bytes(b'{"saved": true}\n')
+        config = data / "config.yaml"
+        config.write_bytes(b"{}\n")
+        # Keep another target so execution cannot pass by exiting early.
+        mcp = tmp_path / ".claude" / "mcp.json"
+        mcp.parent.mkdir()
+        mcp.write_text('{"mcpServers": {"ouroboros": {}}}', encoding="utf-8")
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert "Project config" not in result.output
+        assert "Data directory" not in result.output
+        assert state.read_bytes() == b'{"saved": true}\n'
+        assert config.read_bytes() == b"{}\n"
+        servers = json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]
+        assert ("ouroboros" in servers) == (option == "--dry-run")
+
+    def test_keep_data_recognizes_an_alias_of_home(self, tmp_path: Path) -> None:
+        (tmp_path / "child").mkdir()
+        data = tmp_path / ".ouroboros"
+        data.mkdir()
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path / "child" / ".."),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert "--keep-data" in result.output
+        assert "not installed" not in result.output
+        assert data.is_dir()
+
+    @pytest.mark.parametrize("blocked", [False, True])
+    def test_shared_directory_is_removed_once_as_home_data(
+        self, tmp_path: Path, blocked: bool
+    ) -> None:
+        data = tmp_path / ".ouroboros"
+        data.mkdir()
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+            patch("ouroboros.cli.commands.uninstall.shutil.rmtree", wraps=shutil.rmtree) as remove,
+        ):
+            if blocked:
+                remove.side_effect = PermissionError("busy")
+            result = runner.invoke(app, ["--yes"])
+
+        assert "Project config" not in result.output
+        assert "Data directory" in result.output
+        remove.assert_called_once_with(data)
+        assert data.exists() == blocked
+        assert result.exit_code == (1 if blocked else 0), result.output
+        assert ("partially removed" in result.output) == blocked
+
+    def test_project_cleanup_without_home_data(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        config = project / ".ouroboros"
+        config.mkdir(parents=True)
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert not config.exists()
+
+    def test_uncertain_project_identity_preserves_files(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        config = project / ".ouroboros"
+        config.mkdir(parents=True)
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project),
+            patch("pathlib.Path.samefile", side_effect=PermissionError("denied")),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 1, result.output
+        assert "Manual cleanup required" in result.output
+        assert config.exists()
 
     def test_expected_cleanup_failure_exits_nonzero(self, tmp_path: Path) -> None:
         """Automation must distinguish partial uninstall from complete cleanup."""
