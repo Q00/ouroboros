@@ -26,6 +26,9 @@ from ouroboros.providers.base import LLMAdapter
 _ARTIFACT_BASE_DIR = Path.home() / ".ouroboros" / "artifacts"
 _OUTPUT_EXCERPT_HEAD = 500
 _OUTPUT_EXCERPT_TAIL = 2000
+# Give QA a separate per-stream budget, weighted toward failure diagnostics.
+_CHECK_EXCERPT_HEAD = 1024
+_CHECK_EXCERPT_TAIL = 3072
 _OUTCOME_LINE_LIMIT = 8
 
 
@@ -164,7 +167,8 @@ def _last_nonempty_lines(text: str, *, limit: int = _OUTCOME_LINE_LIMIT) -> str:
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "(no output)"
-    return "\n".join(lines[-limit:])
+    # A single line (for example, a JSON report) can contain the entire log.
+    return truncate_head_tail("\n".join(lines[-limit:]))
 
 
 def _quote_command(command: tuple[str, ...]) -> str:
@@ -271,7 +275,7 @@ def _render_run_summary(run: VerificationRunArtifact) -> list[str]:
         run.final_outcome,
     ]
     if run.stderr_excerpt:
-        lines.extend(["Stderr Excerpt:", run.stderr_excerpt])
+        lines.extend(["Stderr Excerpt:", truncate_head_tail(run.stderr_excerpt)])
     return lines
 
 
@@ -465,13 +469,13 @@ async def build_verification_artifacts(
                 stderr_path=str(stderr_path),
                 stdout_excerpt=truncate_head_tail(
                     result.stdout,
-                    head=_OUTPUT_EXCERPT_HEAD,
-                    tail=_OUTPUT_EXCERPT_TAIL,
+                    head=_CHECK_EXCERPT_HEAD,
+                    tail=_CHECK_EXCERPT_TAIL,
                 ),
                 stderr_excerpt=truncate_head_tail(
                     result.stderr,
-                    head=_OUTPUT_EXCERPT_HEAD,
-                    tail=_OUTPUT_EXCERPT_TAIL,
+                    head=_CHECK_EXCERPT_HEAD,
+                    tail=_CHECK_EXCERPT_TAIL,
                 ),
                 final_outcome=_last_nonempty_lines(combined_output),
                 is_integrated=check_type == CheckType.TEST,

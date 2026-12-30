@@ -10,6 +10,7 @@ import pytest
 
 from ouroboros.evaluation.mechanical import CommandResult, MechanicalConfig
 from ouroboros.evaluation.verification_artifacts import (
+    VerificationArtifacts,
     _auto_detect_mechanical_toml,
     build_verification_artifacts,
 )
@@ -29,8 +30,63 @@ def _git_diff_side_effect(command: tuple[str, ...]) -> str:
     raise AssertionError(f"Unexpected git command: {command}")
 
 
+async def _build_with_test_output(tmp_path: Path, result: CommandResult) -> VerificationArtifacts:
+    config = MechanicalConfig(test_command=("pytest",), working_dir=tmp_path)
+
+    async def run(command: tuple[str, ...], **_kwargs: object) -> CommandResult:
+        if command == ("pytest",):
+            return result
+        return CommandResult(0, _git_diff_side_effect(command), "")
+
+    with (
+        patch("ouroboros.evaluation.verification_artifacts._ARTIFACT_BASE_DIR", tmp_path),
+        patch("ouroboros.evaluation.verification_artifacts.has_mechanical_toml", return_value=True),
+        patch(
+            "ouroboros.evaluation.verification_artifacts.build_mechanical_config",
+            return_value=config,
+        ),
+        patch("ouroboros.evaluation.verification_artifacts.run_command", new=run),
+    ):
+        return await build_verification_artifacts("measured", "", tmp_path)
+
+
 class TestBuildVerificationArtifacts:
     """Tests for raw-log verification artifact generation."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    async def test_qa_receives_middle_measurement(self, tmp_path: Path, stream: str) -> None:
+        from ouroboros.mcp.tools.qa import _build_qa_user_prompt
+
+        measurement = "CASE_17: observed=42"
+        output = "setup\n" * 100 + measurement + "\n" + "tail\n" * 500
+        result = (
+            CommandResult(0, output, "") if stream == "stdout" else CommandResult(0, "", output)
+        )
+        evidence = await _build_with_test_output(tmp_path, result)
+
+        prompt = _build_qa_user_prompt(
+            evidence.artifact, "test_output", "Verify case 17", reference=evidence.reference
+        )
+        assert measurement not in evidence.artifact
+        assert output in evidence.reference
+        assert measurement in prompt
+
+    @pytest.mark.asyncio
+    async def test_large_single_line_preserves_raw_log_and_failure_tail(
+        self, tmp_path: Path
+    ) -> None:
+        output = "start" + "λ" * 10000 + "failure detail"
+        evidence = await _build_with_test_output(tmp_path, CommandResult(1, "", output))
+
+        (run,) = evidence.runs
+        assert not run.passed
+        assert Path(run.stderr_path).read_text(encoding="utf-8") == output
+        for excerpt in (run.stderr_excerpt, run.final_outcome):
+            assert excerpt.startswith("start")
+            assert "(truncated)" in excerpt
+            assert excerpt.endswith("failure detail")
+            assert len(excerpt) <= 4096 + len("\n\n... (truncated) ...\n\n")
 
     @pytest.mark.asyncio
     async def test_persists_raw_outputs_and_renders_canonical_summary(
