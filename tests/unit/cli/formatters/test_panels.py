@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
 from ouroboros.cli.formatters.panels import (
     error_panel,
@@ -100,6 +101,17 @@ class TestErrorPanel:
 
 class TestSuccessPanel:
     """Tests for success_panel function."""
+
+    def test_renders_strings_as_markup_and_text_literally(self) -> None:
+        console = Console(color_system=None, width=80)
+        message = "[bold]seed[/bold]:smile:"
+        with console.capture() as markup:
+            console.print(success_panel(message))
+        with console.capture() as literal:
+            console.print(success_panel(Text(message)))
+
+        assert "seed😄" in markup.get()
+        assert message in literal.get()
 
     def test_creates_panel_instance(self) -> None:
         """Test that success_panel returns a Panel instance."""

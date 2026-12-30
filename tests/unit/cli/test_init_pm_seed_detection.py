@@ -5,6 +5,7 @@ pm_seed YAML is auto-detected and asks whether to use it for the dev interview.
 """
 
 from io import StringIO
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -594,12 +595,22 @@ class TestStartCommandPathResolution:
     """Tests for starting the dev interview from a PM artifact path."""
 
     @pytest.mark.parametrize("context", [None, "Custom context"])
-    def test_selected_seed_filename_and_context_keep_brackets(
-        self, tmp_path: Path, context: str | None
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "pm_seed_[demo].json",
+            pytest.param(
+                "pm_seed_[draft]:smile:.json",
+                marks=pytest.mark.skipif(os.name == "nt", reason="Windows reserves colons"),
+            ),
+        ],
+    )
+    def test_selected_seed_filename_and_context_are_literal(
+        self, tmp_path: Path, context: str | None, filename: str
     ) -> None:
         seeds = tmp_path / ".ouroboros" / "seeds"
         seeds.mkdir(parents=True)
-        seed = seeds / "pm_seed_[demo].json"
+        seed = seeds / filename
         seed.write_text(
             '{"pm_id": "demo", "product_name": "Demo", "goal": "Show [preview] UI"}',
             encoding="utf-8",

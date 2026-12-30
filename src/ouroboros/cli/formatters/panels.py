@@ -5,6 +5,7 @@ and success messages with consistent styling.
 """
 
 from rich.panel import Panel
+from rich.text import Text
 
 from ouroboros.cli.formatters import console
 
@@ -82,7 +83,7 @@ def error_panel(
 
 
 def success_panel(
-    message: str,
+    message: str | Text,
     title: str = "Success",
     *,
     expand: bool = False,
@@ -90,15 +91,20 @@ def success_panel(
     """Create a success panel with green styling.
 
     Args:
-        message: Message content to display.
+        message: Rich markup string or literal Text to display without reparsing.
         title: Panel title.
         expand: Whether to expand panel to full width.
 
     Returns:
         Configured Rich Panel.
     """
+    content = (
+        Text.assemble(message, style="success")
+        if isinstance(message, Text)
+        else f"[success]{message}[/]"
+    )
     return Panel(
-        f"[success]{message}[/]",
+        content,
         title=f"[bold green]{title}[/]",
         border_style="green",
         expand=expand,
@@ -135,11 +141,11 @@ def print_error(message: str, title: str = "Error") -> None:
     console.print(error_panel(message, title))
 
 
-def print_success(message: str, title: str = "Success") -> None:
+def print_success(message: str | Text, title: str = "Success") -> None:
     """Print a success message in a panel.
 
     Args:
-        message: Message content to display.
+        message: Rich markup string or literal Text to display without reparsing.
         title: Panel title.
     """
     console.print(success_panel(message, title))

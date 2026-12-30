@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
 import click
-from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 from rich.text import Text
 import structlog
@@ -1227,13 +1226,13 @@ def start(
                         )
                         if selected:
                             context = _load_pm_seed_as_context(selected)
-                            print_success(f"Using PM seed: {escape(selected.name)}")
+                            print_success(Text(f"Using PM seed: {selected.name}"))
                 else:
                     # No context provided — offer PM seed as primary option
                     selected = _prompt_pm_seed_selection(pm_seeds)
                     if selected:
                         context = _load_pm_seed_as_context(selected)
-                        print_success(f"Using PM seed: {escape(selected.name)}")
+                        print_success(Text(f"Using PM seed: {selected.name}"))
 
         if not context:
             console.print("[bold cyan]Welcome to Ouroboros Interview![/]")
