@@ -1083,7 +1083,10 @@ class TestConfigValidate:
     ) -> None:
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
-        monkeypatch.chdir(tmp_path)
+        # Keep the working directory separate so stripping "~/" fails this test.
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        monkeypatch.chdir(work_dir)
         config = tmp_path / ".ouroboros" / "config.yaml"
         config.parent.mkdir()
         binary = tmp_path / "private-bin" / backend
