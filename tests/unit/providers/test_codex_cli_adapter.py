@@ -1708,6 +1708,26 @@ class TestCodexCliLLMAdapter:
         assert context["codex_auth_json_exists"] is False
         assert context["codex_config_toml_exists"] is True
 
+    @pytest.mark.parametrize(
+        ("directory", "auth_exists", "config_exists"),
+        [("auth.json", True, False), ("config.toml", False, True)],
+    )
+    def test_codex_auth_context_counts_directories_as_existing_paths(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        directory: str,
+        auth_exists: bool,
+        config_exists: bool,
+    ) -> None:
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        (tmp_path / directory).mkdir()
+
+        context = CodexCliLLMAdapter._codex_auth_context()
+
+        assert context["codex_auth_json_exists"] is auth_exists
+        assert context["codex_config_toml_exists"] is config_exists
+
     def test_codex_auth_context_handles_an_inaccessible_file(self) -> None:
         with patch.object(Path, "exists", side_effect=[PermissionError, True]):
             context = CodexCliLLMAdapter._codex_auth_context()
