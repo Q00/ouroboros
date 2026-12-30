@@ -897,7 +897,7 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
         if item_type in {"agent_message", "reasoning", "todo_list"}:
             if event_type == "item.started":
                 return
-            content = self._extract_text(item)
+            content = self._completed_message_text(item)
             if content:
                 self._on_message("thinking", content)
             return
@@ -968,7 +968,7 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
             stdout_bytes, stderr_bytes = await process.communicate()
         stdout = stdout_bytes.decode("utf-8", errors="replace")
         stderr = stderr_bytes.decode("utf-8", errors="replace")
-        stdout_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        stdout_lines = self._legacy_stdout_lines(stdout, process.returncode)
         stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
         session_id = self._extract_session_id(stdout_lines)
         last_content = ""
@@ -1389,6 +1389,20 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
             )
         )
 
+    def _legacy_stdout_lines(self, stdout: str, returncode: int | None) -> list[str]:
+        """Match streaming JSONL boundaries without splitting Unicode inside a string."""
+        if self._provider_name == "codex_cli" and returncode == 0:
+            records = stdout.split("\n")
+        else:
+            records = stdout.splitlines()
+        return [line.strip() for line in records if line.strip()]
+
+    def _completed_message_text(self, item: dict[str, Any]) -> str:
+        """Use the same message body for the Codex callback and final answer."""
+        if self._provider_name != "codex_cli" or item.get("type") != "agent_message":
+            return self._extract_text(item)
+        return _agent_message_text(item)
+
     def _completion_fallback(
         self,
         returncode: int | None,
@@ -1408,7 +1422,7 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
                 continue
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = self._extract_text(item.get("text") or item.get("content"))
+                text = self._completed_message_text(item)
                 if text:
                     return text
         return ""
@@ -1444,6 +1458,20 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
                 provider=self._provider_name,
             )
         )
+
+
+def _agent_message_text(value: object) -> str:
+    """Read the first nonempty text field, never a part's type or identifier."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = (_agent_message_text(part) for part in value)
+        return "\n".join(part for part in parts if part)
+    if isinstance(value, dict):
+        for key in ("text", "content", "output_text"):
+            if key in value and (text := _agent_message_text(value[key])):
+                return text
+    return ""
 
 
 __all__ = ["CodexCliLLMAdapter"]

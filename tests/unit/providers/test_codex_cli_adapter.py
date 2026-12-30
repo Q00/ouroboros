@@ -1138,6 +1138,48 @@ class TestCodexCliLLMAdapter:
         assert result.value.raw_response["session_id"] == "t1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("process_type", [_FakeProcess, _LegacyFakeProcess])
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({"text": "  ", "content": [{"text": "new"}]}, "new"),
+            ({"content": [{"type": "output_text", "text": ""}]}, ""),
+            ({"content": [{"type": "text"}, {"type": "text", "text": "new"}]}, "new"),
+            (
+                {"text": "first\u0085second\u2028third\u2029last"},
+                "first\u0085second\u2028third\u2029last",
+            ),
+        ],
+        ids=["blank-text", "empty-part", "mixed-parts", "unicode-separators"],
+    )
+    async def test_codex_reply_and_callbacks_preserve_message_text(
+        self,
+        process_type: type[_FakeProcess] | type[_LegacyFakeProcess],
+        fields: dict[str, Any],
+        expected: str,
+    ) -> None:
+        events = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "old"}},
+            {"type": "item.completed", "item": {"type": "agent_message", **fields}},
+            {"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 4}},
+        ]
+        stdout = "\r\n".join(json.dumps(event, ensure_ascii=False) for event in events)
+        seen: list[tuple[str, str]] = []
+        adapter = CodexCliLLMAdapter(
+            cli_path="/unused/codex", on_message=lambda kind, text: seen.append((kind, text))
+        )
+        with patch("asyncio.create_subprocess_exec", return_value=process_type(stdout=stdout)):
+            result = await adapter.complete(
+                [Message(role=MessageRole.USER, content="Question")],
+                CompletionConfig(model="default"),
+            )
+
+        assert result.is_ok
+        assert result.value.content == (expected or "old")
+        assert result.value.usage.total_tokens == 11
+        assert seen == [("thinking", "old")] + ([("thinking", expected)] if expected else [])
+
+    @pytest.mark.asyncio
     async def test_codex_fallback_uses_last_reply_even_if_it_looks_like_an_event_name(self) -> None:
         items = [
             {"type": "agent_message", "text": "Earlier reply"},
