@@ -27,6 +27,7 @@ from ouroboros.observability.logging import (
     get_current_config,
     get_logger,
     is_configured,
+    release_file_logging_under,
     reset_logging,
     set_console_logging,
     unbind_context,
@@ -47,7 +48,12 @@ def reset_logging_state() -> Any:
 def temp_log_dir() -> Any:
     """Create a temporary directory for log files."""
     with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
+        directory = Path(tmpdir)
+        try:
+            yield directory
+        finally:
+            # This directory is removed before reset_logging_state tears down.
+            release_file_logging_under(directory)
 
 
 class TestLogMode:
@@ -149,11 +155,10 @@ class TestConfigureLogging:
             assert config is not None
             assert config.mode == LogMode.PROD
 
-    def test_configure_env_mode_defaults_to_dev(self) -> None:
+    def test_configure_env_mode_defaults_to_dev(self, temp_log_dir: Path) -> None:
         """configure_logging defaults to dev mode if env not set."""
-        with patch.dict(os.environ, {}, clear=True):
-            # Remove OUROBOROS_LOG_MODE if it exists
-            os.environ.pop("OUROBOROS_LOG_MODE", None)
+        home = {"HOME": str(temp_log_dir), "USERPROFILE": str(temp_log_dir)}
+        with patch.dict(os.environ, home, clear=True):
             configure_logging()
             config = get_current_config()
             assert config is not None
@@ -200,6 +205,51 @@ class TestConfigureLogging:
 
         captured = capsys.readouterr()
         assert "test.console.fallback" in captured.err
+
+
+class TestReleaseFileLogging:
+    def test_releases_only_our_log_and_prevents_reopening(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        configure_logging(LoggingConfig(log_dir=tmp_path / "logs"))
+        bound = get_logger().bind(component="test")
+        root = logging.getLogger()
+        owned = root.handlers[0]
+        assert isinstance(owned, logging.FileHandler)
+        other = logging.FileHandler(tmp_path / "other.log", encoding="utf-8")
+        root.addHandler(other)
+        try:
+            release_file_logging_under(tmp_path)
+
+            assert owned not in root.handlers
+            assert owned.stream is None
+            assert other in root.handlers
+            assert not other.stream.closed
+            config = get_current_config()
+            assert config is not None and not config.enable_file_logging
+
+            path = tmp_path / "logs" / "ouroboros.log"
+            path.unlink()
+            bound.info("cached-logger")
+            get_logger().info("new-logger")
+            # A stdlib call may have selected the handler just before removal.
+            owned.handle(logging.makeLogRecord({"msg": "late-record"}))
+            stderr = capsys.readouterr().err
+            assert "cached-logger" in stderr and "new-logger" in stderr
+            assert not path.exists()
+        finally:
+            root.removeHandler(other)
+            other.close()
+
+    def test_preserves_active_log_outside_target(self, tmp_path: Path) -> None:
+        config = LoggingConfig(log_dir=tmp_path / "other")
+        configure_logging(config)
+
+        release_file_logging_under(tmp_path / "data")
+
+        assert get_current_config() == config
+        get_logger().info("still-active")
+        assert "still-active" in (config.log_dir / "ouroboros.log").read_text(encoding="utf-8")
 
 
 class TestGetLogger:

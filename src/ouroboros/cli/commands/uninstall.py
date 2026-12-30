@@ -333,7 +333,11 @@ def _remove_data_dir(dry_run: bool) -> bool:
         print_info("[dry-run] Would remove ~/.ouroboros/")
         return True
 
+    from ouroboros.observability.logging import release_file_logging_under
+
     try:
+        # CLI startup can open our own log, which blocks deletion on Windows.
+        release_file_logging_under(data_dir)
         shutil.rmtree(data_dir)
     except OSError:
         print_warning("Could not fully remove ~/.ouroboros/ — partial cleanup.")
