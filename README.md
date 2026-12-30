@@ -167,7 +167,7 @@ uv run --python 3.13 --no-sync pytest
   Main sponsor · <a href="https://www.megacode.ai/">www.megacode.ai</a>
 </p>
 
-For [company sponsorships and in-kind support](https://ouroboros.page/#sponsorship), contact [partner@ourolabs.ai](mailto:partner@ourolabs.ai).
+For [company sponsorships and in-kind support](https://ouroboros.page/#sponsorship), contact [sanggyu.lee@ourolabs.ai](mailto:sanggyu.lee@ourolabs.ai).
 
 ## Activity
 
