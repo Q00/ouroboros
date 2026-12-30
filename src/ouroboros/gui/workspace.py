@@ -62,6 +62,14 @@ def _git(
     )
 
 
+def git_output(cwd: str, *args: str) -> str:
+    """Best-effort stdout for the console's read-only Git queries."""
+    try:
+        return _git(cwd, *args).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 def _nearest_git_entry(cwd: str) -> Path | None:
     """The closest folder, ``cwd`` or a parent, holding a ``.git`` entry of any kind.
 
@@ -248,6 +256,7 @@ __all__ = [
     "GitPrepareError",
     "GitState",
     "folder_changes",
+    "git_output",
     "git_state",
     "is_internal_path",
     "prepare_git",

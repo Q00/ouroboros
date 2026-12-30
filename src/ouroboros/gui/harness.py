@@ -1591,20 +1591,9 @@ def _correction_payload(session: dict[str, Any], message_id: str, text: str) -> 
 
 def _run_result(cwd: str, run_session_id: object) -> dict[str, Any] | None:
     """Where a finished run left its work: the task worktree, its branch and changed files."""
-    import subprocess
-
     if not cwd or not isinstance(run_session_id, str) or not run_session_id:
         return None
-    try:
-        listing = subprocess.run(  # noqa: S603 - fixed git arguments
-            ["git", "-C", cwd, "worktree", "list", "--porcelain"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        ).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    listing = workspace.git_output(cwd, "worktree", "list", "--porcelain")
     worktree = branch = None
     for block in listing.split("\n\n"):
         fields = dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
@@ -1615,19 +1604,13 @@ def _run_result(cwd: str, run_session_id: object) -> dict[str, Any] | None:
     if worktree is None:
         return None
 
-    def git(*args: str) -> str:
-        try:
-            return subprocess.run(  # noqa: S603 - fixed git arguments
-                ["git", *args], capture_output=True, text=True, timeout=10, check=False
-            ).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
-
-    base = git("-C", cwd, "rev-parse", "HEAD").strip()
+    base = workspace.git_output(cwd, "rev-parse", "HEAD").strip()
     committed = (
-        git("-C", worktree, "diff", "--name-only", f"{base}...HEAD").splitlines() if base else []
+        workspace.git_output(worktree, "diff", "--name-only", f"{base}...HEAD").splitlines()
+        if base
+        else []
     )
-    pending = workspace.status_paths(git("-C", worktree, "status", "--porcelain"))
+    pending = workspace.status_paths(workspace.git_output(worktree, "status", "--porcelain"))
     # Every path git reports, nothing hidden: both counts come from these lists.
     files = sorted({name for name in [*committed, *pending] if name})
     return {
