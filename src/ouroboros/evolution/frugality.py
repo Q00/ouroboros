@@ -322,6 +322,9 @@ def _git(path: Path, *arguments: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        # Git for Windows emits UTF-8 paths even when Python defaults to CP949.
+        encoding="utf-8",
+        errors="replace",
         timeout=10,
     )
     return completed.stdout.strip()

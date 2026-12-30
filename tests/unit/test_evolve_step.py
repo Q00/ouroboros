@@ -757,7 +757,6 @@ def create_clean_git_project(path: Path) -> Path:
             cwd=path,
             check=True,
             capture_output=True,
-            text=True,
         )
     (path / "README.md").write_text("benchmark fixture\n", encoding="utf-8")
     for command in (("add", "README.md"), ("commit", "-m", "test baseline")):
@@ -766,7 +765,6 @@ def create_clean_git_project(path: Path) -> Path:
             cwd=path,
             check=True,
             capture_output=True,
-            text=True,
         )
     return path
 
