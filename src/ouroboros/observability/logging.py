@@ -40,7 +40,7 @@ Usage:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 import logging
 from logging.handlers import TimedRotatingFileHandler
@@ -872,6 +872,26 @@ def configure_logging(config: LoggingConfig | None = None) -> None:
         )
         _current_config = config
         _configured = True
+
+
+def release_file_logging_under(directory: Path) -> None:
+    """Close the active Ouroboros log if it is inside a directory being removed."""
+    global _current_config, _live_generation
+
+    with _sink_lock:
+        handler = _live_generation.file_handler
+        if not isinstance(handler, _SynchronizedTimedRotatingFileHandler):
+            return
+        if not Path(handler.baseFilename).resolve().is_relative_to(directory.resolve()):
+            return
+
+        # Keep logging configured so cached and new loggers cannot reopen the file.
+        _live_generation = replace(_live_generation, file_handler=None)
+        if _current_config is not None:
+            _current_config = _current_config.model_copy(update={"enable_file_logging": False})
+        handler.retire()
+        logging.getLogger().removeHandler(handler)
+        handler.close()
 
 
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
