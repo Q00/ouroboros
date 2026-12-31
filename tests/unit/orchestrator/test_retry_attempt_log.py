@@ -168,6 +168,10 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "[<A object at 0x7f0000000010>, <A object at 0x7f0000000010>]",
             "[<A object at 0x7f0000000010>, <A object at 0x7f0000000020>]",
         ),
+        (
+            "expected /tmp/pytest-of-user/pytest-3/a0/f\nactual /tmp/pytest-of-user/pytest-3/a0/f",
+            "expected /tmp/pytest-of-user/pytest-3/a0/f\nactual /tmp/pytest-of-user/pytest-4/a0/f",
+        ),
         # Whole outputs of 2,000 characters: the time grew by one, the count lost one.
         (
             "12 mismatches\n" + "x" * 1965 + "\n1 failed in 9.90s\n\n\n",
@@ -572,6 +576,8 @@ def test_letters_of_several_bytes_and_nested_quotes_leak_nothing(change: Any, la
     ("value", "printed"),
     [
         ("expected & E result SECRET_42", "expected &\nE result%2\nE   0SECRET_42"),
+        ("Expected: SECRET_42", "Expected:%2\nE%200SECRET_42"),
+        ("Expected: SECRET_42", "Expected:%2\n&gt; %45\\x200SECRET_42"),
         ("a E & b SECRET_42", "a%2\nE   0E &\n> b%2\n- - 0SECRET_42"),
         ("run \\\ntest SECRET_42", "run \\\ntest\\\n> x20SECRET_42"),
         ("100% ab c SECRET_42", "100%\nab%\n> 20c\\x\nE E 20SECRET_42"),
@@ -634,7 +640,15 @@ def test_text_that_looks_encoded_next_to_a_value_leaks_nothing(
 
 
 @pytest.mark.parametrize(
-    "value", ["Expected: +--++--+", "Expected: ✅❌✅❌", "result => [[], {}]", "50 %+-+-+"]
+    "value",
+    [
+        "Expected: +--++--+",
+        "Expected: ✅❌✅❌",
+        "result => [[], {}]",
+        "50 %+-+-+",
+        "Expected 42\\①",
+        "\\42+--++--+",
+    ],
 )
 def test_the_signs_a_value_ends_in_do_not_outlast_a_cut(value: str) -> None:
     spec = AcceptanceCriterionSpec(
@@ -867,6 +881,17 @@ async def test_a_stuck_worker_still_stops_early(tmp_path: Any) -> None:
     prompts = await _dispatches(tmp_path, ["9 failed in 1.2s", "9 failed in 3.4s"])
 
     assert len(prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_path_that_stops_matching_keeps_the_retries(tmp_path: Any) -> None:
+    def compared(first: int, second: int) -> str:
+        paths = [f"/tmp/pytest-of-user/pytest-{run}/test_copy0/file" for run in (first, second)]
+        return "expected {}\nactual {}".format(*paths)
+
+    changing = [compared(3, 3), compared(3, 4), compared(5, 5), compared(5, 6)]
+    assert len(await _dispatches(tmp_path, changing)) == 4
+    assert len(await _dispatches(tmp_path, [compared(3, 4), compared(7, 8)])) == 2
 
 
 @pytest.mark.asyncio

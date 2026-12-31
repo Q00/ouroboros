@@ -322,18 +322,18 @@ _RUN_NOISE: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], 
     ),
     (re.compile(r"(?m)^( *(?:not )?ok \d+.*\n +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
     (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
-    # The numbered directory of a pytest run.
-    (
-        re.compile(
-            r"(?<![\w.~/-])((?:(?:/private)?(?:/var)?/tmp|(?:/private)?/var/folders/\w+/\w+/T)"
-            r"/pytest-of-[^/\s]+)/pytest-\d+(?=/)"
-        ),
-        r"\1",
-    ),
 )
-_OBJECT_ADDRESS_RE = re.compile(
-    r"(<(?:[\w.]+ object|(?:function|generator object|coroutine object) [\w.<>]+))"
-    r" at (0x[0-9a-fA-F]{6,16})(?=>)"
+_RUN_NAMES = (
+    # Object addresses.
+    re.compile(
+        r"(<(?:[\w.]+ object|(?:function|generator object|coroutine object) [\w.<>]+) at )"
+        r"0x[0-9a-fA-F]{6,16}(?=>)"
+    ),
+    # The numbered directory of a pytest run.
+    re.compile(
+        r"(?<![\w.~/-])((?:(?:/private)?(?:/var)?/tmp|(?:/private)?/var/folders/\w+/\w+/T)"
+        r"/pytest-of-[^/\s]+/pytest-)\d+(?=/)"
+    ),
 )
 _MAX_LOG_ENTRY_CHARS = 600
 
@@ -347,11 +347,14 @@ def output_fingerprint(output: str) -> str:
 def _without_run_noise(text: str) -> str:
     for pattern, replacement in _RUN_NOISE:
         text = pattern.sub(replacement, text)
-    # Addresses are numbered in order, so that one object stays told from two.
-    seen: dict[str, int] = {}
-    return _OBJECT_ADDRESS_RE.sub(
-        lambda match: f"{match[1]} at {seen.setdefault(match[2], len(seen))}", text
-    )
+    # Names that are new in every run are numbered in order, so that one object or
+    # directory stays told from two.
+    for pattern in _RUN_NAMES:
+        seen: dict[str, int] = {}
+        text = pattern.sub(
+            lambda match, seen=seen: f"{match[1]}{seen.setdefault(match[0], len(seen))}", text
+        )
+    return text
 
 
 @dataclass(frozen=True, slots=True)

@@ -81,6 +81,10 @@ _CUT_RE = re.compile(
     rf"{_CUT_ENCODING}(?:(?:{_STYLE}|[\ue010-\ue033])*(?P<break>{_LINE_BREAK})(?:{_STYLE}|\s)*|{_STYLE}+)"
 )
 _CUT_PREFIX_RE = re.compile(rf"(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*")
+_CUT_SPACE_RE = re.compile(rf"(?:{_STYLE}|\s)*")
+_CUT_STYLE_RE = re.compile(rf"{_STYLE}+")
+_LETTER_PREFIXES = frozenset("EIWFeiwf")
+_SIGN_PREFIXES = frozenset("+>~-")
 _CUT_AGAIN_RE = re.compile(rf"{_CUT_ENCODING}(?:{_STYLE}|{_LINE_BREAK})")
 _WHOLE_ENCODING_RE = re.compile(
     # ``\u`` in capitals is ``\U`` with four digits, which no text can be decoded with.
@@ -515,10 +519,17 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         targets.discard("")
         if targets:
             break
+        if any(char.isalnum() for char in hidden):
+            # Such as ``\42``, a quotation mark: what is compared is not what is read.
+            return HiddenValueReach.IN_TAIL
     else:
         return HiddenValueReach.CLEAR
-    compact = _normalized_contract_text(hidden, preserve_punctuation=True) or ""
-    ends_in_signs = not keep and not compact[-1:].isalnum()
+    # Whether the last character is one that is compared: a sign, for one, is not.
+    compared, shorter = (
+        _normalized_contract_text(part, preserve_punctuation=keep) or ""
+        for part in (hidden, hidden.rstrip()[:-1])
+    )
+    end_is_compared = len(compared) > len(shorter) and compared.startswith(shorter)
     # A copy inside a styling sequence is not visible and marks no visible place.
     styling = [
         match.span()
@@ -549,7 +560,9 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     else:
         return HiddenValueReach.IN_TAIL
     found = {
-        _reach_in_reading(*reading, targets, preserve_punctuation=keep, ends_in_signs=ends_in_signs)
+        _reach_in_reading(
+            *reading, targets, preserve_punctuation=keep, end_is_compared=end_is_compared
+        )
         for reading in readings
     }
     for reach in (HiddenValueReach.IN_TAIL, HiddenValueReach.MAY_START_EARLIER):
@@ -640,12 +653,41 @@ def _cuts(text: str) -> list[list[tuple[int, int] | int]]:
         while True:
             if _goes_on(before, match.group(1), text[end : end + _MAX_ENCODING_CHARS]):
                 choices.append((start, end))
-            if (prefix := _CUT_PREFIX_RE.match(text, end)) is None:
+            if (after := _past_prefix(text, end)) is None:
                 break
-            end = prefix.end()
+            end = after
         if choices:
             cuts.append([*choices, match.start("break")])
     return cuts
+
+
+def _past_prefix(text: str, start: int) -> int | None:
+    """Return the end of the line prefix at ``start``, whose characters may be encoded.
+
+    Encoded indentation counts as a prefix: it is also the start of the text.
+    """
+    if prefix := _CUT_PREFIX_RE.match(text, start):
+        return prefix.end()
+    char, end = _decoded_char(text, start)
+    if char in _LETTER_PREFIXES:
+        char, end = _decoded_char(text, end)
+        if not char.isspace():
+            return None
+    elif not char.isspace() and char not in _SIGN_PREFIXES:
+        return None
+    space = _CUT_SPACE_RE.match(text, end)
+    return space.end() if space else end
+
+
+def _decoded_char(text: str, start: int) -> tuple[str, int]:
+    """Read one character after any styling, encoded or not, and return its end."""
+    if style := _CUT_STYLE_RE.match(text, start):
+        start = style.end()
+    if encoded := _ENCODED_CHAR_RE.match(text, start):
+        decoded = _decode_contract_encodings(encoded[0])
+        if decoded is not None and len(decoded) == 1:
+            return decoded, encoded.end()
+    return text[start : start + 1] or "\0", start + 1
 
 
 def _goes_on(before: str, begun: str, rest: str) -> bool:
@@ -735,7 +777,7 @@ def _reach_in_reading(
     targets: set[str],
     *,
     preserve_punctuation: bool,
-    ends_in_signs: bool,
+    end_is_compared: bool,
 ) -> HiddenValueReach:
     keep = preserve_punctuation
     whole = _normalized_contract_text(text, preserve_punctuation=keep, mark_line_prefixes=True)
@@ -748,7 +790,7 @@ def _reach_in_reading(
     # the whole does not have, so the earlier of the two estimates counts.
     before = max(0, min(head, len(whole) - tail))
     first = before
-    if ends_in_signs:
+    if not end_is_compared:
         # The end of a copy is not compared, so it can lie behind the cut although
         # the last compared character does not.
         while first > 0 and whole[first - 1] in _MARKED_CHARS:
