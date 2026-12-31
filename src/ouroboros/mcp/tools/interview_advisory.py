@@ -175,25 +175,34 @@ def plugin_question_to_advise(
     return question if isinstance(question, str) and question.strip() else None
 
 
-def adopt_displayed_question(arguments: Mapping[str, Any], state: InterviewState) -> bool:
+def adopt_displayed_question(
+    arguments: Mapping[str, Any], state: InterviewState
+) -> tuple[InterviewState, bool]:
     """Record the question on screen as pending when advice is asked for it.
 
     After a ``parent_question_required`` hand-off the caller asked its own
     question, which the interview has not recorded. Without this, asking for
     help with it would generate a different question.
+
+    Returns the state to answer from and whether it has to be saved. A completed
+    interview, whose host asks a last question before the Seed, stays as it is:
+    only an answer reopens it, so the question joins a copy.
     """
-    if state.is_complete or (state.rounds and state.rounds[-1].user_response is None):
-        return False
+    if state.rounds and state.rounds[-1].user_response is None:
+        return state, False
     question = plugin_question_to_advise(arguments, state)
     if question is None:
-        return False
+        return state, False
+    saved = not state.is_complete
+    if not saved:
+        state = state.model_copy(deep=True)
     state.rounds.append(
         InterviewRound(
             round_number=state.current_round_number, question=question, user_response=None
         )
     )
     state.mark_updated()
-    return True
+    return state, saved
 
 
 def _attach_question_assist_requests(

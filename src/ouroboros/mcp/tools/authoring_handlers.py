@@ -3250,8 +3250,10 @@ class InterviewHandler:
                     )
                 return Result.ok(batch_view(state, arguments.get("batch_page_size")))
             merged = state.merge_turn_context(_normalized_turn_context(arguments))
-            if adopt_displayed_question(arguments, state) or merged:
-                merge_save_result = await engine.save_state(state)
+            stored = state
+            state, adopted = adopt_displayed_question(arguments, state)
+            if adopted or merged:
+                merge_save_result = await engine.save_state(stored)
                 if merge_save_result.is_err:
                     return Result.err(
                         MCPToolError(

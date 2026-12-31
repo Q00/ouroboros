@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from ouroboros.bigbang.interview import InterviewRound, InterviewState
+from ouroboros.bigbang.interview import InterviewRound, InterviewState, InterviewStatus
 from ouroboros.config import get_question_advisory_mode
 from ouroboros.config.loader import _load_env_file
 from ouroboros.core.types import Result
@@ -153,6 +153,31 @@ async def test_a_question_the_host_asked_itself_gets_the_panel(tmp_path: Path) -
     assert [entry.question for entry in state.rounds] == ["Which output format?"]
     assert "Which output format?" in later.content[0].text
     assert "question_advisory_subagents" not in later.meta
+
+
+@pytest.mark.asyncio
+async def test_advice_on_a_question_after_completion_leaves_the_interview_complete(
+    tmp_path: Path,
+) -> None:
+    handler = _handler(tmp_path)
+    engine = handler.interview_engine
+    state = (await engine.load_state("interview_on_demand")).unwrap()
+    state.rounds[-1].user_response = "answered"
+    state.status = InterviewStatus.COMPLETED
+    before = state.model_dump()
+    engine.ask_next_question = AsyncMock(side_effect=AssertionError("must not generate"))
+
+    response = await handler.handle(
+        {
+            "session_id": "interview_on_demand",
+            "question_advisory": True,
+            "last_question": "May the tool delete files?",
+        }
+    )
+
+    assert "May the tool delete files?" in response.unwrap().content[0].text
+    assert response.unwrap().meta["question_advisory_subagents"]
+    assert state.model_dump() == before
 
 
 @pytest.mark.asyncio
