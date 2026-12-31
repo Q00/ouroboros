@@ -315,12 +315,15 @@ class HiddenValueReach(Enum):
 
 
 def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenValueReach:
-    """Locate a normalized copy of ``hidden`` relative to the last ``tail_chars``.
+    """Locate a non-exact copy of ``hidden`` relative to the last ``tail_chars``.
 
-    Lengths are compared after normalization, where padding inside a copy is
-    gone, so no amount of whitespace moves a copy out of sight.
+    The text is searched as it is: every normalized copy that does not begin
+    where an exact one does was altered. Removing the exact copies first would
+    break up an altered copy that shares characters with one of them. Lengths are
+    compared after normalization, where padding inside a copy is gone, so no
+    amount of whitespace moves a copy out of sight.
     """
-    head = text[:-tail_chars]
+    tail_start = max(0, len(text) - tail_chars)
     keep = False
     target = _normalized_contract_text(hidden, preserve_punctuation=keep)
     if target == "":
@@ -330,22 +333,78 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         return HiddenValueReach.IN_TAIL
     if not target:
         return HiddenValueReach.CLEAR
+    exact = sorted({start for start, end in _exact_copies(text, (hidden,)) if end > tail_start})
     reach = HiddenValueReach.CLEAR
     for strip in (True, False):
         whole = _normalized_contract_text(
             text, preserve_punctuation=keep, strip_line_prefixes=strip
         )
-        before = _normalized_contract_text(
-            head, preserve_punctuation=keep, strip_line_prefixes=strip
+        head = _normalized_contract_text(
+            text[:tail_start], preserve_punctuation=keep, strip_line_prefixes=strip
         )
-        if whole is None or before is None:
+        offsets = _normalized_offsets(
+            text, exact, preserve_punctuation=keep, strip_line_prefixes=strip
+        )
+        if whole is None or head is None or offsets is None:
             return HiddenValueReach.IN_TAIL
-        found = whole.rfind(target)
-        if found >= 0 and found + len(target) > len(before):
-            return HiddenValueReach.IN_TAIL
-        if len(before) < len(target):
+        before = len(head)
+        known = set(offsets.values())
+        found = whole.find(target, max(0, before - len(target) + 1))
+        while found >= 0:
+            if found not in known:
+                return HiddenValueReach.IN_TAIL
+            found = whole.find(target, found + 1)
+        if before < len(target):
             reach = HiddenValueReach.MAY_START_EARLIER
     return reach
+
+
+def _normalized_offsets(
+    text: str,
+    positions: Iterable[int],
+    *,
+    preserve_punctuation: bool,
+    strip_line_prefixes: bool,
+) -> dict[int, int] | None:
+    """Map ordered positions in ``text`` to its normalized form, reading it once.
+
+    ``None`` when a part cannot be decoded.
+    """
+    offsets: dict[int, int] = {}
+    cursor = done = 0
+    for position in positions:
+        # The rest of the current line, whole lines, then the start of a line.
+        # Only the last two begin where a line prefix can stand.
+        line_end = text.find("\n", cursor, position) + 1 or position
+        last_line = max(line_end, text.rfind("\n", cursor, position) + 1)
+        mid_line = cursor > 0 and text[cursor - 1] != "\n"
+        for start, end, strip in (
+            (cursor, line_end, strip_line_prefixes and not mid_line),
+            (line_end, last_line, strip_line_prefixes),
+            (last_line, position, strip_line_prefixes),
+        ):
+            piece = _normalized_contract_text(
+                text[start:end],
+                preserve_punctuation=preserve_punctuation,
+                strip_line_prefixes=strip,
+            )
+            if piece is None:
+                return None
+            done += len(piece)
+        cursor = position
+        offsets[position] = done
+    return offsets
+
+
+def _exact_copies(text: str, values: Iterable[str | None]) -> list[tuple[int, int]]:
+    """Every occurrence of every supported form, overlapping ones included, in order."""
+    found: set[tuple[int, int]] = set()
+    for hidden in hidden_contract_variants(values):
+        start = text.find(hidden)
+        while start >= 0:
+            found.add((start, start + len(hidden)))
+            start = text.find(hidden, start + 1)
+    return sorted(found)
 
 
 def redact_hidden_contract_values(
@@ -365,14 +424,8 @@ def hidden_value_spans(text: str, values: Iterable[str | None]) -> list[tuple[in
     All of them are found in the text as it is: removing one copy first would
     leave the rest of another that overlaps it, with nothing left to recognize.
     """
-    found: list[tuple[int, int]] = []
-    for hidden in hidden_contract_variants(values):
-        start = text.find(hidden)
-        while start >= 0:
-            found.append((start, start + len(hidden)))
-            start = text.find(hidden, start + 1)
     merged: list[tuple[int, int]] = []
-    for start, end in sorted(found):
+    for start, end in _exact_copies(text, values):
         if merged and start < merged[-1][1]:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:

@@ -56,7 +56,11 @@ def _sanitize_fragment(
     if contains_unsupported_terminal_control(text):
         return ""
     hidden_values = (spec.verify_command, spec.output_assertion)
-    if contains_transformed_hidden_contract_value(text, hidden_values):
+    if contains_transformed_hidden_contract_value(text, hidden_values) or any(
+        transformed_value_reach(text, value, len(text)) is HiddenValueReach.IN_TAIL
+        for value in hidden_values
+        if value
+    ):
         return ""
     sanitized = redact_hidden_contract_values(text, hidden_values)
     return redact_and_truncate_text(sanitized, max_chars=max_chars)
@@ -79,14 +83,7 @@ def worker_output_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
         shown = _VERIFY_OUTPUT_TAIL_CHARS + sum(
             end - start for start, end in spans[len(spans) - min(removed, len(spans)) :]
         )
-        # Each value is searched for with only its own copies removed: removing
-        # another one first can break up the copy that carries it.
-        reach = [
-            transformed_value_reach(
-                redact_hidden_contract_values(window, (value,), replacement=_REMOVED), value, shown
-            )
-            for value in hidden
-        ]
+        reach = [transformed_value_reach(window, value, shown) for value in hidden]
         if HiddenValueReach.IN_TAIL in reach:
             return ""
         if len(window) == len(output) or HiddenValueReach.MAY_START_EARLIER not in reach:
@@ -304,10 +301,14 @@ _RUN_NOISE = (
     (re.compile(r"(?m)^(\s*[✓✔√] .*?) \d+(?:\.\d+)?m?s$"), r"\1"),
     # Object addresses and the random directory a temp helper creates.
     (re.compile(r"(<[^<>\n]*) at 0x[0-9a-fA-F]+"), r"\1"),
+    # Only beneath a temp root, and only a name that looks generated.
     (
-        re.compile(r"/tmp(?:[a-z0-9_]{8}|\.[A-Za-z0-9]{8,})(?=[/\s'\":]|$)|/pytest-\d+(?=/)"),
-        "",
+        re.compile(
+            r"(/tmp|/T)/(?:tmp(?=[a-z_]*\d)[a-z0-9_]{8}|tmp\.[A-Za-z0-9]{8,})(?=[/\s'\":]|$)"
+        ),
+        r"\1",
     ),
+    (re.compile(r"(/pytest-of-[^/\s]+)/pytest-\d+(?=/)"), r"\1"),
     # A log line's leading timestamp.
     (re.compile(r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,\dZ+:-]*\]?"), ""),
     # Headings padded to the terminal width.

@@ -114,6 +114,10 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("✖ p95 900ms", "✖ p95 200ms"),
         ("bar =====", "bar ==="),
         ("no file /tmp_output_a", "no file /tmp_output_b"),
+        ("FAILED tests/tmp_reports/test.py", "FAILED tests/tmp_results/test.py"),
+        ("FAILED tests/tmp_case1x/test.py", "FAILED tests/tmp_case2x/test.py"),
+        ("FAILED /tmp/tmp_reports/test.py", "FAILED /tmp/tmp_results/test.py"),
+        ("FAILED suites/pytest-7/test.py", "FAILED suites/pytest-8/test.py"),
         ("FAILED test_a\n" + "x" * 1986, "FAILED test_b\n" + "x" * 1986),
         ("FAILED test_a\n" + "pad\n" * 600, "FAILED test_b\n" + "pad\n" * 496 + "yy"),
         ("x" * 2100 + " 10 wrong", "x" * 2100 + " 1 wrong"),
@@ -164,7 +168,8 @@ def test_a_check_echoed_many_times_leaks_nothing(size: int) -> None:
     command = f"check {'a b ' * size}"[: size - 25] + " --expect SECRET_ANSWER_42"
     spec = AcceptanceCriterionSpec(description="ac", verify_command=command)
 
-    for repeats in range(1, 140):
+    # The longest command fills the examined window about 18 times over.
+    for repeats in range(1, 140 if size < 1_000 else 30):
         assert "SECRET" not in worker_output_tail(f"{command}\n" * repeats + "failed\n", spec)
 
 
@@ -214,6 +219,41 @@ def test_overlapping_hidden_values_are_removed_as_one(
     for padding in (0, 1_900, 1_970, 1_999, 2_100):
         tail = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
         assert not any(part in tail for part in ("SECRET", "ANSWER", "42", "strict", "cab"))
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "READY SECRET_ANSWER_42 READY  SECRET_ANSWER_42 READY",
+        "READY  SECRET_ANSWER_42 READY SECRET_ANSWER_42 READY",
+        "READY SECRET_ANSWER_42 READY SECRET_ANSWER_42 READY  SECRET_ANSWER_42 READY",
+    ],
+)
+def test_an_altered_copy_that_shares_words_with_an_exact_one_is_seen(printed: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="READY SECRET_ANSWER_42 READY"
+    )
+
+    for lead in ("", "detail\n" * 900):
+        for padding in (0, 1_900, 1_970, 1_985, 2_100):
+            output = f"{lead}{printed}\n" + "x" * padding
+            assert "SECRET" not in worker_output_tail(output, spec)
+            result = _rejected("", reason=output[-1_900:])
+            assert "SECRET" not in build_assertion_safe_retry_hint(
+                outcome=result.verify_gate_outcome, result=result, manifest=None, spec=spec
+            )
+
+
+def test_exact_copies_alone_keep_the_rest_of_the_output() -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py --all", output_assertion='say "READY 42"'
+    )
+    lines = ["E  check.py --all", '- say "READY 42" now', "2 of 9 failed", "+ 'check.py --all'"]
+
+    shown = worker_output_tail("\n".join(lines * 3), spec)
+
+    assert shown.count("2 of 9 failed") == 3
+    assert "check.py" not in shown and "READY" not in shown
 
 
 def test_a_failure_named_before_a_long_removed_command_is_compared() -> None:
