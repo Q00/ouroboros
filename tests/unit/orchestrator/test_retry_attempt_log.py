@@ -164,6 +164,10 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "   Start at  10:00:00\n   Duration  900ms (transform 9ms, setup 2ms)",
             "   Start at  10:00:00\n   Duration  900ms (transform 9ms, tests 2ms)",
         ),
+        (
+            "[<A object at 0x7f0000000010>, <A object at 0x7f0000000010>]",
+            "[<A object at 0x7f0000000010>, <A object at 0x7f0000000020>]",
+        ),
         # Whole outputs of 2,000 characters: the time grew by one, the count lost one.
         (
             "12 mismatches\n" + "x" * 1965 + "\n1 failed in 9.90s\n\n\n",
@@ -627,6 +631,28 @@ def test_text_that_looks_encoded_next_to_a_value_leaks_nothing(
         description="ac", verify_command="check.py", output_assertion=value
     )
     assert worker_output_tail(f"{printed}\n" + "z" * padding, spec) == ""
+
+
+@pytest.mark.parametrize(
+    "value", ["Expected: +--++--+", "Expected: ✅❌✅❌", "result => [[], {}]", "50 %+-+-+"]
+)
+def test_the_signs_a_value_ends_in_do_not_outlast_a_cut(value: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion=value
+    )
+    forms = (
+        value.upper(),
+        value.replace(" ", "  "),
+        value[:3] + "\n> " + value[3:],
+        value[:-6] + "".join(f"&#{ord(char)};" for char in value[-6:]),
+        value[:-3] + "\x1b[1m" + value[-3:],
+    )
+    for form in forms:
+        if form == value:
+            continue
+        for shown in range(1, 60):
+            tail = worker_output_tail(f"log line\n{form}\n" + "z" * (1_999 - shown), spec)
+            assert tail.strip("z\n") == ""
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

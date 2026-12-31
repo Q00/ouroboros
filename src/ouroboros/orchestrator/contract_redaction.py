@@ -517,6 +517,8 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
             break
     else:
         return HiddenValueReach.CLEAR
+    compact = _normalized_contract_text(hidden, preserve_punctuation=True) or ""
+    ends_in_signs = not keep and not compact[-1:].isalnum()
     # A copy inside a styling sequence is not visible and marks no visible place.
     styling = [
         match.span()
@@ -547,7 +549,8 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     else:
         return HiddenValueReach.IN_TAIL
     found = {
-        _reach_in_reading(*reading, targets, preserve_punctuation=keep) for reading in readings
+        _reach_in_reading(*reading, targets, preserve_punctuation=keep, ends_in_signs=ends_in_signs)
+        for reading in readings
     }
     for reach in (HiddenValueReach.IN_TAIL, HiddenValueReach.MAY_START_EARLIER):
         if reach in found:
@@ -732,6 +735,7 @@ def _reach_in_reading(
     targets: set[str],
     *,
     preserve_punctuation: bool,
+    ends_in_signs: bool,
 ) -> HiddenValueReach:
     keep = preserve_punctuation
     whole = _normalized_contract_text(text, preserve_punctuation=keep, mark_line_prefixes=True)
@@ -743,7 +747,14 @@ def _reach_in_reading(
     # A cut inside an escape sequence leaves both sides with characters that
     # the whole does not have, so the earlier of the two estimates counts.
     before = max(0, min(head, len(whole) - tail))
-    if any(_altered_copy_ends_in(whole, target, redacted, before) for target in targets):
+    first = before
+    if ends_in_signs:
+        # The end of a copy is not compared, so it can lie behind the cut although
+        # the last compared character does not.
+        while first > 0 and whole[first - 1] in _MARKED_CHARS:
+            first -= 1
+        first = max(0, first - 1)
+    if any(_altered_copy_ends_in(whole, target, redacted, first) for target in targets):
         return HiddenValueReach.IN_TAIL
     certain = sum(char not in _MARKED_CHARS for char in whole[:before])
     if certain < max(map(len, targets)):
