@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import random
 import shlex
 import textwrap
 from typing import Any
@@ -11,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from ouroboros.core.seed import AcceptanceCriterionSpec
+from ouroboros.orchestrator import contract_redaction
 from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
 from ouroboros.orchestrator.parallel_executor_models import ACExecutionOutcome, ACExecutionResult
 from ouroboros.orchestrator.retry_hints import (
@@ -103,6 +106,8 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("render finished in 9.2s", "render finished in 1.3s"),
         ("expected 0xff got 0x01", "expected 0xff got 0x02"),
         ("mismatch at 0x10", "mismatch at 0x80"),
+        ("FAIL\nLatency 9s", "FAIL\nLatency 2s"),
+        ("FAIL Latency 9s", "FAIL Latency 2s"),
         ("expected offset < 16, failed at 0x20", "expected offset < 16, failed at 0x11"),
         (
             "2026-01-01T00:00:00Z != expected 2026-01-03T00:00:00Z",
@@ -278,6 +283,46 @@ def test_a_runner_prefix_does_not_hide_a_line_with_its_own_leading_letter(prefix
     ):
         for padding in range(1_900, 2_000, 10):
             assert "SECRET" not in worker_output_tail(f"{echo}\n" + "x" * padding, spec)
+
+
+@pytest.mark.parametrize("prefix", ["E   ", "> ", "- E "])
+@pytest.mark.parametrize("width", range(10, 40, 3))
+def test_a_wrapped_and_prefixed_value_leaks_nothing(prefix: str, width: int) -> None:
+    command = """python -c 'E = 0; assert E == 42, "SECRET_42"'"""
+    spec = AcceptanceCriterionSpec(description="ac", verify_command=command)
+    echo = textwrap.indent(textwrap.fill(command, width=width), prefix)
+
+    for padding in (0, *range(1_900, 2_000, 10)):
+        assert "SECRET" not in worker_output_tail(f"{echo}\n" + "x" * padding, spec)
+
+
+def test_every_reading_of_line_prefixes_is_searched() -> None:
+    """Compare the single pass with trying each combination of kept characters."""
+    rng = random.Random(7)
+    marks = {mark: char for char, mark in contract_redaction._PREFIX_MARKS.items()}
+    letters = "ew" + "".join(mark for mark, char in marks.items() if char in "EW")
+    for _ in range(3_000):
+        marked = "".join(rng.choice(letters) for _ in range(rng.randrange(1, 9)))
+        target = "".join(rng.choice("ew") for _ in range(rng.randrange(1, 5)))
+        cut = rng.randrange(len(marked) + 1)
+        start = rng.randrange(len(marked) + 1)
+        end = rng.randrange(start, len(marked) + 1)
+
+        expected = False
+        for kept in itertools.product((True, False), repeat=len(marked)):
+            if any(not keep and char not in marks for keep, char in zip(kept, marked, strict=True)):
+                continue
+            places = [index for index, keep in enumerate(kept) if keep]
+            shown = "".join(marks.get(marked[i], marked[i]).casefold() for i in places)
+            for at in range(len(shown) - len(target) + 1):
+                used = places[at : at + len(target)]
+                expected |= (
+                    shown.startswith(target, at)
+                    and used[-1] >= cut
+                    and any(not start <= index < end for index in used)
+                )
+        spans = [(start, end)] if end > start else []
+        assert contract_redaction._altered_copy_ends_in(marked, target, spans, cut) is expected
 
 
 def test_exact_copies_alone_keep_the_rest_of_the_output() -> None:

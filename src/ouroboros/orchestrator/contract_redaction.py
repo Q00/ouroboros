@@ -54,9 +54,14 @@ _NUMERIC_ENTITY_RE = re.compile(r"&#(?:(?P<decimal>\d+)|[xX](?P<hex>[0-9a-fA-F]+
 _ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
 _ESCAPED_OCTAL_RUN_RE = re.compile(r"(?:\\[0-7]{1,3})+")
 _PERCENT_BYTE_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
-# Repeated, so that a runner's prefix before a value's own leading letter and the
-# value alone reduce to the same text.
-_LINE_PREFIX_RE = re.compile(r"(?m)^(?:[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?))+")
+_LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
+_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?))+")
+# Private-use stand-ins for characters that open a line and may be a runner's
+# prefix or the text itself.
+_PREFIX_MARKS = {char: chr(0xE000 + index) for index, char in enumerate("EIWF+>~-")}
+_MARKED_CHARS = {mark: char.casefold() for char, mark in _PREFIX_MARKS.items()}
+_MARK_PREFIXES = str.maketrans(_PREFIX_MARKS)
+_DROP_MARKS = dict.fromkeys(map(ord, _MARKED_CHARS))
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
     r"\\x(?![0-9a-f]{2})"
@@ -220,8 +225,13 @@ def _normalized_contract_text(
     *,
     preserve_punctuation: bool,
     strip_line_prefixes: bool = True,
+    mark_line_prefixes: bool = False,
 ) -> str | None:
-    """Normalize routine verifier-output transformations for leak detection."""
+    """Normalize routine verifier-output transformations for leak detection.
+
+    With ``mark_line_prefixes`` the characters that may be a line's prefix stay,
+    as ``_PREFIX_MARKS``. The length is then the one without stripping.
+    """
     unescaped = _decode_contract_encodings(text)
     if unescaped is None:
         return None
@@ -233,9 +243,14 @@ def _normalized_contract_text(
         for char in without_ansi
         if char in "\n\r\t" or unicodedata.category(char) not in {"Cc", "Cf", "Mn", "Me"}
     )
-    without_prefixes = (
-        _LINE_PREFIX_RE.sub("", without_ansi) if strip_line_prefixes else without_ansi
-    )
+    if mark_line_prefixes:
+        without_prefixes = _LINE_PREFIX_RUN_RE.sub(
+            lambda run: run[0].translate(_MARK_PREFIXES), without_ansi.translate(_DROP_MARKS)
+        )
+    elif strip_line_prefixes:
+        without_prefixes = _LINE_PREFIX_RE.sub("", without_ansi.translate(_DROP_MARKS))
+    else:
+        without_prefixes = without_ansi.translate(_DROP_MARKS)
     folded = "".join(char.casefold() for char in without_prefixes)
     if preserve_punctuation:
         return "".join(
@@ -243,7 +258,9 @@ def _normalized_contract_text(
             for char in folded
             if not char.isspace() and unicodedata.category(char) not in {"Cf", "Mn", "Me"}
         )
-    return "".join(char for char in folded if char.isalnum())
+    return "".join(
+        char for char in folded if char.isalnum() or _MARKED_CHARS.get(char, "").isalnum()
+    )
 
 
 def contains_unsupported_terminal_control(text: str) -> bool:
@@ -319,16 +336,16 @@ class HiddenValueReach(Enum):
 def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenValueReach:
     """Locate a non-exact copy of ``hidden`` relative to the last ``tail_chars``.
 
-    The text is searched as it is: every normalized copy that does not begin
-    where an exact one does was altered. Removing the exact copies first would
-    break up an altered copy that shares characters with one of them. Lengths are
-    compared after normalization, where padding inside a copy is gone, so no
-    amount of whitespace moves a copy out of sight.
+    The text is searched as it is: a normalized copy with any character outside
+    the exact ones, which are redacted, was altered. Removing the exact copies
+    first would break up an altered copy that shares characters with one of them.
+    Lengths are compared after normalization, where padding inside a copy is gone,
+    so no amount of whitespace moves a copy out of sight.
     """
     tail_start = max(0, len(text) - tail_chars)
     targets: set[str] = set()
     for keep in (False, True):
-        # Lines of the value can be prefixed, or joined with their own letters kept.
+        # The value itself can be shown without the prefixes of its own lines.
         for strip in (True, False):
             target = _normalized_contract_text(
                 hidden, preserve_punctuation=keep, strip_line_prefixes=strip
@@ -341,90 +358,95 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
             break
     else:
         return HiddenValueReach.CLEAR
-    longest = max(map(len, targets))
     # A copy inside a styling sequence is not visible and marks no visible place.
     styling = [
         match.span()
         for pattern in (_ANSI_ESCAPE_RE, _OSC_ESCAPE_RE)
         for match in pattern.finditer(text)
     ]
-    exact = sorted(
-        {
-            start
-            for start, end in _exact_copies(text, (hidden,))
-            if end > tail_start and not any(a < end and start < b for a, b in styling)
-        }
+    exact = _merged(
+        (start, end)
+        for start, end in _exact_copies(text, (hidden,))
+        if end > tail_start and not any(a < end and start < b for a, b in styling)
     )
-    line_end = text.find("\n", tail_start) + 1 or len(text)
-    reach = HiddenValueReach.CLEAR
-    for strip in (True, False):
-        whole = _normalized_contract_text(
-            text, preserve_punctuation=keep, strip_line_prefixes=strip
-        )
-        head = _normalized_contract_text(
-            text[:tail_start], preserve_punctuation=keep, strip_line_prefixes=strip
-        )
-        offsets = _normalized_offsets(
-            text, exact, preserve_punctuation=keep, strip_line_prefixes=strip
-        )
-        first_line = _normalized_contract_text(
-            text[tail_start:line_end], preserve_punctuation=keep, strip_line_prefixes=False
-        )
-        rest = _normalized_contract_text(
-            text[line_end:], preserve_punctuation=keep, strip_line_prefixes=strip
-        )
-        if whole is None or head is None or first_line is None or rest is None or offsets is None:
-            return HiddenValueReach.IN_TAIL
-        # A cut inside an escape sequence leaves both sides with characters that
-        # the whole does not have, so the earlier of the two estimates counts.
-        before = max(0, min(len(head), len(whole) - len(first_line) - len(rest)))
-        known = set(offsets.values())
-        for target in targets:
-            found = whole.find(target, max(0, before - len(target) + 1))
-            while found >= 0:
-                if found not in known:
-                    return HiddenValueReach.IN_TAIL
-                found = whole.find(target, found + 1)
-        if before < longest:
-            reach = HiddenValueReach.MAY_START_EARLIER
-    return reach
+    whole = _normalized_contract_text(text, preserve_punctuation=keep, mark_line_prefixes=True)
+    head = _normalized_length(text[:tail_start], preserve_punctuation=keep)
+    tail = _normalized_length(text[tail_start:], preserve_punctuation=keep)
+    redacted = _normalized_spans(text, exact, preserve_punctuation=keep)
+    if whole is None or head is None or tail is None or redacted is None:
+        return HiddenValueReach.IN_TAIL
+    # A cut inside an escape sequence leaves both sides with characters that
+    # the whole does not have, so the earlier of the two estimates counts.
+    before = max(0, min(head, len(whole) - tail))
+    if any(_altered_copy_ends_in(whole, target, redacted, before) for target in targets):
+        return HiddenValueReach.IN_TAIL
+    certain = sum(char not in _MARKED_CHARS for char in whole[:before])
+    if certain < max(map(len, targets)):
+        return HiddenValueReach.MAY_START_EARLIER
+    return HiddenValueReach.CLEAR
 
 
-def _normalized_offsets(
-    text: str,
-    positions: Iterable[int],
-    *,
-    preserve_punctuation: bool,
-    strip_line_prefixes: bool,
-) -> dict[int, int] | None:
-    """Map ordered positions in ``text`` to its normalized form, reading it once.
+def _altered_copy_ends_in(
+    marked: str, target: str, redacted: Iterable[tuple[int, int]], first: int
+) -> bool:
+    """Return whether a copy of ``target`` that is not all redacted ends at ``first`` or later.
+
+    A marked character can be part of the copy or be left out, separately for each
+    one. Every reading is followed at once: bit ``i`` of ``visible`` and ``any_copy``
+    says that some reading has matched ``target`` up to its character ``i``.
+    """
+    places: dict[str, int] = {}
+    for index, char in enumerate(target):
+        places[char] = places.get(char, 0) | 1 << index
+    complete = 1 << (len(target) - 1)
+    spans = iter(redacted)
+    start, end = next(spans, (len(marked), len(marked)))
+    any_copy = visible = 0
+    for index, char in enumerate(marked):
+        while index >= end and start < len(marked):
+            start, end = next(spans, (len(marked), len(marked)))
+        plain = _MARKED_CHARS.get(char)
+        here = places.get(char if plain is None else plain, 0)
+        extended = (any_copy << 1 | 1) & here
+        shown = (visible << 1) & here if start <= index < end else extended
+        if shown & complete and index >= first:
+            return True
+        if plain is not None:
+            extended |= any_copy & ~complete
+            shown |= visible & ~complete
+        any_copy, visible = extended, shown
+    return False
+
+
+def _normalized_length(text: str, *, preserve_punctuation: bool) -> int | None:
+    normalized = _normalized_contract_text(
+        text, preserve_punctuation=preserve_punctuation, strip_line_prefixes=False
+    )
+    return None if normalized is None else len(normalized)
+
+
+def _normalized_spans(
+    text: str, spans: Iterable[tuple[int, int]], *, preserve_punctuation: bool
+) -> list[tuple[int, int]] | None:
+    """Map ordered, separate spans of ``text`` to its normalized form, reading it once.
 
     ``None`` when a part cannot be decoded.
     """
-    offsets: dict[int, int] = {}
+    mapped: list[tuple[int, int]] = []
     cursor = done = 0
-    for position in positions:
-        # The rest of the current line, whole lines, then the start of a line.
-        # Only the last two begin where a line prefix can stand.
-        line_end = text.find("\n", cursor, position) + 1 or position
-        last_line = max(line_end, text.rfind("\n", cursor, position) + 1)
-        mid_line = cursor > 0 and text[cursor - 1] != "\n"
-        for start, end, strip in (
-            (cursor, line_end, strip_line_prefixes and not mid_line),
-            (line_end, last_line, strip_line_prefixes),
-            (last_line, position, strip_line_prefixes),
-        ):
-            piece = _normalized_contract_text(
-                text[start:end],
-                preserve_punctuation=preserve_punctuation,
-                strip_line_prefixes=strip,
+    for span in spans:
+        bounds = []
+        for position in span:
+            length = _normalized_length(
+                text[cursor:position], preserve_punctuation=preserve_punctuation
             )
-            if piece is None:
+            if length is None:
                 return None
-            done += len(piece)
-        cursor = position
-        offsets[position] = done
-    return offsets
+            done += length
+            cursor = position
+            bounds.append(done)
+        mapped.append((bounds[0], bounds[1]))
+    return mapped
 
 
 def _exact_copies(text: str, values: Iterable[str | None]) -> list[tuple[int, int]]:
@@ -455,8 +477,12 @@ def hidden_value_spans(text: str, values: Iterable[str | None]) -> list[tuple[in
     All of them are found in the text as it is: removing one copy first would
     leave the rest of another that overlaps it, with nothing left to recognize.
     """
+    return _merged(_exact_copies(text, values))
+
+
+def _merged(copies: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     merged: list[tuple[int, int]] = []
-    for start, end in _exact_copies(text, values):
+    for start, end in copies:
         if merged and start < merged[-1][1]:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
