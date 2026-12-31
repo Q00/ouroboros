@@ -784,6 +784,50 @@ class TestUninstallCLI:
             assert not plugin.exists()
         assert ("ouroboros" in json.loads(mcp.read_bytes())["mcpServers"]) == dry_run
 
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    @pytest.mark.parametrize("location", ["project", "skill", "alias"])
+    def test_keep_data_protects_bridge_from_recursive_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, location: str
+    ) -> None:
+        project = tmp_path / "project" / ".ouroboros"
+        skill = tmp_path / ".codex" / "skills" / "ouroboros"
+        project.mkdir(parents=True)
+        skill.mkdir(parents=True)
+        config_dir = project if location == "project" else skill
+        if location == "alias":
+            if os.name == "nt":
+                pytest.skip("Symlinks require Windows developer mode")
+            # Removing either the link's parent or its destination breaks the registration.
+            config_dir = project / "opencode"
+            config_dir.symlink_to(skill, target_is_directory=True)
+
+        bridge = config_dir / "plugins" / "ouroboros-bridge"
+        bridge.mkdir(parents=True)
+        marker = bridge / "index.ts"
+        marker.write_bytes(b"bridge")
+        config = tmp_path / ".ouroboros" / "opencode.json"
+        config.parent.mkdir()
+        original = json.dumps({"plugins": [str(bridge)]}).encode()
+        config.write_bytes(original)
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(config_dir))
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project.parent),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert config.read_bytes() == original
+        assert marker.read_bytes() == b"bridge"
+        assert "OpenCode bridge plugin" not in result.output
+        # Only the independent cleanup target should be listed and removed.
+        assert ("Project config" in result.output) == (location == "skill")
+        assert ("Codex rules and skills" in result.output) == (location == "project")
+        assert project.exists() == (option == "--dry-run" or location != "skill")
+        assert skill.exists() == (option == "--dry-run" or location != "project")
+
     def test_keep_data_removes_unreferenced_external_bridge(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

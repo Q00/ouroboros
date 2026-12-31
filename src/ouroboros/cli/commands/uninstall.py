@@ -491,30 +491,41 @@ def uninstall(
     manual_cleanup: list[str] = []
     data_dir = Path.home() / ".ouroboros"
 
-    try:
-        kept_root = data_dir.resolve(strict=True) if keep_data else None
-    except FileNotFoundError:
-        kept_root = None
-    except (OSError, RuntimeError) as exc:
-        print_warning("Could not verify the location of ~/.ouroboros/ — skipping uninstall.")
-        raise typer.Exit(1) from exc
+    kept_roots: set[Path] = set()
+
+    def protect(path: Path) -> None:
+        # Removing an ancestor of a symlink can break the saved path even if
+        # the directory it points to survives.
+        try:
+            kept_roots.update((path.absolute(), path.resolve(strict=True)))
+        except FileNotFoundError:
+            return
+        except (OSError, RuntimeError) as exc:
+            print_warning(f"Could not verify the location of {path} — skipping uninstall.")
+            raise typer.Exit(1) from exc
+
+    if keep_data:
+        protect(data_dir)
+
+    def overlaps_kept_root(path: Path) -> bool:
+        return any(path.is_relative_to(root) or root.is_relative_to(path) for root in kept_roots)
 
     def can_remove(path: Path) -> bool:
-        """Keep home data even when an integration reaches it through an alias."""
-        if kept_root is None:
+        """Exclude protected entries, their contents and recursive ancestors."""
+        if not kept_roots:
             return True
-        if ".." not in path.parts and path.is_relative_to(data_dir):
+        if ".." not in path.parts and overlaps_kept_root(path.absolute()):
             return False
         try:
             # unlink() removes the entry in its parent, even if the link points outside.
-            if path.parent.resolve(strict=True).is_relative_to(kept_root):
+            parent = path.parent.resolve(strict=True)
+            if any(parent.is_relative_to(root) for root in kept_roots):
                 return False
             target = path.resolve(strict=True)
         except (OSError, RuntimeError):
             manual_cleanup.append(f"{path} — could not verify location")
             return False
-        # Removing a whole directory must not remove a nested data root either.
-        return not (target.is_relative_to(kept_root) or kept_root.is_relative_to(target))
+        return not overlaps_kept_root(target)
 
     mcp_path = Path.home() / ".claude" / "mcp.json"
     remove_claude_mcp = mcp_path.exists() and can_remove(mcp_path)
@@ -555,7 +566,8 @@ def uninstall(
     # OPENCODE_CONFIG can point outside OPENCODE_CONFIG_DIR or vice versa.
     config_dir = opencode_config_dir()
     bridge_dir = config_dir / "plugins" / "ouroboros-bridge"
-    remove_bridge_dir = bridge_dir.exists() and can_remove(bridge_dir)
+    bridge_exists = bridge_dir.exists()
+    remove_bridge_dir = bridge_exists and can_remove(bridge_dir)
     opencode_config = _find_opencode_config()
     edit_config = opencode_config is not None and can_remove(opencode_config)
     remove_opencode_mcp = False
@@ -599,6 +611,10 @@ def uninstall(
                 f"OpenCode config ({opencode_config} — may be malformed or unreadable) "
                 "and bridge directory"
             )
+
+    # A retained bridge can also be inside a Codex skill or project config.
+    if keep_data and bridge_exists and not remove_bridge_dir:
+        protect(bridge_dir)
 
     rules, skills = _codex_artifact_paths()
     rules = [path for path in rules if can_remove(path)]
