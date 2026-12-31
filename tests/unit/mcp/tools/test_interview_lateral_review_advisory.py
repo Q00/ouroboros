@@ -3,6 +3,8 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from ouroboros.bigbang.ambiguity import AmbiguityScore, ComponentScore, ScoreBreakdown
 from ouroboros.bigbang.interview import InterviewRound, InterviewState
 from ouroboros.core.types import Result
@@ -27,6 +29,9 @@ from ouroboros.orchestrator.capabilities.interview_schemas import (
 # Derived, not hardcoded: these tests care that every declared lane is
 # dispatched, not how many lanes there happen to be.
 _ADVISORY_LANE_COUNT = len(_interview_question_advisory_fanout_metadata()["lanes"])
+
+
+pytestmark = pytest.mark.usefixtures("advisory_on_every_question")
 
 
 def _score(value: float) -> AmbiguityScore:

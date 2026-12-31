@@ -40,6 +40,9 @@ from ouroboros.orchestrator.capabilities.interview_schemas import (
     interview_data_evidence_answer_contract,
 )
 
+pytestmark = pytest.mark.usefixtures("advisory_on_every_question")
+
+
 QUESTION = "How many enterprise accounts asked for SSO last quarter?"
 
 

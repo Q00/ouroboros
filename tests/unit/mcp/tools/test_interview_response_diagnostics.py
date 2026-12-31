@@ -616,6 +616,7 @@ async def test_start_emits_response_diagnostic_event(tmp_path: Path) -> None:
         session_id="interview_diagnostics00001",
         question="What is the primary user persona?",
     )
+    assert "question_advisory_subagents" not in outcome.value.meta
     assert outcome.value.meta["interview_reasoning"]["pending_question"] is True
     assert outcome.value.meta["interview_reasoning"]["question_chars"] == len(
         "What is the primary user persona?"

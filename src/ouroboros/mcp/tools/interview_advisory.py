@@ -15,6 +15,8 @@ from __future__ import annotations
 from typing import Any
 
 from ouroboros.bigbang.ambiguity import AmbiguityScore, get_milestone
+from ouroboros.bigbang.interview import InterviewState
+from ouroboros.config import get_question_advisory_mode
 from ouroboros.mcp.host_context import QuestionDeliveryCapability, current_mcp_host_context
 from ouroboros.mcp.tools.fanout import FanoutRegistry
 from ouroboros.mcp.tools.question_advisory import attach_question_advisory
@@ -34,6 +36,50 @@ def _milestone_for_score(score: AmbiguityScore | None) -> str | None:
         return None
     milestone, _ = get_milestone(score.overall_score)
     return milestone.value
+
+
+_MILESTONE_RANKS = {
+    "initial": 0,
+    "progress": 1,
+    "refined": 2,
+    "ready": 3,
+}
+
+
+def _maybe_record_lateral_review_advisory(
+    state: InterviewState,
+    *,
+    previous_milestone: str | None,
+    score: AmbiguityScore | None,
+) -> dict[str, Any] | None:
+    """Return advisory meta for a first-time forward milestone transition.
+
+    This helper is intentionally deterministic and side-effect free: it only
+    computes whether the next response should carry an advisory. The caller
+    persists the advised milestone after it knows a question-bearing response
+    will actually be returned, so auto-complete and question-generation failure
+    paths do not consume the advisory without surfacing it.
+    """
+    if get_question_advisory_mode() == "on_demand":
+        return None
+    current_milestone = _milestone_for_score(score)
+    if previous_milestone is None or current_milestone is None:
+        return None
+
+    previous_rank = _MILESTONE_RANKS.get(previous_milestone)
+    current_rank = _MILESTONE_RANKS.get(current_milestone)
+    if previous_rank is None or current_rank is None or current_rank <= previous_rank:
+        return None
+
+    if current_milestone in state.lateral_review_advised_milestones:
+        return None
+
+    return {
+        "lateral_review_recommended": True,
+        "lateral_review_milestone": current_milestone,
+        "lateral_review_from_milestone": previous_milestone,
+        "lateral_review_reason": "first_forward_milestone_transition",
+    }
 
 
 def _build_code_investigation_request(
@@ -103,8 +149,14 @@ def _attach_question_assist_requests(
     opencode_mode: str | None = None,
     fanout_registry: FanoutRegistry | None = None,
     findings_store: Any | None = None,
+    requested: bool = False,
 ) -> None:
     """Attach the interview's code-fact request and its advisory fan-out.
+
+    The panel costs up to six child sessions and holds the question until they
+    all return, so by default a turn carries it only when this call ``requested``
+    it. ``clarification.question_advisory: every_question`` attaches it to every
+    question.
 
     The fan-out itself lives in ``question_advisory``, which serves every tool
     that declares a catalog — one implementation, so the interview and the PM
@@ -128,6 +180,12 @@ def _attach_question_assist_requests(
         question=question,
         last_question=last_question,
     )
+    if not requested and get_question_advisory_mode() == "on_demand":
+        meta["question_advisory_delivery_mode"] = "on_demand"
+        # The code-fact request starts no child session: the caller, such as the
+        # Console, answers it itself.
+        meta["code_investigation_request"] = code_request
+        return
     attach_question_advisory(
         meta,
         tool_name="ouroboros_interview",

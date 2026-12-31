@@ -39,7 +39,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import dotenv_values
 from pydantic import ValidationError as PydanticValidationError
@@ -652,6 +652,25 @@ def get_context_pack_enabled() -> bool:
         return load_config().execution.context_pack
     except ConfigError:
         return True
+
+
+def get_question_advisory_mode() -> Literal["on_demand", "every_question"]:
+    """When an interview question carries the advisory subagent panel.
+
+    Priority:
+        1. ``OUROBOROS_QUESTION_ADVISORY`` environment variable
+        2. config.yaml ``clarification.question_advisory``
+        3. ``on_demand``
+    """
+    env = os.environ.get("OUROBOROS_QUESTION_ADVISORY", "").strip().lower()
+    if env == "on_demand":
+        return "on_demand"
+    if env == "every_question":
+        return "every_question"
+    try:
+        return load_config().clarification.question_advisory
+    except ConfigError:
+        return "on_demand"
 
 
 def get_native_session_index_enabled() -> bool:

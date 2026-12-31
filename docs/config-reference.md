@@ -564,6 +564,7 @@ clarification:
   max_interview_rounds: 10    # Hard ceiling on clarification rounds
   model_tier: standard        # "frugal" | "standard" | "frontier"
   default_model: auto
+  question_advisory: on_demand  # "on_demand" | "every_question"
 ```
 
 | Option | Type | Default | Description |
@@ -572,6 +573,7 @@ clarification:
 | `max_interview_rounds` | `int >= 1` | `10` | Maximum number of question-answer rounds regardless of ambiguity score. |
 | `model_tier` | `"frugal"` \| `"standard"` \| `"frontier"` | `"standard"` | PAL tier used for the clarification phase. |
 | `default_model` | `string` | `"auto"` | Default model for interview and seed generation (see [`models`](#models)). Overridable via `OUROBOROS_CLARIFICATION_MODEL`. |
+| `question_advisory` | `"on_demand"` \| `"every_question"` | `"on_demand"` | When an interview question carries the advisory subagent panel. `on_demand` returns each question at once; a host gets the panel for the pending question by calling `ouroboros_interview` with `session_id` and `question_advisory: true`. `every_question` attaches the panel and the milestone lateral review to every question, which adds up to six child sessions per question. Overridable via `OUROBOROS_QUESTION_ADVISORY`. |
 
 ---
 
@@ -1180,6 +1182,7 @@ A project `.env` cannot set any of them.
 | `OUROBOROS_MODEL` | `models.default` | `auto`, a tier name, or a model id for every role. |
 | `OUROBOROS_PIN_MODELS` | `models.pin` | `1` runs persisted model ids; `0` resolves automatically. |
 | `OUROBOROS_CLARIFICATION_MODEL` | `clarification.default_model` | Model for interview and seed generation. |
+| `OUROBOROS_QUESTION_ADVISORY` | `clarification.question_advisory` | `on_demand` or `every_question`. Ignored in a project `.env`. |
 | `OUROBOROS_WONDER_MODEL` | `resilience.wonder_model` | Model for the Wonder phase. |
 | `OUROBOROS_REFLECT_MODEL` | `resilience.reflect_model` | Model for the Reflect phase. |
 | `OUROBOROS_SEMANTIC_MODEL` | `evaluation.semantic_model` | Model for Stage 2 semantic evaluation. |

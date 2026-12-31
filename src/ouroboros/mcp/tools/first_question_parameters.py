@@ -62,6 +62,16 @@ def first_question_parameters() -> tuple[MCPToolParameter, ...]:
             description="Optional native-host question capacity per presentation (1–5); repeat on resume and answers.",
         ),
         MCPToolParameter(
+            name="question_advisory",
+            type=ToolInputType.BOOLEAN,
+            required=False,
+            description=(
+                "Send true with session_id and no answer to get the pending question again "
+                "with its advisory subagent panel. The panel takes minutes, so request it only "
+                "when the person asks for more help or the choice is hard to undo."
+            ),
+        ),
+        MCPToolParameter(
             name="batch_reject",
             type=ToolInputType.BOOLEAN,
             required=False,
