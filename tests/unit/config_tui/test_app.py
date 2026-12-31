@@ -8,10 +8,12 @@ persistence layer.
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
 
 import pytest
+from textual.pilot import Pilot
 from textual.widgets import Collapsible, Input, OptionList, Select, Static, Switch
 
 from ouroboros.config.models import OrchestratorConfig, RuntimeProfileConfig
@@ -53,6 +55,26 @@ def app_env(monkeypatch):
         lambda backend: "gpt-9-test" if backend == "codex" else None,
     )
     return raw
+
+
+async def _click_visible(pilot: Pilot[None], selector: str) -> None:
+    # Pilot measures the target before a deferred scroll may have run.
+    pilot.app.query_one(selector).scroll_visible(animate=False, immediate=True)
+    await pilot.pause()
+    clicked = await pilot.click(selector)
+    assert clicked, f"Click missed {selector}"
+    await pilot.pause()
+
+
+async def _open_model_search(pilot: Pilot[None], select: Select) -> ModelSearchScreen:
+    select.value = SEARCH_SENTINEL
+    # The first pause may drain the previous screen while the modal is still mounting.
+    async with asyncio.timeout(30):
+        while True:
+            await pilot.pause()
+            screen = pilot.app.screen
+            if isinstance(screen, ModelSearchScreen) and screen.is_mounted:
+                return screen
 
 
 async def _run_app() -> SettingsApp:
@@ -204,10 +226,7 @@ async def test_save_routes_changes_through_validated_persistence(app_env, monkey
         runtime_select = pilot.app.query_one(f"#stage-runtime-{Stage.EXECUTE.value}", Select)
         runtime_select.value = INHERIT_SENTINEL  # clears the existing codex override
         await pilot.pause()
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#save-button")
     assert applied["orchestrator.runtime_backend"] == "codex"
     assert applied["llm.backend"] == "codex"
     assert applied["orchestrator.runtime_profile.stages.execute"] is None
@@ -287,10 +306,7 @@ async def test_save_failure_is_surfaced_inline(app_env, monkeypatch) -> None:
     async with app.run_test() as pilot:
         pilot.app.query_one("#global-runtime", Select).value = "codex"
         await pilot.pause()  # let the cascade settle before measuring layout
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#save-button")
         status = pilot.app.query_one("#status-bar", Static)
         assert "Save failed" in str(status.render())
 
@@ -411,11 +427,10 @@ async def test_minimax_discovery_preserves_saved_selection_and_custom_entry(
         assert select.value == legacy
         assert CUSTOM_SENTINEL in {value for _, value in select._options}
         if extra_count:
-            select.value = SEARCH_SENTINEL
+            search = await _open_model_search(pilot, select)
+            search.query_one("#search-input", Input).value = "minimax/MiniMax-M"
             await pilot.pause()
-            app.screen.query_one("#search-input", Input).value = "minimax/MiniMax-M"
-            await pilot.pause()
-            results = app.screen.query_one("#search-results", OptionList)
+            results = search.query_one("#search-results", OptionList)
             assert results.option_count == 2
             await pilot.press("escape")
             await pilot.pause()
@@ -490,14 +505,11 @@ async def test_search_modal_filters_and_applies_choice(app_env, monkeypatch) -> 
         await pilot.pause()
 
         model_select = pilot.app.query_one(f"#stage-model-{stage}", Select)
-        model_select.value = SEARCH_SENTINEL
-        await pilot.pause()
-        assert isinstance(pilot.app.screen, ModelSearchScreen)
-
-        search_input = pilot.app.screen.query_one("#search-input", Input)
+        search = await _open_model_search(pilot, model_select)
+        search_input = search.query_one("#search-input", Input)
         search_input.value = "anthropic"
         await pilot.pause()
-        results = pilot.app.screen.query_one("#search-results", OptionList)
+        results = search.query_one("#search-results", OptionList)
         assert results.option_count == 1
 
         results.highlighted = 0
@@ -523,8 +535,7 @@ async def test_search_modal_cancel_restores_previous_value(app_env, monkeypatch)
 
         model_select = pilot.app.query_one(f"#stage-model-{stage}", Select)
         assert model_select.value == "default"
-        model_select.value = SEARCH_SENTINEL
-        await pilot.pause()
+        await _open_model_search(pilot, model_select)
         await pilot.press("escape")
         await pilot.pause()
         assert model_select.value == "default"
@@ -557,18 +568,12 @@ async def test_preset_button_stages_models_default_only(app_env, monkeypatch) ->
     app = SettingsApp()
     async with app.run_test() as pilot:
         assert pilot.app.query_one("#models-default", Input).value == "auto"
-        pilot.app.query_one("#preset-frontier").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#preset-frontier")
-        await pilot.pause()
+        await _click_visible(pilot, "#preset-frontier")
         assert pilot.app.query_one("#models-default", Input).value == "frontier"
         status = pilot.app.query_one("#status-bar", Static)
         assert "frontier" in str(status.render())
         assert "Save" in str(status.render())  # staged, not saved
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#save-button")
     assert applied == {"models.default": "frontier"}
 
 
@@ -581,10 +586,7 @@ async def test_models_default_accepts_a_free_model_id_and_pin(app_env, monkeypat
         pilot.app.query_one("#models-default", Input).value = "claude-opus-5"
         pilot.app.query_one("#models-pin", Switch).value = True
         await pilot.pause()
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#save-button")
     assert applied == {"models.default": "claude-opus-5", "models.pin": True}
 
 
@@ -605,10 +607,7 @@ async def test_routing_preset_stages_runtime_for_every_stage(app_env) -> None:
     """One click stages a coherent multi-LLM routing across all four stages."""
     app = SettingsApp()
     async with app.run_test() as pilot:
-        pilot.app.query_one("#route-tri-vendor").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#route-tri-vendor")
-        await pilot.pause()
+        await _click_visible(pilot, "#route-tri-vendor")
         expected = {
             Stage.INTERVIEW: "claude",
             Stage.EXECUTE: "claude",
@@ -630,15 +629,8 @@ async def test_routing_preset_persists_stage_backends_on_save(app_env, monkeypat
     monkeypatch.setattr(persistence, "apply_config_values", lambda values: captured.update(values))
     app = SettingsApp()
     async with app.run_test(size=(120, 40)) as pilot:
-        pilot.app.query_one("#route-claude-verify").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#route-claude-verify")
-        await pilot.pause()
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#route-claude-verify")
+        await _click_visible(pilot, "#save-button")
     assert captured.get("orchestrator.runtime_profile.stages.evaluate") == "antigravity"
 
 
@@ -655,14 +647,8 @@ async def test_routing_preset_with_runtime_only_final_stage_persists_safely(
     monkeypatch.setattr(persistence, "apply_config_values", lambda values: captured.update(values))
     app = SettingsApp()
     async with app.run_test() as pilot:
-        pilot.app.query_one("#route-tri-vendor").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#route-tri-vendor")
-        await pilot.pause()
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#route-tri-vendor")
+        await _click_visible(pilot, "#save-button")
     # The runtime-only reflect=grok / evaluate=antigravity stages are persisted...
     assert captured.get("orchestrator.runtime_profile.stages.reflect") == "grok"
     assert captured.get("orchestrator.runtime_profile.stages.evaluate") == "antigravity"
@@ -702,10 +688,7 @@ async def test_runtime_only_agent_is_not_synced_to_llm_backend(app_env, monkeypa
     async with app.run_test() as pilot:
         pilot.app.query_one("#global-runtime", Select).value = "antigravity"
         await pilot.pause()
-        pilot.app.query_one("#save-button").scroll_visible(animate=False)
-        await pilot.pause()
-        await pilot.click("#save-button")
-        await pilot.pause()
+        await _click_visible(pilot, "#save-button")
     # The runtime backend is persisted, but the runtime-only agent is never
     # synced into the completion-only llm.backend field.
     assert captured.get("orchestrator.runtime_backend") == "antigravity"
