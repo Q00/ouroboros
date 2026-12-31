@@ -1,0 +1,152 @@
+"""Formal evaluation runs the verification command each criterion declares."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+import yaml
+
+from ouroboros.core.seed import AcceptanceCriterionSpec
+from ouroboros.core.types import Result
+from ouroboros.evaluation.consensus import _review_artifact
+from ouroboros.evaluation.executed_evidence import render_executed_evidence
+from ouroboros.evaluation.models import (
+    CheckResult,
+    CheckType,
+    EvaluationContext,
+    MechanicalDisposition,
+    MechanicalResult,
+    SemanticResult,
+)
+from ouroboros.mcp.tools.evaluation_handlers import EvaluateHandler
+from ouroboros.mcp.tools.evaluation_seed_commands import seed_command_evidence
+
+_PROJECT_TESTS = CheckResult(CheckType.TEST, passed=True, message="ok", executed=True)
+
+
+def _spec(command: str, **fields: object) -> AcceptanceCriterionSpec:
+    return AcceptanceCriterionSpec(description="works", verify_command=command, **fields)
+
+
+async def _check(spec: AcceptanceCriterionSpec, root: Path) -> CheckResult:
+    ((check,),) = await seed_command_evidence((spec,), root)
+    return check
+
+
+async def test_the_exit_status_and_the_declared_output_decide(tmp_path: Path) -> None:
+    passed = await _check(_spec("echo total 42", output_assertion="total 42"), tmp_path)
+    wrong_output = await _check(_spec("echo total 41", output_assertion="total 42"), tmp_path)
+    failed = await _check(_spec("echo broken; exit 3"), tmp_path)
+
+    no_file = await _check(_spec("exit 0", expected_artifacts=("report.md",)), tmp_path)
+
+    assert (no_file.passed, no_file.executed) == (False, True)
+    assert "report.md" in no_file.message
+    assert (passed.passed, passed.executed) == (True, True)
+    assert (wrong_output.passed, wrong_output.executed) == (False, True)
+    assert (failed.passed, failed.executed) == (False, True)
+    assert "broken" in failed.details["stdout_tail"]
+
+
+async def test_the_report_never_carries_the_command_or_the_expected_output(tmp_path: Path) -> None:
+    check = await _check(_spec("echo total 42", output_assertion="total 42"), tmp_path)
+
+    assert "total 42" not in repr(check)
+
+
+@pytest.mark.parametrize(
+    "command", ["no-such-command-here", "touch created-by-check", "sleep 30"], ids=str
+)
+async def test_a_command_that_cannot_judge_leaves_other_evidence_alone(
+    tmp_path: Path, command: str
+) -> None:
+    config = AsyncMock()
+    config.execution.run_verify_commands = True
+    config.execution.verify_command_timeout_seconds = 1
+    with patch("ouroboros.mcp.tools.evaluation_seed_commands.load_config", return_value=config):
+        check = await _check(_spec(command), tmp_path)
+
+    assert not check.executed
+    alone = MechanicalResult(passed=True, checks=()).with_recorded((check,))
+    assert alone.disposition is MechanicalDisposition.NO_EVIDENCE
+    beside_tests = MechanicalResult(passed=True, checks=(_PROJECT_TESTS,)).with_recorded((check,))
+    assert beside_tests.disposition is MechanicalDisposition.EXECUTED_PASS
+
+
+async def test_criteria_that_share_a_command_run_it_once(tmp_path: Path) -> None:
+    log = tmp_path / "log"
+    root = tmp_path / "project"
+    root.mkdir()
+    spec = _spec(f"echo run >> {log}")
+
+    evidence = await seed_command_evidence((spec, None, spec), root)
+
+    assert log.read_text() == "run\n"
+    assert evidence[0] == evidence[2] and evidence[0][0].executed
+    assert evidence[1] == ()
+
+
+async def test_turning_verify_commands_off_runs_nothing(tmp_path: Path) -> None:
+    config = AsyncMock()
+    config.execution.run_verify_commands = False
+    log = tmp_path / "log"
+    with patch("ouroboros.mcp.tools.evaluation_seed_commands.load_config", return_value=config):
+        assert await seed_command_evidence((_spec(f"touch {log}"),), tmp_path) == ((),)
+    assert not log.exists()
+
+
+def test_seed_evidence_belongs_to_its_criterion_and_reaches_the_reviewers() -> None:
+    check = CheckResult(CheckType.SEED_COMMAND, False, "failed", {"return_code": 1}, executed=True)
+    stage1 = MechanicalResult(passed=True, checks=(_PROJECT_TESTS,)).with_recorded((check,))
+    assert stage1.disposition is MechanicalDisposition.EXECUTED_FAIL
+    assert stage1.command_checks().disposition is MechanicalDisposition.EXECUTED_PASS
+    assert "verify_command of this criterion" in render_executed_evidence(stage1)
+
+    context = EvaluationContext(
+        execution_id="e", seed_id="s", current_ac="ac", artifact="a", recorded_checks=(check,)
+    )
+    assert "Seed verification command for this criterion: failed" in _review_artifact(context)
+
+
+async def test_a_project_without_tests_is_judged_by_its_seed_commands(tmp_path: Path) -> None:
+    """The reproduced defect: every working criterion was reported as unverified."""
+    (tmp_path / "greeting.txt").write_text("hello\n", encoding="utf-8")
+    seed = {
+        "goal": "A greeting",
+        "constraints": [],
+        "acceptance_criteria": [
+            {"description": "greets", "verify_command": "grep hello greeting.txt"},
+            {"description": "says bye", "verify_command": "grep bye greeting.txt"},
+        ],
+        "ontology_schema": {"name": "Greeting", "description": "A greeting", "fields": []},
+        "metadata": {"seed_id": "seed-greeting", "ambiguity_score": 0.1},
+    }
+    review = SemanticResult(
+        score=0.95,
+        ac_compliance=True,
+        goal_alignment=0.9,
+        drift_score=0.1,
+        uncertainty=0.1,
+        reasoning="Looks complete.",
+    )
+    with (
+        patch("ouroboros.evaluation.ensure_mechanical_toml", AsyncMock()),
+        patch(
+            "ouroboros.evaluation.pipeline.SemanticEvaluator.evaluate",
+            AsyncMock(return_value=Result.ok((review, []))),
+        ),
+    ):
+        outcome = await EvaluateHandler(event_store=AsyncMock()).handle(
+            {
+                "session_id": "run-1",
+                "artifact": "done",
+                "seed_content": yaml.safe_dump(seed),
+                "working_dir": str(tmp_path),
+            }
+        )
+
+    meta = outcome.unwrap().meta
+    assert [item["passed"] for item in meta["checklist"]] == [True, False]
+    assert meta["acceptance_state"] == "rejected"

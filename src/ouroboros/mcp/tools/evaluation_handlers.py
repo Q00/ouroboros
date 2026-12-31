@@ -43,6 +43,7 @@ from ouroboros.mcp.tools.evaluation_package_evidence import (
     evidence_for_criteria,
     recorded_checks_by_position,
 )
+from ouroboros.mcp.tools.evaluation_seed_commands import seed_command_evidence
 from ouroboros.mcp.tools.evaluation_stage1_report import (
     format_stage1_result,
     serialize_stage1_result,
@@ -853,6 +854,11 @@ class EvaluateHandler:
                         working_dir=str(working_dir),
                         error=str(exc),
                     )
+            seed_checks = await seed_command_evidence(contracts, working_dir)
+            recorded_checks = tuple(
+                recorded + declared
+                for recorded, declared in zip(recorded_checks, seed_checks, strict=True)
+            )
             mechanical_config = build_mechanical_config(working_dir)
             config = PipelineConfig(
                 mechanical=mechanical_config,

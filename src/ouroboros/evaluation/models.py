@@ -72,6 +72,8 @@ class CheckType(StrEnum):
     COVERAGE = "coverage"
     CHECK_PACKAGE = "check_package"
     """The controller's recorded check package decision for one criterion, not a command."""
+    SEED_COMMAND = "seed_command"
+    """The verification command the Seed declares for one criterion."""
 
 
 COMMAND_CHECK_TYPES: tuple[CheckType, ...] = (
@@ -82,6 +84,9 @@ COMMAND_CHECK_TYPES: tuple[CheckType, ...] = (
     CheckType.COVERAGE,
 )
 """The checks Stage 1 runs as project commands; the same for every criterion."""
+
+CRITERION_CHECK_TYPES = frozenset({CheckType.CHECK_PACKAGE, CheckType.SEED_COMMAND})
+"""Evidence for one criterion only; never shared with the others."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,11 +198,11 @@ class MechanicalResult:
     def with_recorded(self, recorded: tuple[CheckResult, ...]) -> "MechanicalResult":
         """This result plus checks the controller already ran for one criterion.
 
-        ``recorded`` holds ``CHECK_PACKAGE`` results only; the one classifier
+        ``recorded`` holds ``CRITERION_CHECK_TYPES`` results only; the one classifier
         (``disposition``) then decides over the command checks and them alike.
         """
-        if any(check.check_type is not CheckType.CHECK_PACKAGE for check in recorded):
-            raise ValueError("only check package results are recorded evidence")
+        if any(check.check_type not in CRITERION_CHECK_TYPES for check in recorded):
+            raise ValueError("only criterion checks are recorded evidence")
         commands = self.command_checks()
         combined = MechanicalResult(
             passed=commands.passed,
@@ -209,13 +214,13 @@ class MechanicalResult:
 
     def command_checks(self) -> "MechanicalResult":
         """This result without recorded criterion evidence: what every criterion shares."""
-        checks = tuple(c for c in self.checks if c.check_type is not CheckType.CHECK_PACKAGE)
+        checks = tuple(c for c in self.checks if c.check_type not in CRITERION_CHECK_TYPES)
         passed = self._commands_passed
         if passed is None:
             # For a directly constructed result, only a removed package failure
             # can explain an aggregate failure. __post_init__ checks retained rows.
             passed = self.passed or any(
-                c.check_type is CheckType.CHECK_PACKAGE for c in self.failed_checks
+                c.check_type in CRITERION_CHECK_TYPES for c in self.failed_checks
             )
         return MechanicalResult(
             passed=passed,
