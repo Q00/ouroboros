@@ -8207,10 +8207,8 @@ class TestParallelACExecutor:
         assert "do not emit a generic command_result wrapper" in runtime.last_prompt
         assert "Do not prefix it with [TASK_COMPLETE]" in runtime.last_prompt
         # A single-criterion run has no sibling work to fence off (#2754).
-        assert "You are responsible only for the current acceptance criterion" not in (
-            runtime.last_prompt
-        )
-        assert "Do not implement, test, document, or pre-create work" not in runtime.last_prompt
+        assert "You own the current acceptance criterion" not in (runtime.last_prompt)
+        assert "leave work that belongs only to them" not in runtime.last_prompt
         assert "sibling or future ACs" not in runtime.last_prompt
         whole_request_check = render_completion_check(WHOLE_REQUEST_REQUIREMENTS)
         assert whole_request_check in runtime.last_prompt
@@ -8281,7 +8279,7 @@ class TestParallelACExecutor:
         multi = await self._fat_harness_scope_prompt(criteria=("Implement AC 1", "Implement AC 2"))
         single = await self._fat_harness_scope_prompt(criteria=("Implement AC 1",))
 
-        sentence = "You are responsible only for the current acceptance criterion"
+        sentence = "You own the current acceptance criterion"
         assert sentence in multi
         assert "sibling or future ACs" in multi
         assert sentence not in single
@@ -8310,7 +8308,7 @@ class TestParallelACExecutor:
             scope=SourcedScope(goal="Fix the request as the user wrote it."),
         )
 
-        assert "You are responsible only for the current acceptance criterion" not in prompt
+        assert "You own the current acceptance criterion" not in prompt
         assert "sibling or future ACs" not in prompt
         assert render_completion_check(WHOLE_REQUEST_REQUIREMENTS) in prompt
 

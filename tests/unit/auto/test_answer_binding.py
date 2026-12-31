@@ -520,7 +520,7 @@ def test_guess_ledger_entries_never_bind(source: LedgerSource, status: LedgerSta
 def test_worker_system_prompt_carries_assumptions_outside_the_per_ac_fence() -> None:
     """Assumptions live in the Seed-level system prompt, labelled overridable.
 
-    The per-AC scope fence ("You are responsible only for the current
+    The per-AC scope fence ("You own the current
     acceptance criterion") is part of each dispatch's own prompt, not of the
     system prompt, so it does not fence the assumptions off.
     """
@@ -534,7 +534,7 @@ def test_worker_system_prompt_carries_assumptions_outside_the_per_ac_fence() -> 
     assumptions_block = prompt.split("## Assumptions (non-binding)", 1)[1]
     assert DEFAULTED_CONSTRAINT in assumptions_block
     assert "override the assumption" in assumptions_block
-    assert "responsible only for the current acceptance criterion" not in prompt
+    assert "You own the current acceptance criterion" not in prompt
 
 
 # -- an unconfirmed answer is kept as its open question, outside worker input --

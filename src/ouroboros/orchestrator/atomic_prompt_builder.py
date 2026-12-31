@@ -369,9 +369,11 @@ class AtomicPromptBuilder:
             len(criteria) > 1 or is_sub_ac or bool(sibling_acs and len(sibling_acs) > 1)
         )
         sibling_scope_note = (
-            "You are responsible only for the current acceptance criterion in "
-            "this dispatch. Cover every case it requires. Do not implement, test, "
-            "document, or pre-create work that belongs only to sibling or future ACs.\n"
+            "You own the current acceptance criterion in this dispatch. Cover every "
+            "case it requires, and do not substitute a narrower, safer, or smaller "
+            "solution than it asks for. Build it as part of one product: its "
+            "structure, naming, and look should fit the whole goal. Other workers own "
+            "the sibling or future ACs, so leave work that belongs only to them.\n"
             if has_sibling_criteria
             else ""
         )

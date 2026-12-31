@@ -90,7 +90,7 @@ def test_aligned_task_keeps_binding_limits_without_promoting_guesses(
 @pytest.mark.parametrize("fat", [False, True])
 def test_criterion_owned_leaf_checks_its_assignment_only(tmp_path: Path, fat: bool) -> None:
     prompt = _leaf(tmp_path, None, _CRITERIA, fat=fat)
-    assert "You are responsible only for the current acceptance criterion" in prompt
+    assert "You own the current acceptance criterion" in prompt
     assert "every case the goal names" not in prompt
     if fat:
         assert "emit exactly ONE fenced JSON evidence record" in prompt
