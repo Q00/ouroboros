@@ -160,4 +160,4 @@ Evaluation results feed the selected workflow's recovery or refinement policy. T
 4. **Implement logic**: Follow existing patterns (Result type, frozen dataclasses)
 5. **Write tests**: Unit tests in `tests/unit/<module>/`
 6. **Update exports**: Add to `__init__.py` and `__all__`
-7. **Run full suite**: `uv run pytest tests/unit/ -v`
+7. **Run full unit suite**: `uv run --group mcp-test pytest tests/unit/ -v`
