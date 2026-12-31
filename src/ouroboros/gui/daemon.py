@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Any
 
+from ouroboros.core import windows_job
+
 DEFAULT_MCP_PORT = 8765
 _MAX_BACKOFF_SEC = 60.0
 _LOG_LINES = 300
@@ -120,6 +122,7 @@ class SharedMcp:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._job: windows_job.WindowsJob | None = None
         self._thread: threading.Thread | None = None
         self._stopping = threading.Event()
         self._log: deque[str] = deque(maxlen=_LOG_LINES)
@@ -145,7 +148,12 @@ class SharedMcp:
         self._stopping.set()
         with self._lock:
             proc = self._proc
-        if proc is not None and proc.poll() is None:
+            thread = self._thread
+            job = self._job
+            if job is not None:
+                # A launcher can exit before the listener that inherited its stdout.
+                job.close()
+        if job is None and proc is not None and proc.poll() is None:
             _signal_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=timeout)
@@ -153,9 +161,8 @@ class SharedMcp:
                 _signal_group(proc, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
-        thread = self._thread
         if thread is not None:
-            thread.join(timeout=2)
+            thread.join(timeout=timeout if job is not None else 2)
 
     def _supervise(self) -> None:
         backoff = 1.0
@@ -175,32 +182,29 @@ class SharedMcp:
             log_path = _gui_dir() / "mcp-shared.log"
             try:
                 with log_path.open("a", encoding="utf-8") as log_file:
-                    proc = subprocess.Popen(  # noqa: S603 - fixed argv
-                        command,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        start_new_session=True,
-                        env={**os.environ, "NO_COLOR": "1", "PYTHONUNBUFFERED": "1"},
-                    )
                     with self._lock:
+                        if self._stopping.is_set():
+                            return
+                        proc, self._job = _launch_server(command)
                         self._proc = proc
                     self.started_at = time.time()
                     self._log.append(f"$ {' '.join(command)}")
                     assert proc.stdout is not None
-                    for line in proc.stdout:
-                        line = line.rstrip("\n")
-                        self._log.append(line)
-                        log_file.write(line + "\n")
+                    with proc.stdout:
+                        for line in proc.stdout:
+                            line = line.rstrip("\n")
+                            self._log.append(line)
+                            log_file.write(line + "\n")
                     self.last_exit = proc.wait()
             except OSError as exc:
                 self.error = f"Could not start the MCP server: {exc}"
                 self.last_exit = -1
-            with self._lock:
-                self._proc = None
+            finally:
+                with self._lock:
+                    if self._job is not None:
+                        self._job.close()
+                        self._job = None
+                    self._proc = None
             self.started_at = None
             if self._stopping.is_set():
                 return
@@ -229,6 +233,44 @@ class SharedMcp:
             "error": self.error,
             "log": list(self._log)[-40:],
         }
+
+
+def _launch_server(
+    command: list[str],
+) -> tuple[subprocess.Popen[str], windows_job.WindowsJob | None]:
+    """Start the launcher in a process group or a console-owned Windows job."""
+    windows = os.name == "nt"
+    proc = subprocess.Popen(  # noqa: S603 - fixed argv
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=not windows,
+        creationflags=windows_job.SUSPENDED_GROUP_FLAGS if windows else 0,
+        env={**os.environ, "NO_COLOR": "1", "PYTHONUNBUFFERED": "1"},
+    )
+    if not windows:
+        return proc, None
+
+    # Assign before any launcher code runs, including a venv redirector or uvx.
+    job = None
+    try:
+        job = windows_job.create_windows_job(proc.pid)
+        windows_job.resume_windows_process(proc.pid)
+        return proc, job
+    except OSError:
+        if job is None:
+            proc.kill()  # Still suspended, so it cannot have created children.
+        else:
+            job.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
+        raise
 
 
 def _signal_group(proc: subprocess.Popen[str], sig: int) -> None:
