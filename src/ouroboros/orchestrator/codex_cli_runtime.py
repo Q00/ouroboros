@@ -2330,10 +2330,8 @@ class CodexCliRuntime:
 
         process_returncode = getattr(process, "returncode", None)
         if process_returncode is not None:
-            # A zero exit alone cannot establish whether the worker answered.
-            if process_returncode == 0 and (
-                self._requires_answer or control_state.get("missing_answer")
-            ):
+            # These workers must drain stdout before the exit status is authoritative.
+            if self._runtime_backend in {"codex", "vibe"}:
                 return False
             control_state["returncode"] = process_returncode
             if control_state.get("runtime_status") != "termination_unconfirmed":
@@ -2385,18 +2383,15 @@ class CodexCliRuntime:
                 updated_at=datetime.now(UTC).isoformat(),
                 metadata=metadata,
             )
-        elif (
-            isinstance(returncode, int)
-            and (not handle.is_terminal or control_state.get("missing_answer"))
-            and handle.lifecycle_state not in {"cancelled", "terminated"}
+        elif not handle.is_terminal and (
+            isinstance(returncode, int) or control_state.get("failed")
         ):
-            metadata = dict(handle.metadata)
-            failed = returncode != 0 or control_state.get("missing_answer")
-            metadata["runtime_event_type"] = "run.failed" if failed else "run.completed"
+            failed = returncode != 0 or control_state.get("failed")
+            event = "run.failed" if failed else "run.completed"
             effective_handle = replace(
                 handle,
                 updated_at=datetime.now(UTC).isoformat(),
-                metadata=metadata,
+                metadata={**handle.metadata, "runtime_event_type": event},
             )
 
         if (
@@ -3756,13 +3751,16 @@ class CodexCliRuntime:
 
         process_group_id = self._process_group_id(process)
 
+        track_attempt = self._runtime_backend in {"codex", "vibe"}
+        if track_attempt and current_handle and current_handle.is_terminal:
+            current_handle = self._neutralize_terminal_handle_event_type(
+                current_handle, "run.started"
+            )
         control_state = {
             "handle": current_handle,
             "process_id": getattr(process, "pid", None),
-            "returncode": getattr(process, "returncode", None),
-            "runtime_status": (
-                current_handle.lifecycle_state if current_handle is not None else "starting"
-            ),
+            "returncode": None if track_attempt else getattr(process, "returncode", None),
+            "runtime_status": current_handle.lifecycle_state if current_handle else "starting",
             "terminated": False,
         }
         current_handle = self._bind_runtime_handle_controls(
@@ -3879,6 +3877,8 @@ class CodexCliRuntime:
                     for message in self._convert_event(
                         event, current_handle, item_scope=stream_item_scope
                     ):
+                        if track_attempt and message.is_final and message.is_error:
+                            control_state["failed"] = True
                         if message.resume_handle is not None:
                             current_handle = message.resume_handle
                             current_handle = self._bind_runtime_handle_controls(
@@ -3961,8 +3961,8 @@ class CodexCliRuntime:
             if codex_input_error and returncode == 0 and not yielded_final:
                 answer = answer or codex_answer
                 missing_answer = not answer.strip()
-            control_state.update(missing_answer=missing_answer, returncode=returncode)
-            failed = returncode != 0 or missing_answer
+            failed = returncode != 0 or missing_answer or control_state.get("failed", False)
+            control_state.update(failed=failed, returncode=returncode)
             if control_state.get("runtime_status") != "termination_unconfirmed":
                 if control_state.get("terminated") is True and returncode < 0:
                     control_state["runtime_status"] = "terminated"

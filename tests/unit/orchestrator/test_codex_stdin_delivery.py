@@ -7,6 +7,7 @@ import pytest
 
 from ouroboros.orchestrator.adapter import AgentRuntime
 from ouroboros.orchestrator.runtime_factory import create_agent_runtime
+from ouroboros.orchestrator.runtime_message_projection import project_runtime_message
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable fixture")
 
@@ -46,28 +47,47 @@ async def test_codex_zero_exit_without_answer_during_prompt_delivery(tmp_path, b
     assert "stdin" in result.error.message
 
 
-async def test_codex_interrupted_resume_does_not_report_previous_success(tmp_path):
+@pytest.mark.parametrize(
+    ("previous", "action", "error"),
+    [
+        (0, "pass", "BrokenPipeError"),
+        (0, "sys.exit(3)", "CodexCliError"),
+        (3, 'output.write_text("new answer")', None),
+        (0, """print('{"type":"turn.failed","error":{"message":"failed"}}')""", "TurnFailed"),
+    ],
+    ids=["silent", "exit-error", "answer-after-failure", "stream-error"],
+)
+async def test_interrupted_resume_uses_current_verdict(tmp_path, previous, action, error):
     runtime = _codex(
         tmp_path,
-        """
+        f"""
 if "resume" not in sys.argv:
     assert sys.stdin.read() == "start"
-    print('{"type":"thread.started","thread_id":"demo"}')
+    print('{{"type":"thread.started","thread_id":"demo"}}')
     output.write_text("first answer")
-else:
-    assert sys.argv[-1] == "demo"
-    assert sys.stdin.buffer.read(1) == b"x"
+    sys.exit({previous})
+assert sys.argv[-1] == "demo"
+assert sys.stdin.buffer.read(1) == b"x"
+{action}
 """,
     )
     first = [m async for m in runtime.execute_task("start")]
     handle = first[-1].resume_handle
-    assert handle.runtime_event_type == "run.completed"
+    before = await handle.observe()
+    assert before["returncode"] == previous
     (result,) = [m async for m in runtime.execute_task(LARGE_PROMPT, resume_handle=handle)]
-    assert result.is_final and result.is_error
-    assert result.data["returncode"] == 0
-    assert result.resume_handle.runtime_event_type == "run.failed"
-    assert (await result.resume_handle.observe())["lifecycle_state"] == "failed"
-    assert handle.runtime_event_type == "run.completed"
+    assert result.is_final and result.is_error == bool(error)
+    if error == "BrokenPipeError":
+        assert result.data["error_type"] in {"BrokenPipeError", "ConnectionResetError"}
+    else:
+        assert result.data.get("error_type") == error
+    status = "failed" if error else "completed"
+    projected = project_runtime_message(result)
+    assert projected.runtime_signal == f"session_{status}"
+    assert projected.runtime_metadata["runtime_event_type"] == f"run.{status}"
+    assert result.resume_handle.runtime_event_type == f"run.{status}"
+    assert (await result.resume_handle.observe())["lifecycle_state"] == status
+    assert await handle.observe() == before
 
 
 @pytest.mark.parametrize(

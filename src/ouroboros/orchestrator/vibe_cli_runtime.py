@@ -182,8 +182,6 @@ class VibeCliRuntime(CodexCliRuntime):
     ) -> RuntimeHandle | None:
         if not control_state.get("vibe_started"):
             control_state["vibe_started"] = True
-            # Even a worker that already exited can still have unread stdout.
-            control_state["returncode"] = None
             if handle is not None and handle.native_session_id:
                 if self._resolve_resume_session_id(handle) is None:
                     # Force a fresh binding even if the new CLI reuses the ID.
@@ -194,12 +192,6 @@ class VibeCliRuntime(CodexCliRuntime):
                     handle = replace(
                         handle, metadata={**handle.metadata, _EXECUTABLE_KEY: fingerprint}
                     )
-            if handle is not None and handle.runtime_event_type in {
-                "run.completed",
-                "run.failed",
-                "session.terminated",
-            }:
-                handle = self._neutralize_terminal_handle_event_type(handle, "run.started")
 
         return super()._bind_runtime_handle_controls(
             handle, process=process, control_state=control_state
