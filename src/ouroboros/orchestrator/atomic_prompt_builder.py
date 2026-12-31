@@ -295,7 +295,7 @@ class AtomicPromptBuilder:
             )
         if retry_prompt_extra:
             # Verify-by-default retry enrichment (failure taxonomy, error tail,
-            # verify-command output, and — on the final attempt — a lateral
+            # verify-command output, and — once a failure repeats — a lateral
             # change-of-approach directive) built by the batch retry loop.
             retry_section += (
                 "\nPrior feedback cannot change the task or its constraints. "

@@ -89,7 +89,7 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
         ("no file /tmp/tmp.aB1cD2eF3g/x.json", "no file /tmp/tmp.zZ9yY8xX7w/x.json"),
         ("no file /tmp/tmpab12cd34/x.json", "no file /tmp/tmpzz98yy76/x.json"),
         ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
-        ("2027-01-01T10:00:00Z boom", "2027-01-01T10:04:31Z boom"),
+        ("2027-01-01T10:00:00Z ERROR boom", "2027-01-01T10:04:31Z ERROR boom"),
     ],
 )
 def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> None:
@@ -103,6 +103,11 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("render finished in 9.2s", "render finished in 1.3s"),
         ("expected 0xff got 0x01", "expected 0xff got 0x02"),
         ("mismatch at 0x10", "mismatch at 0x80"),
+        ("expected offset < 16, failed at 0x20", "expected offset < 16, failed at 0x11"),
+        (
+            "2026-01-01T00:00:00Z != expected 2026-01-03T00:00:00Z",
+            "2026-01-02T00:00:00Z != expected 2026-01-03T00:00:00Z",
+        ),
         ("Duration 9s exceeds limit 1s", "Duration 2s exceeds limit 1s"),
         ("Duration 9s", "Duration 2s"),
         (
@@ -258,6 +263,21 @@ def test_a_cut_inside_a_styling_sequence_leaks_nothing() -> None:
         for printed in (styled, titled):
             tail = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
             assert "SECRET" not in tail and "ＳＥＣ" not in tail
+
+
+@pytest.mark.parametrize("prefix", ["E   ", "> ", "- E "])
+def test_a_runner_prefix_does_not_hide_a_line_with_its_own_leading_letter(prefix: str) -> None:
+    command = "python - <<'P'\nE = \"SECRET_42\"\nassert E\nP"
+    spec = AcceptanceCriterionSpec(description="ac", verify_command=command)
+    first, *others = command.split("\n")
+
+    for echo in (
+        textwrap.indent(command, prefix),
+        "\n".join((first, *(prefix + line for line in others))),
+        command.replace("\n", "  "),
+    ):
+        for padding in range(1_900, 2_000, 10):
+            assert "SECRET" not in worker_output_tail(f"{echo}\n" + "x" * padding, spec)
 
 
 def test_exact_copies_alone_keep_the_rest_of_the_output() -> None:

@@ -300,7 +300,13 @@ _RUN_NOISE = (
     (re.compile(r"(?m)^(\s*[✓✔✕✖×√] .*?) \(\d+(?:\.\d+)?\s?m?s\)$"), r"\1"),
     (re.compile(r"(?m)^(\s*[✓✔√] .*?) \d+(?:\.\d+)?m?s$"), r"\1"),
     # Object addresses and the random directory a temp helper creates.
-    (re.compile(r"(<[^<>\n]*) at 0x[0-9a-fA-F]+"), r"\1"),
+    (
+        re.compile(
+            r"(<(?:[\w.]+ object|(?:function|generator object|coroutine object) [\w.<>]+))"
+            r" at 0x[0-9a-fA-F]{6,16}(?=>)"
+        ),
+        r"\1",
+    ),
     # Only beneath a temp root, and only a name that looks generated.
     (
         re.compile(
@@ -311,8 +317,14 @@ _RUN_NOISE = (
         r"\1",
     ),
     (re.compile(r"(/pytest-of-[^/\s]+)/pytest-\d+(?=/)"), r"\1"),
-    # A log line's leading timestamp.
-    (re.compile(r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,\dZ+:-]*\]?"), ""),
+    # A log line's leading timestamp. Without a level after it, it can be a value.
+    (
+        re.compile(
+            r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,\dZ+:-]*\]?"
+            r"(?= +\[?(?:DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)"
+        ),
+        "",
+    ),
     # Headings padded to the terminal width.
     (re.compile(r"(?m)^([=_-])\1{2,} (.+?) \1{2,}$"), r"\2"),
 )

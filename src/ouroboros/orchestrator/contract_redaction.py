@@ -54,7 +54,9 @@ _NUMERIC_ENTITY_RE = re.compile(r"&#(?:(?P<decimal>\d+)|[xX](?P<hex>[0-9a-fA-F]+
 _ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
 _ESCAPED_OCTAL_RUN_RE = re.compile(r"(?:\\[0-7]{1,3})+")
 _PERCENT_BYTE_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
-_LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
+# Repeated, so that a runner's prefix before a value's own leading letter and the
+# value alone reduce to the same text.
+_LINE_PREFIX_RE = re.compile(r"(?m)^(?:[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?))+")
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
     r"\\x(?![0-9a-f]{2})"
@@ -324,15 +326,22 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     amount of whitespace moves a copy out of sight.
     """
     tail_start = max(0, len(text) - tail_chars)
-    keep = False
-    target = _normalized_contract_text(hidden, preserve_punctuation=keep)
-    if target == "":
-        keep = True
-        target = _normalized_contract_text(hidden, preserve_punctuation=keep)
-    if target is None:
-        return HiddenValueReach.IN_TAIL
-    if not target:
+    targets: set[str] = set()
+    for keep in (False, True):
+        # Lines of the value can be prefixed, or joined with their own letters kept.
+        for strip in (True, False):
+            target = _normalized_contract_text(
+                hidden, preserve_punctuation=keep, strip_line_prefixes=strip
+            )
+            if target is None:
+                return HiddenValueReach.IN_TAIL
+            targets.add(target)
+        targets.discard("")
+        if targets:
+            break
+    else:
         return HiddenValueReach.CLEAR
+    longest = max(map(len, targets))
     # A copy inside a styling sequence is not visible and marks no visible place.
     styling = [
         match.span()
@@ -370,12 +379,13 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         # the whole does not have, so the earlier of the two estimates counts.
         before = max(0, min(len(head), len(whole) - len(first_line) - len(rest)))
         known = set(offsets.values())
-        found = whole.find(target, max(0, before - len(target) + 1))
-        while found >= 0:
-            if found not in known:
-                return HiddenValueReach.IN_TAIL
-            found = whole.find(target, found + 1)
-        if before < len(target):
+        for target in targets:
+            found = whole.find(target, max(0, before - len(target) + 1))
+            while found >= 0:
+                if found not in known:
+                    return HiddenValueReach.IN_TAIL
+                found = whole.find(target, found + 1)
+        if before < longest:
             reach = HiddenValueReach.MAY_START_EARLIER
     return reach
 
