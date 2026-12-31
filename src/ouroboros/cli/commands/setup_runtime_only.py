@@ -1,5 +1,7 @@
 """Setup for runtimes that do not imply a completion provider."""
 
+from pathlib import Path
+
 import typer
 import yaml
 
@@ -102,7 +104,11 @@ def setup_vibe(
 ) -> None:
     """Configure Ouroboros for the Mistral Vibe CLI (``vibe``) runtime."""
     setup_runtime_only_backend(
-        "vibe", vibe_path, "vibe_cli_path", llm_backend=llm_backend, non_interactive=non_interactive
+        "vibe",
+        str(Path(vibe_path).absolute()),
+        "vibe_cli_path",
+        llm_backend=llm_backend,
+        non_interactive=non_interactive,
     )
 
 

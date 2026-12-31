@@ -140,6 +140,16 @@ class VibeCliRuntime(CodexCliRuntime):
             return None
         return super()._resolve_resume_session_id(current_handle)
 
+    def _compose_prompt(
+        self,
+        prompt: str,
+        system_prompt: str | None,
+        tools: list[str] | None,
+    ) -> str:
+        """Use the same Vibe names in the model guidance and the CLI allowlist."""
+        names = None if tools is None else [_TOOLS.get(name, name) for name in tools]
+        return super()._compose_prompt(prompt, system_prompt, names)
+
     def _build_command(
         self,
         output_last_message_path: str,
