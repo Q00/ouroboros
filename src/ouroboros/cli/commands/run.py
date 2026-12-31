@@ -1244,14 +1244,28 @@ def vibe_desktop(
     except ValueError as exc:
         raise typer.BadParameter("Invalid Seed. Check with run workflow --dry-run.") from exc
     workspace = Path.cwd().resolve()
+    seed_file = seed_file.resolve()
     target = _resolve_cli_project_dir(
         seed,
-        seed_file.resolve(),
+        seed_file,
         seed_data=raw,
         fallback_dir=workspace,
         reject_unavailable_target=True,
     )
     if target.resolve() != workspace:
+        metadata = raw.get("metadata") or {}
+        field = "project_dir" if metadata.get("project_dir") else "working_directory"
+        if (
+            metadata.get(field)
+            and not Path(metadata[field]).expanduser().is_absolute()
+            and _detect_project_root_from_seed_path(seed_file) is None
+        ):
+            raise typer.BadParameter(
+                f"Relative metadata.{field} uses the terminal's current directory, "
+                f"so changing folders changes the target ({target}). "
+                "In a local Seed copy, set this field to the intended project's absolute path. "
+                "Open that project in Vibe Desktop and retry from its root with the copy."
+            )
         raise typer.BadParameter(
             f"Open the Seed project ({target}) in Vibe Desktop and run from its root."
         )

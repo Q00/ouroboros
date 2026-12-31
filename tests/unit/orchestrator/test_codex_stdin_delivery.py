@@ -51,11 +51,28 @@ async def test_codex_zero_exit_without_answer_during_prompt_delivery(tmp_path, b
     ("previous", "action", "error"),
     [
         (0, "pass", "BrokenPipeError"),
+        (
+            0,
+            """print('{"type":"item.completed","item":{"type":"agent_message","text":" "}}')""",
+            "BrokenPipeError",
+        ),
+        (
+            0,
+            """print('{"type":"item.completed","item":{"type":"agent_message","content":[{"type":"text","text":" "}]}}')""",
+            "BrokenPipeError",
+        ),
         (0, "sys.exit(3)", "CodexCliError"),
         (3, 'output.write_text("new answer")', None),
         (0, """print('{"type":"turn.failed","error":{"message":"failed"}}')""", "TurnFailed"),
     ],
-    ids=["silent", "exit-error", "answer-after-failure", "stream-error"],
+    ids=[
+        "silent",
+        "blank-text",
+        "blank-part",
+        "exit-error",
+        "answer-after-failure",
+        "stream-error",
+    ],
 )
 async def test_interrupted_resume_uses_current_verdict(tmp_path, previous, action, error):
     runtime = _codex(

@@ -9,14 +9,22 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from ouroboros.cli.commands.setup_runtime_only import setup_vibe
-from ouroboros.orchestrator.interview_session import INTERVIEW_SESSION_METADATA_KEY
+from ouroboros.orchestrator.adapter import RuntimeHandle
+from ouroboros.orchestrator.interview_session import (
+    INTERVIEW_CALIBRATION_METADATA_KEY,
+    INTERVIEW_SESSION_METADATA_KEY,
+)
 from ouroboros.orchestrator.runtime_factory import create_agent_runtime
+from ouroboros.orchestrator.runtime_message_projection import project_runtime_message
 from ouroboros.orchestrator.vibe_cli_runtime import VibeCliRuntime
+from ouroboros.orchestrator.workflow_state import WorkflowStateTracker
 
 
 @pytest.fixture
 async def vibe_worker(tmp_path, monkeypatch):
     """Stand in only for the version probe and the worker process."""
+    # The direct handler otherwise shares the directory captured at import time.
+    monkeypatch.setattr("ouroboros.mcp.tools.authoring_handlers._DATA_DIR", tmp_path)
     cli = tmp_path / "vibe"
     cli.touch(mode=0o700)
     setup_vibe(str(cli), llm_backend="deferred", non_interactive=True)
@@ -26,18 +34,43 @@ async def vibe_worker(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(command, 0, stdout="vibe 3.2.10", stderr="")
 
     monkeypatch.setattr(subprocess, "run", version)
+    spawn = AsyncMock(return_value=_worker(0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    return cli, spawn, spawn.return_value.stdin
+
+
+def _worker(code):
     stdout = asyncio.StreamReader()
     stdout.feed_data(
-        b'{"type":"message","role":"assistant","content":[{"type":"text","text":"worker"}]}\n'
+        b'{"type":"message","sessionId":"worker","role":"assistant","content":[{"type":"text","text":"worker"}]}\n'
     )
     stdout.feed_eof()
     stdin = Mock(spec=asyncio.StreamWriter)
-    process = Mock(stdin=stdin, stdout=stdout, stderr=None, pid=None, returncode=0)
-    process.wait = AsyncMock(return_value=0)
-    spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    return Mock(
+        stdin=stdin,
+        stdout=stdout,
+        stderr=None,
+        pid=None,
+        returncode=code,
+        wait=AsyncMock(return_value=code),
+    )
 
-    return cli, spawn, stdin
+
+@pytest.fixture(params=["direct", "factory"])
+def vibe(request, vibe_worker, tmp_path):
+    cli, spawn, _ = vibe_worker
+    options = {
+        "cwd": tmp_path,
+        "cli_path": cli,
+        "permission_mode": "default",
+        "llm_backend": "deferred",
+    }
+    runtime = (
+        VibeCliRuntime(**options)
+        if request.param == "direct"
+        else create_agent_runtime(backend="vibe", **options)
+    )
+    return runtime, spawn
 
 
 @pytest.mark.parametrize("direct", [True, False], ids=["direct", "factory"])
@@ -81,3 +114,86 @@ async def test_deferred_execution_still_runs(vibe_worker, tmp_path):
     assert spawn.await_args.args[0] == str(cli)
     stdin.write.assert_called_once_with(b"Build a todo app")
     assert result.is_ok and result.value.final_message == "worker"
+
+
+@pytest.mark.parametrize("code", [0, 3])
+async def test_worker_exit_is_not_an_interview_tool_result(vibe, code):
+    runtime, spawn = vibe
+    spawn.return_value = _worker(code)
+    first = [m async for m in runtime.execute_task("work")]
+    old = first[-1].resume_handle
+    before = await old.observe()
+    assert before["returncode"] == code
+    assert old.lifecycle_state == ("failed" if code else "completed")
+
+    call, error = [
+        m async for m in runtime.execute_task("ooo interview Build a CLI", resume_handle=old)
+    ]
+    spawn.assert_awaited_once()
+    assert call.tool_name == "ouroboros_interview"
+    assert error.is_error and error.data["recoverable"] and "llm.backend" in error.content
+    assert await old.observe() == before
+    assert INTERVIEW_SESSION_METADATA_KEY not in old.metadata
+    tracker = WorkflowStateTracker(acceptance_criteria=[])
+    tracker.process_runtime_message(call)
+    assert tracker.state.last_update["runtime_signal"] == "tool_called"
+    assert tracker.state.tool_calls_count == 1
+    assert project_runtime_message(call).runtime_status == "running"
+    assert not call.resume_handle.is_terminal and not call.resume_handle.can_terminate
+    assert await call.resume_handle.observe() == call.resume_handle.snapshot()
+    final = project_runtime_message(error)
+    assert final.runtime_signal == "session_failed"
+    assert final.runtime_metadata["runtime_event_type"] == "run.failed"
+    assert final.runtime_metadata["runtime"]["metadata"]["runtime_event_type"] == "run.failed"
+    assert await error.resume_handle.observe() == error.resume_handle.snapshot()
+
+
+async def test_local_failure_keeps_both_resume_ids_and_worker_policy(vibe):
+    runtime, spawn = vibe
+    spawn.side_effect = [_worker(0), _worker(0)]
+    old = (await runtime.execute_task_to_result("work")).value.resume_handle
+    _, error = [
+        m async for m in runtime.execute_task("ooo interview Build a CLI", resume_handle=old)
+    ]
+    session = error.data["session_id"]
+    handle = error.resume_handle
+    observed = await handle.observe()
+    assert (observed["lifecycle_state"], observed.get("returncode")) == ("failed", None)
+    assert handle.metadata == {
+        **old.metadata,
+        "runtime_event_type": "run.failed",
+        INTERVIEW_SESSION_METADATA_KEY: session,
+    }
+    assert handle.approval_mode == old.approval_mode == "default"
+    restored = RuntimeHandle.from_dict(handle.to_session_state_dict())
+    call, retry = [m async for m in runtime.execute_task("ooo interview", resume_handle=restored)]
+    assert call.data["tool_input"]["session_id"] == session
+    assert "initial_context" not in call.data["tool_input"]
+    assert retry.is_error and "llm.backend" in retry.content
+    spawn.assert_awaited_once()
+    resumed = await runtime.execute_task_to_result("continue", resume_handle=retry.resume_handle)
+    assert resumed.is_ok and resumed.value.session_id == "worker"
+    args = spawn.await_args.args
+    assert "--resume=worker" in args and args[args.index("--approval-policy") + 1] == "ask"
+    assert old.runtime_event_type == "run.completed" and handle.runtime_event_type == "run.failed"
+
+
+async def test_local_calibration_does_not_inherit_worker_failure(vibe):
+    runtime, spawn = vibe
+    spawn.return_value = _worker(3)
+    old = [m async for m in runtime.execute_task("work")][-1].resume_handle
+    call, result = [
+        m async for m in runtime.execute_task("ooo idk Explain retries", resume_handle=old)
+    ]
+    spawn.assert_awaited_once()
+    assert result.is_final and not result.is_error
+    assert project_runtime_message(result).runtime_signal == "session_completed"
+    handle = result.resume_handle
+    assert handle.lifecycle_state == "completed"
+    assert "returncode" not in await handle.observe()
+    assert project_runtime_message(call).is_tool_call
+    assert (
+        handle.metadata[INTERVIEW_CALIBRATION_METADATA_KEY] == result.data["interview_calibration"]
+    )
+    assert INTERVIEW_CALIBRATION_METADATA_KEY not in handle.to_session_state_dict()["metadata"]
+    assert old.lifecycle_state == "failed" and (await old.observe())["returncode"] == 3

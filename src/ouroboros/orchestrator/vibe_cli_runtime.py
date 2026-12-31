@@ -14,6 +14,7 @@ from ouroboros.orchestrator.adapter import (
     RuntimeHandle,
 )
 from ouroboros.orchestrator.codex_cli_runtime import (
+    _TOOL_STARTED_RUNTIME_EVENT_TYPE,
     CodexCliRuntime,
     _CodexItemCorrelationScope,
     _CodexToolCall,
@@ -165,17 +166,39 @@ class VibeCliRuntime(CodexCliRuntime):
             else last_content
         )
 
+    async def _maybe_dispatch_skill_intercept(
+        self, prompt: str, current_handle: RuntimeHandle | None
+    ) -> tuple[AgentMessage, ...] | None:
+        messages = await super()._maybe_dispatch_skill_intercept(prompt, current_handle)
+        if (
+            not messages
+            or current_handle is None
+            or not current_handle.native_session_id
+            or self._llm_backend != "deferred"
+            or not any(m.tool_name == "ouroboros_interview" for m in messages)
+        ):
+            return messages
+        # Keep the dispatcher's interview state, but give this turn its own lifecycle.
+        return tuple(self._local_message(m) for m in messages)
+
     def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:
+        return self._local_message(message)
+
+    @staticmethod
+    def _local_message(message: AgentMessage) -> AgentMessage:
         handle = message.resume_handle
         if handle is None:
             return message
+        event = _TOOL_STARTED_RUNTIME_EVENT_TYPE
+        if message.is_final:
+            event = "run.failed" if message.is_error else "run.completed"
         # Preserve resume identity, but detach the previous process's live controls.
-        failed = replace(
+        local = replace(
             handle.bind_controls(),
             updated_at=datetime.now(UTC).isoformat(),
-            metadata={**handle.metadata, "runtime_event_type": "run.failed"},
+            metadata={**handle.metadata, "runtime_event_type": event},
         )
-        return replace(message, resume_handle=failed)
+        return replace(message, resume_handle=local)
 
     def _bind_runtime_handle_controls(
         self, handle: RuntimeHandle | None, *, process: Any, control_state: dict[str, Any]

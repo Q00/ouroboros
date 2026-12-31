@@ -3783,6 +3783,8 @@ class CodexCliRuntime:
                     if not track_attempt:
                         raise
                     if self._runtime_backend == "codex":
+                        from ouroboros.providers.codex_cli_adapter import _agent_message_text
+
                         codex_input_error = type(exc).__name__
             if process.stdout is not None:
                 async for line in self._iter_stream_lines(
@@ -3857,11 +3859,8 @@ class CodexCliRuntime:
                     )
                     for message in extra_messages:
                         if message.resume_handle is not None:
-                            current_handle = message.resume_handle
                             current_handle = self._bind_runtime_handle_controls(
-                                current_handle,
-                                process=process,
-                                control_state=control_state,
+                                message.resume_handle, process=process, control_state=control_state
                             )
                             message = replace(message, resume_handle=current_handle)
                         last_content = self._update_last_content(last_content, message)
@@ -3875,25 +3874,25 @@ class CodexCliRuntime:
                             )
                         yield message
 
+                    if codex_input_error:
+                        match event:
+                            case {"type": "item.completed", "item": {"type": "agent_message"}}:
+                                # An empty answer may project to a type name or item ID.
+                                text = _agent_message_text(event["item"])
+                                if not text:
+                                    continue
+                                codex_answer = text
                     for message in self._convert_event(
                         event, current_handle, item_scope=stream_item_scope
                     ):
                         if track_attempt and message.is_final and message.is_error:
                             control_state["failed"] = True
                         if message.resume_handle is not None:
-                            current_handle = message.resume_handle
                             current_handle = self._bind_runtime_handle_controls(
-                                current_handle,
-                                process=process,
-                                control_state=control_state,
+                                message.resume_handle, process=process, control_state=control_state
                             )
                             message = replace(message, resume_handle=current_handle)
                         last_content = self._update_last_content(last_content, message)
-                        if codex_input_error:
-                            # last_content can also be session, tool or diagnostic text.
-                            match event:
-                                case {"type": "item.completed", "item": {"type": "agent_message"}}:
-                                    codex_answer = message.content
                         if message.is_final:
                             yielded_final = True
                             if model_observation is not None:

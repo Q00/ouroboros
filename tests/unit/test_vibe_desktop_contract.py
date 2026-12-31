@@ -150,3 +150,39 @@ def test_desktop_rejects_malformed_explicit_path(seed_data, field, value):
     assert result.exit_code != 0
     assert field in result.output
     assert "Execute this Ouroboros Seed" not in result.stdout
+
+
+@pytest.mark.parametrize("field", ["project_dir", "working_directory"])
+def test_relative_metadata_recovery_uses_absolute_copy(seed_data, monkeypatch, field):
+    project = Path.cwd() / "app"
+    project.mkdir()
+    seed_data["metadata"][field] = "app"
+    first = _handoff(seed_data)
+    monkeypatch.chdir(project)
+    retry = CliRunner().invoke(app, ["run", "vibe-desktop", "../seed.yaml"])
+    for result, target in [(first, project), (retry, project / "app")]:
+        assert result.exit_code != 0
+        message = " ".join(result.output.replace("│", " ").split())
+        assert f"metadata.{field}" in message
+        assert "current directory" in message and "absolute path" in message
+        assert "".join(f"({target})".split()) in "".join(message.split())
+        assert "Execute this Ouroboros Seed" not in result.stdout
+
+    seed_data["metadata"][field] = str(project)
+    recovered = _handoff(seed_data, Path("../local.yaml"))
+    assert recovered.exit_code == 0, recovered.output
+    assert json.loads(recovered.stdout.split("\n", 1)[1])["workspace"] == str(project)
+
+
+@pytest.mark.parametrize("detected", [False, True], ids=["absolute", "detected-root"])
+def test_fixed_project_can_reuse_original_seed(seed_data, monkeypatch, detected):
+    project = Path.cwd() / "app"
+    project.mkdir()
+    seed = Path.cwd() / (".ouroboros/seeds/seed.yaml" if detected else "seed.yaml")
+    seed_data["metadata"]["project_dir"] = "app" if detected else str(project)
+    first = _handoff(seed_data, seed)
+    assert first.exit_code != 0 and "Open the Seed project" in first.output
+    assert "absolute path" not in first.output
+    monkeypatch.chdir(project)
+    retry = CliRunner().invoke(app, ["run", "vibe-desktop", str(seed)])
+    assert retry.exit_code == 0, retry.output
