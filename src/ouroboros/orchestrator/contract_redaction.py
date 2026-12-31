@@ -333,7 +333,20 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         return HiddenValueReach.IN_TAIL
     if not target:
         return HiddenValueReach.CLEAR
-    exact = sorted({start for start, end in _exact_copies(text, (hidden,)) if end > tail_start})
+    # A copy inside a styling sequence is not visible and marks no visible place.
+    styling = [
+        match.span()
+        for pattern in (_ANSI_ESCAPE_RE, _OSC_ESCAPE_RE)
+        for match in pattern.finditer(text)
+    ]
+    exact = sorted(
+        {
+            start
+            for start, end in _exact_copies(text, (hidden,))
+            if end > tail_start and not any(a < end and start < b for a, b in styling)
+        }
+    )
+    line_end = text.find("\n", tail_start) + 1 or len(text)
     reach = HiddenValueReach.CLEAR
     for strip in (True, False):
         whole = _normalized_contract_text(
@@ -345,9 +358,17 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         offsets = _normalized_offsets(
             text, exact, preserve_punctuation=keep, strip_line_prefixes=strip
         )
-        if whole is None or head is None or offsets is None:
+        first_line = _normalized_contract_text(
+            text[tail_start:line_end], preserve_punctuation=keep, strip_line_prefixes=False
+        )
+        rest = _normalized_contract_text(
+            text[line_end:], preserve_punctuation=keep, strip_line_prefixes=strip
+        )
+        if whole is None or head is None or first_line is None or rest is None or offsets is None:
             return HiddenValueReach.IN_TAIL
-        before = len(head)
+        # A cut inside an escape sequence leaves both sides with characters that
+        # the whole does not have, so the earlier of the two estimates counts.
+        before = max(0, min(len(head), len(whole) - len(first_line) - len(rest)))
         known = set(offsets.values())
         found = whole.find(target, max(0, before - len(target) + 1))
         while found >= 0:

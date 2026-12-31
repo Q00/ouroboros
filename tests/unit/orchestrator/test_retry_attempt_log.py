@@ -118,6 +118,9 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("FAILED tests/tmp_case1x/test.py", "FAILED tests/tmp_case2x/test.py"),
         ("FAILED /tmp/tmp_reports/test.py", "FAILED /tmp/tmp_results/test.py"),
         ("FAILED suites/pytest-7/test.py", "FAILED suites/pytest-8/test.py"),
+        ("diff /project/tmp/tmp.expected", "diff /project/tmp/tmp.received"),
+        ("diff /tmp/tmp.expected", "diff /tmp/tmp.received"),
+        ("diff /project/tmp/tmpab12cd34", "diff /project/tmp/tmpzz98yy76"),
         ("FAILED test_a\n" + "x" * 1986, "FAILED test_b\n" + "x" * 1986),
         ("FAILED test_a\n" + "pad\n" * 600, "FAILED test_b\n" + "pad\n" * 496 + "yy"),
         ("x" * 2100 + " 10 wrong", "x" * 2100 + " 1 wrong"),
@@ -244,6 +247,19 @@ def test_an_altered_copy_that_shares_words_with_an_exact_one_is_seen(printed: st
             )
 
 
+def test_a_cut_inside_a_styling_sequence_leaks_nothing() -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected SECRET_42"
+    )
+    styled = "expected \x1b[38;2;255;128;128mSECRET_42\x1b[0m"
+    titled = "\x1b]0;expected SECRET_42\x07ＥＸＰＥＣＴＥＤ ＳＥＣＲＥＴ＿４２"
+
+    for padding in range(1_940, 2_005):
+        for printed in (styled, titled):
+            tail = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
+            assert "SECRET" not in tail and "ＳＥＣ" not in tail
+
+
 def test_exact_copies_alone_keep_the_rest_of_the_output() -> None:
     spec = AcceptanceCriterionSpec(
         description="ac", verify_command="check.py --all", output_assertion='say "READY 42"'
@@ -367,12 +383,20 @@ async def _dispatches(tmp_path: Any, outputs: list[str]) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_a_worker_making_progress_keeps_its_whole_budget(tmp_path: Any) -> None:
-    prompts = await _dispatches(tmp_path, ["9 failed", "5 failed", "2 failed", "1 failed"])
+    prompts = await _dispatches(
+        tmp_path,
+        [
+            "diff /project/tmp/tmp.expected",
+            "diff /project/tmp/tmp.received",
+            "2 failed",
+            "1 failed",
+        ],
+    )
 
     assert len(prompts) == 4
     assert "### Earlier attempts" not in prompts[1]
-    assert "9 failed" in prompts[2] and "5 failed" in prompts[2]
-    assert "9 failed" in prompts[3] and "5 failed" in prompts[3]
+    assert "tmp.expected" in prompts[2] and "tmp.received" in prompts[2]
+    assert "tmp.expected" in prompts[3] and "tmp.received" in prompts[3]
 
 
 @pytest.mark.asyncio

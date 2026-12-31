@@ -304,7 +304,9 @@ _RUN_NOISE = (
     # Only beneath a temp root, and only a name that looks generated.
     (
         re.compile(
-            r"(/tmp|/T)/(?:tmp(?=[a-z_]*\d)[a-z0-9_]{8}|tmp\.[A-Za-z0-9]{8,})(?=[/\s'\":]|$)"
+            r"(?<![\w.~/-])((?:/private)?(?:/var)?/tmp|(?:/private)?/var/folders/\w+/\w+/T)/"
+            r"(?:tmp(?=[a-z]*\d)[a-z0-9]{8}"
+            r"|tmp\.(?=\w*\d)(?=\w*[a-z])(?=\w*[A-Z])[A-Za-z0-9]{8,})(?=[/\s'\":]|$)"
         ),
         r"\1",
     ),
