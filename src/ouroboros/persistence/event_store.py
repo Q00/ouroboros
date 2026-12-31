@@ -1629,11 +1629,6 @@ class EventStore:
                 operation="append_batch",
             )
 
-        if events is None or isinstance(events, (str, bytes, bytearray, Mapping)):
-            raise PersistenceError(
-                "append_batch requires an iterable of BaseEvent instances.",
-                operation="append_batch",
-            )
         events = materialize_append_batch(events)
 
         if not events:
