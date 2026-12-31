@@ -800,7 +800,6 @@ class OrchestratorConfig(BaseModel, frozen=True):
         "omp_cli_path",
         "gjc_cli_path",
         "antigravity_cli_path",
-        "vibe_cli_path",
         "grok_cli_path",
         "ourocode_cli_path",
         "zcode_cli_path",
