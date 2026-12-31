@@ -54,9 +54,7 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout
 
 
-def _repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-q")
+def _empty_commit(path: Path) -> None:
     _git(
         path,
         "-c",
@@ -68,6 +66,12 @@ def _repo(path: Path) -> Path:
         "i",
         "--allow-empty",
     )
+
+
+def _repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q")
+    _empty_commit(path)
     return path
 
 
@@ -131,6 +135,39 @@ def test_hand_off_from_a_folder_without_commits_is_refused_with_its_own_code(
     assert state.harness.get(chat_id)["status"] == "seed_ready"
     assert started_runs == []
     assert harness.workspace.git_state(str(folder)).kind == kind  # untouched
+
+
+@pytest.mark.parametrize("suffix", ["\u3000", " ", "\r", "\n"])
+def test_hand_off_from_a_subfolder_preserves_whitespace_in_the_git_root(
+    tmp_path: Path, started_runs: list[str], suffix: str
+) -> None:
+    if os.name == "nt" and suffix != "\u3000":
+        pytest.skip("Windows cannot preserve this suffix in a directory name")
+    root = tmp_path / f"repo{suffix}"
+    folder = root / "src" / "app"
+    folder.mkdir(parents=True)
+    _git(root, "init", "-q")
+    state = _state()
+    query = {"path": str(folder)}
+
+    assert api.get_chat_folder(state, query=query, body=None)["git"] == "no_commits"
+    _empty_commit(root)
+    assert api.get_chat_folder(state, query=query, body=None)["git"] == "ready"
+
+    chat_id = _spec_chat(state.harness, folder)
+    api.post_chat_action(state, chat_id, query={}, body={"action": "run"})
+    _wait(state.harness, chat_id, lambda _s: started_runs == [chat_id])
+
+
+def test_subfolder_cannot_use_a_parent_repository_past_a_broken_git_entry(tmp_path: Path) -> None:
+    project = _repo(tmp_path / "parent") / "project"
+    (project / ".git").mkdir(parents=True)  # Git skips this and finds the parent repository.
+    folder = project / "src"
+    folder.mkdir()
+
+    probe = api.get_chat_folder(_state(), query={"path": str(folder)}, body=None)
+
+    assert probe["git"] == "unreadable"
 
 
 def test_prepare_git_makes_the_folder_ready_then_hands_off(
