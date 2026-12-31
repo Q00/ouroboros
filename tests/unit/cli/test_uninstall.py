@@ -946,11 +946,59 @@ class TestUninstallCLI:
         else:
             assert config.read_bytes() == original
 
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    @pytest.mark.parametrize("reciprocal", [False, True])
+    def test_codex_cleanup_survives_removal_of_bridge_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, reciprocal: bool
+    ) -> None:
+        bridge = tmp_path / "opencode" / "plugins" / "ouroboros-bridge"
+        bridge.mkdir(parents=True)
+        codex = tmp_path / ".codex"
+        codex.mkdir()
+        external = tmp_path / "external"
+        skill = external / "ouroboros"
+        skill.mkdir(parents=True)
+        sentinel = external / "unrelated.md"
+        sentinel.write_bytes(b"keep")
+        rule = external / "ouroboros.md"
+        if os.name == "nt":
+            rule.write_bytes(b"rule")
+        else:
+            rule.symlink_to(sentinel)
+        # Both paths go through a link that disappears with the bridge.
+        self._link_directory(bridge / "hop", external)
+        for name in ("skills", "rules"):
+            self._link_directory(codex / name, bridge / "hop")
+        if reciprocal:
+            # Reversing deletion order would strand the bridge instead.
+            self._link_directory(skill / "engine", tmp_path / "opencode")
+            monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(skill / "engine"))
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert "Codex rules and skills" in result.output
+        assert "OpenCode bridge plugin" in result.output
+        assert bridge.exists() == (option == "--dry-run")
+        assert skill.exists() == (option == "--dry-run")
+        assert rule.exists() == (option == "--dry-run")
+        assert sentinel.read_bytes() == b"keep"
+
+    @pytest.mark.parametrize("nested", [False, True])
     def test_failed_bridge_edit_blocks_ancestor_but_not_independent_cleanup(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
     ) -> None:
         project = tmp_path / "project" / ".ouroboros"
-        skill = tmp_path / ".codex" / "skills" / "ouroboros"
+        codex = project if nested else tmp_path / ".codex"
+        monkeypatch.setenv("CODEX_HOME", str(codex))
+        rule = codex / "rules" / "ouroboros.md"
+        rule.parent.mkdir(parents=True)
+        rule.write_bytes(b"rule")
+        skill = codex / "skills" / "ouroboros"
         skill.mkdir(parents=True)
         bridge = project / "plugins" / "ouroboros-bridge"
         bridge.mkdir(parents=True)
@@ -973,7 +1021,10 @@ class TestUninstallCLI:
         assert "partially removed" in result.output
         assert config.read_bytes() == original
         assert bridge.exists()
+        # Only the original project target covers the nested items in preview.
+        assert ("Codex rules and skills" in result.output) == (not nested)
         assert not skill.exists()
+        assert not rule.exists()
 
     @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
     @pytest.mark.parametrize("layout", ["external", "editable", "malformed", "codex"])

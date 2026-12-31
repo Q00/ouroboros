@@ -346,9 +346,10 @@ def _remove_claude_md_block(project_dir: Path, dry_run: bool, *, keep_data: bool
     return True
 
 
-def _remove_data_dir(dry_run: bool) -> bool:
+def _remove_data_dir(dry_run: bool, *, data_dir: Path | None = None) -> bool:
     """Remove ~/.ouroboros/ directory."""
-    data_dir = Path.home() / ".ouroboros"
+    if data_dir is None:
+        data_dir = Path.home() / ".ouroboros"
     if not data_dir.exists():
         return False
 
@@ -371,15 +372,18 @@ class _BridgeTargets:
 
     config_dir: Path
     config_path: Path | None
-    remove_directory: bool
+    plugin_dir: Path | None
 
 
 def _remove_opencode_bridge_plugin(dry_run: bool, *, targets: _BridgeTargets | None = None) -> bool:
     """Remove the installed bridge and its V1 or V2 config registration."""
     if targets is None:
-        targets = _BridgeTargets(opencode_config_dir(), _find_opencode_config(), True)
+        config_dir = opencode_config_dir()
+        targets = _BridgeTargets(
+            config_dir, _find_opencode_config(), config_dir / "plugins" / "ouroboros-bridge"
+        )
     config_dir = targets.config_dir
-    plugin_dir = config_dir / "plugins" / "ouroboros-bridge"
+    plugin_dir = targets.plugin_dir
     config_path = targets.config_path
     removed = False
     if config_path is not None:
@@ -413,7 +417,7 @@ def _remove_opencode_bridge_plugin(dry_run: bool, *, targets: _BridgeTargets | N
                     return False
                 print_success(f"Removed bridge plugin entry from {config_path}")
                 removed = True
-    if targets.remove_directory and plugin_dir.exists():
+    if plugin_dir is not None and plugin_dir.exists():
         if dry_run:
             print_info(f"[dry-run] Would remove {plugin_dir}/")
             return True
@@ -453,6 +457,7 @@ class _RemovalPlan:
         self.manual_cleanup: list[str] = []
         self._roots: set[Path] = set()
         self._required: set[tuple[int, int]] = set()
+        self._candidates: dict[Path, Path] = {}
 
     @staticmethod
     def _entry_id(path: Path) -> tuple[int, int]:
@@ -515,19 +520,22 @@ class _RemovalPlan:
             self.manual_cleanup.append(f"{path} — could not verify location")
             return False
 
-    def select(self, paths: list[Path]) -> set[Path]:
-        """An ancestor covers physical descendants, never a link's external children."""
+    def add(self, path: Path) -> None:
+        """Keep the original path and an entry reachable after other removals."""
+        try:
+            # Resolve only the parent. An unlink must never follow the final link.
+            self._candidates[path] = path.parent.resolve(strict=True) / path.name
+        except (OSError, RuntimeError, ValueError):
+            self.manual_cleanup.append(f"{path} — could not verify location")
+
+    def select(self) -> dict[Path, Path]:
+        """Recompute coverage from all candidates under the current protections."""
         entries: dict[Path, Path] = {}
-        for path in paths:
+        for path, entry in self._candidates.items():
             if self.can_remove(path):
-                try:
-                    entry = path.parent.resolve(strict=True) / path.name
-                except (OSError, RuntimeError, ValueError):
-                    self.manual_cleanup.append(f"{path} — could not verify location")
-                else:
-                    entries.setdefault(entry, path)
+                entries.setdefault(entry, path)
         return {
-            path
+            path: entry
             for entry, path in entries.items()
             if not any(parent in entries for parent in entry.parents)
         }
@@ -707,15 +715,16 @@ def uninstall(
             manual_cleanup.append(
                 f"Project config ({ooo_dir} — could not verify directory identity)"
             )
-    candidates = [*rules, *skills]
+    for path in rules + skills:
+        plan.add(path)
     if remove_project:
-        candidates.append(ooo_dir)
+        plan.add(ooo_dir)
     if remove_bridge_dir:
-        candidates.append(bridge_dir)
+        plan.add(bridge_dir)
     if not keep_data and data_dir.exists():
-        candidates.append(data_dir)
-    selected = plan.select(candidates)
-    if selected.intersection(rules + skills):
+        plan.add(data_dir)
+    selected = plan.select()
+    if any(path in selected for path in rules + skills):
         targets.append("Codex rules and skills (~/.codex/)")
     if ooo_dir in selected and remove_project:
         targets.append(f"Project config ({ooo_dir}/)")
@@ -784,35 +793,37 @@ def uninstall(
         failed.append("OpenCode MCP config")
 
     # Edit the registration before deleting any directory that might contain
-    # the plugin. If the edit fails, narrow the plan to independent removals.
+    # the plugin. Retaining an ancestor can uncover independent children.
     if remove_bridge_entry:
-        registration = _BridgeTargets(config_dir, opencode_config, False)
+        registration = _BridgeTargets(config_dir, opencode_config, None)
         if not _remove_opencode_bridge_plugin(dry_run=False, targets=registration):
             failed.append("OpenCode bridge plugin entry")
             retain_bridge()
             if opencode_config is not None:
                 plan.protect(opencode_config)
-            selected = {path for path in selected if plan.can_remove(path)}
+            selected = plan.select()
 
     if remove_claude_md and not _remove_claude_md_block(cwd, dry_run=False, keep_data=keep_data):
         if any("CLAUDE.md" in t for t in targets):
             failed.append("CLAUDE.md block")
 
     if bridge_dir in selected:
-        directory = _BridgeTargets(config_dir, None, True)
+        directory = _BridgeTargets(config_dir, None, selected[bridge_dir])
         if not _remove_opencode_bridge_plugin(dry_run=False, targets=directory):
             failed.append("OpenCode bridge plugin")
 
-    rules = [path for path in rules if path in selected]
-    skills = [path for path in skills if path in selected]
+    rules = [selected[path] for path in rules if path in selected]
+    skills = [selected[path] for path in skills if path in selected]
     if (rules or skills) and not _remove_codex_artifacts(dry_run=False, paths=(rules, skills)):
         failed.append("~/.codex/ rules/skills")
 
-    if remove_project and ooo_dir in selected and not _remove_project_dir(cwd, dry_run=False):
-        failed.append(f"{ooo_dir}/")
+    if remove_project and ooo_dir in selected:
+        if not _remove_project_dir(selected[ooo_dir].parent, dry_run=False):
+            failed.append(f"{ooo_dir}/")
 
-    if not keep_data and data_dir in selected and not _remove_data_dir(dry_run=False):
-        failed.append("~/.ouroboros/")
+    if not keep_data and data_dir in selected:
+        if not _remove_data_dir(dry_run=False, data_dir=selected[data_dir]):
+            failed.append("~/.ouroboros/")
 
     # Final summary
     console.print()
