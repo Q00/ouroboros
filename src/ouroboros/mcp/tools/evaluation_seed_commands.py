@@ -23,6 +23,8 @@ from ouroboros.orchestrator.verify_command_runner import VerifyRun, run_with_she
 
 # What a POSIX shell returns when it found no command to run or could not run it.
 _NOT_RUNNABLE = {126, 127}
+# What ``Path.resolve`` raises, for example for a link to itself.
+_UNRESOLVABLE = (OSError, RuntimeError, ValueError)
 
 
 def _undecided(reason: str) -> CheckResult:
@@ -33,6 +35,14 @@ def _undecided(reason: str) -> CheckResult:
         passed=True,
         message=f"Seed verification command decided nothing: {reason}",
     )
+
+
+def _resolves(root: str, path: str) -> bool:
+    try:
+        (Path(root) / path).resolve()
+    except _UNRESOLVABLE:
+        return False
+    return True
 
 
 async def _observe(
@@ -140,11 +150,17 @@ async def seed_command_evidence(
     route = resolve_verify_shell()
     root = str(working_dir)
     hidden = (*hidden, *hidden_seed_values(declared))
-    artifacts = tuple(dict.fromkeys(path for spec in declared for path in spec.expected_artifacts))
+    # A path that leads nowhere is a missing artifact. It cannot be compared, and
+    # must not keep the commands of other criteria from being judged.
+    artifacts = tuple(
+        path
+        for path in dict.fromkeys(path for spec in declared for path in spec.expected_artifacts)
+        if _resolves(root, path)
+    )
     # What each run showed, with the artifacts absent when it ended: a command that
     # runs later can add or remove files, which says nothing about this one.
     observed: dict[
-        tuple[str | None, str],
+        tuple[str, str],
         tuple[VerifyRun | str, dict[tuple[str, ...], tuple[str, ...]]],
     ] = {}
     evidence: list[tuple[CheckResult, ...]] = []
@@ -154,13 +170,16 @@ async def seed_command_evidence(
             continue
         # Each criterion's own directory has to be usable. Another path to the same
         # place, such as a refused link, must not borrow the result found there.
-        bound = bind_verify_command_cwd(root, spec)
-        directory, unusable = bound.cwd, bound.error
-        bound.close()
-        if unusable is not None:
+        try:
+            bound = bind_verify_command_cwd(root, spec)
+            bound.close()
+            directory = None if bound.error is not None else str(Path(bound.cwd).resolve())
+        except _UNRESOLVABLE:
+            directory = None
+        if directory is None:
             evidence.append((_undecided("its directory cannot be used"),))
             continue
-        key = (spec.verify_command, str(Path(directory).resolve()))
+        key = (spec.verify_command, directory)
         if key not in observed:
             run = (
                 await _observe(

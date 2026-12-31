@@ -184,6 +184,23 @@ async def test_a_command_in_between_does_not_change_an_earlier_result(
     assert first.passed is last.passed is present
 
 
+async def test_a_link_to_itself_affects_only_its_own_criterion(tmp_path: Path) -> None:
+    (tmp_path / "loop").symlink_to("loop")
+
+    (good,), (nowhere,), (absent,) = await seed_command_evidence(
+        (
+            _spec("echo ok"),
+            _spec("true", verify_cwd="loop"),
+            _spec("echo ok", expected_artifacts=("loop",)),
+        ),
+        tmp_path,
+    )
+
+    assert good.executed and good.passed
+    assert not nowhere.executed
+    assert absent.executed and not absent.passed
+
+
 async def test_turning_verify_commands_off_runs_nothing(tmp_path: Path) -> None:
     config = AsyncMock()
     config.execution.run_verify_commands = False
