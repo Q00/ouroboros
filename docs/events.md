@@ -139,9 +139,15 @@ the execution.
 
 ### auto.expectations.researched
 
-Written once per `ooo auto` session after the interview, by
-`auto/expectations.py`, with the outcome of the research on what a typical
-current product of the requested kind includes.
+When the Auto pipeline collects the research result after the interview,
+`auto/expectations.py` emits the outcome once. Reading the same result again
+produces no additional event. A blocked interview skips collection. If the
+interview backend dispatches through a host plugin, Auto creates no
+researcher. Neither path emits this event.
+
+With a researcher configured, a zero timeout records `disabled`. Otherwise,
+a workspace with existing code records `skipped_brownfield`. In both cases
+the pipeline makes no research call.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -149,7 +155,7 @@ current product of the requested kind includes.
 | `outcome` | `string` | `ok`, `timeout`, `failed`, `skipped_brownfield` or `disabled` |
 | `line_count` | `integer` | Lines the Seed carries as `SourcedScope.expected_experience` |
 | `elapsed_seconds` | `number` | Time the research took |
-| `timeout_seconds` | `number` | The bound it ran under |
+| `timeout_seconds` | `number` | The smaller of the research timeout and the interview budget, or `0` for `disabled` and `skipped_brownfield` |
 
 ### mcp.job.acceptance_pending_observed
 
