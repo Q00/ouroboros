@@ -283,3 +283,50 @@ async def test_local_turn_after_exit_without_native_id(vibe):
     assert "returncode" not in await task.resume_handle.observe()
     assert (await old.observe())["returncode"] == 3
     spawn.assert_awaited_once()
+
+
+@pytest.mark.parametrize("backend", ["gemini", "codex"])
+@pytest.mark.parametrize("prior", [False, True])
+async def test_saved_question_failure_and_retry_stay_local(
+    vibe_worker, tmp_path, monkeypatch, backend, prior
+):
+    from tests.unit.mcp.tools.test_interview_persists_session_on_failure import _FakeInterviewEngine
+
+    cli, spawn, _ = vibe_worker
+    runtime = create_agent_runtime(
+        backend="vibe", cwd=tmp_path, cli_path=cli, llm_backend=backend, permission_mode="default"
+    )
+    handler = InterviewHandler(
+        interview_engine=_FakeInterviewEngine(state_dir=tmp_path),
+        agent_runtime_backend=None,
+        opencode_mode=None,
+        data_dir=tmp_path,
+    )
+    monkeypatch.setattr(InterviewHandler, "handle", handler.handle)
+    spawn.side_effect = [_worker(0), _worker(0)]
+    old = (await runtime.execute_task_to_result("work")).unwrap().resume_handle if prior else None
+    before = await old.observe() if old else None
+    spawn.reset_mock()
+
+    _, first = [
+        m async for m in runtime.execute_task("ooo interview Build a CLI", resume_handle=old)
+    ]
+    assert first.is_error and first.data["recoverable"]
+    session = first.data["session_id"]
+    assert (tmp_path / f"interview_{session}.json").exists()
+    restored = RuntimeHandle.from_dict(first.resume_handle.to_session_state_dict())
+    call, retry = [m async for m in runtime.execute_task("ooo interview", resume_handle=restored)]
+    assert call.data["tool_input"]["session_id"] == session
+    assert "initial_context" not in call.data["tool_input"]
+    assert retry.is_error and "Question generation timed out" in retry.content
+    assert retry.resume_handle.metadata[INTERVIEW_SESSION_METADATA_KEY] == session
+    assert project_runtime_message(retry).runtime_signal == "session_failed"
+    spawn.assert_not_awaited()
+    if old:
+        assert await old.observe() == before
+        resumed = await runtime.execute_task_to_result(
+            "continue", resume_handle=retry.resume_handle
+        )
+        assert resumed.unwrap().session_id == "worker"
+        args = spawn.await_args.args
+        assert "--resume=worker" in args and args[args.index("--approval-policy") + 1] == "ask"

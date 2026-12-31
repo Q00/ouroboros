@@ -81,6 +81,7 @@ from ouroboros.orchestrator.skill_tool_mapping import discover_skill_tool_mappin
 from ouroboros.orchestrator.tooling_guidance import render_tooling_guidance
 from ouroboros.providers.base import CompletionConfig
 from ouroboros.providers.codex_cli_stream import (
+    deliver_runtime_prompt,
     iter_runtime_stream_lines,
     parse_json_event,
     terminate_runtime_process,
@@ -1941,7 +1942,6 @@ class CodexCliRuntime:
         dispatcher = self._skill_dispatcher or self._dispatch_skill_intercept_locally
         try:
             dispatched_messages = await dispatcher(intercept, current_handle)
-            # Keep the resumable interview and setup guidance local.
             if (
                 self._runtime_backend == "vibe"
                 and self._llm_backend == "deferred"
@@ -3770,12 +3770,13 @@ class CodexCliRuntime:
         codex_input_error = None
         codex_answer = ""
         try:
+            timeout = self._startup_output_timeout_seconds
             stdin = getattr(process, "stdin", None)
             if composed_prompt and stdin is not None and self._feeds_prompt_via_stdin():
                 try:
-                    stdin.write(composed_prompt.encode("utf-8"))
-                    await stdin.drain()
-                    stdin.close()
+                    timeout = await deliver_runtime_prompt(
+                        stdin, composed_prompt, self._runtime_backend, timeout
+                    )
                 except (BrokenPipeError, ConnectionResetError) as exc:
                     if not track_attempt:
                         raise
@@ -3786,7 +3787,7 @@ class CodexCliRuntime:
             if process.stdout is not None:
                 async for line in self._iter_stream_lines(
                     process.stdout,
-                    first_chunk_timeout_seconds=self._startup_output_timeout_seconds,
+                    first_chunk_timeout_seconds=timeout,
                     chunk_timeout_seconds=self._stdout_idle_timeout_seconds,
                 ):
                     if not line:

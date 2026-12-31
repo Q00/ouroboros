@@ -183,8 +183,11 @@ The runtime backend affects:
 
 ## `ooo auto`: Authoring vs Run Handoff
 
-`ooo auto` runs four logical phases, but `--runtime <X>` only decides which
-backend handles the **run-handoff** phase. The three preceding *authoring*
+`ooo auto` uses the selected runtime for run handoff. For new projects the
+optional [product research](auto-runtime-semantics.md) step can also start that
+runtime during the interview, even with `--skip-run`. Set
+`OUROBOROS_AUTO_EXPECTATIONS_TIMEOUT=0` to disable this research.
+The three preceding *authoring*
 phases (interview, seed generation, seed repair) **always execute
 in-process** inside the Ouroboros MCP server in auto flow, regardless of
 runtime backend. Both auto entry points

@@ -171,6 +171,42 @@ def malformed_event_message(line: str, *, display_name: str) -> str:
     return f"Malformed {display_name} JSON event: {preview}"
 
 
+async def deliver_runtime_prompt(
+    stream: asyncio.StreamWriter, prompt: str, backend: str, budget: float | None
+) -> float | None:
+    """Write the prompt and return the remaining time for the first output."""
+    if backend != "vibe" or budget is None:
+        stream.write(prompt.encode("utf-8"))
+        await stream.drain()
+        stream.close()
+        return budget
+
+    # A child may never read its pipe. Let the existing timeout handler stop
+    # it and preserve its resume metadata. Do not restart the clock at EOF.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget
+    try:
+        async with asyncio.timeout_at(deadline):
+            stream.write(prompt.encode("utf-8"))
+            await stream.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        # Vibe may have produced an answer before closing stdin. Keep the deadline.
+        pass
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        # A graceful close waits for buffered bytes even if the worker never reads.
+        # Discard pending input so cleanup can reach its own termination deadline.
+        stream.transport.abort()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise TimeoutError("Vibe startup deadline expired during prompt delivery") from exc
+    finally:
+        stream.close()
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError("Vibe startup deadline expired during prompt delivery")
+    return remaining
+
+
 async def iter_runtime_stream_lines(
     stream: asyncio.StreamReader | None,
     *,

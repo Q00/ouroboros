@@ -389,3 +389,69 @@ async def test_vibe_idle_timeout_during_explicit_stop(tmp_path, worker_cli, code
     restored = RuntimeHandle.from_dict(timeout.resume_handle.to_session_state_dict())
     assert live["lifecycle_state"] == restored.lifecycle_state == "terminated"
     assert live["returncode"] == code
+
+
+@pytest.mark.parametrize("tail", [" ", "\t ", "\n ", "updated"])
+async def test_last_nonblank_answer_wins(worker, tail):
+    ending = {**ANSWER, "content": [{"type": "text", "text": tail}]}
+    result = [m async for m in worker([ANSWER, ending], 0)][-1]
+    assert not result.is_error and result.content == (tail if tail.strip() else "answer")
+
+
+@pytest.mark.parametrize(
+    ("size", "before", "after", "budget", "fails"),
+    [
+        (16, 1.3, 0, 0.25, True),
+        (1048576, 1.3, 0, 0.25, True),
+        (1048576, 0.4, 0.4, 0.65, True),
+        (1048576, 0.1, 0.1, 0, False),
+        (1048576, 0.1, 0.1, 3, False),
+    ],
+)
+async def test_vibe_startup_includes_stdin(tmp_path, size, before, after, budget, fails):
+    exe = tmp_path / "vibe"
+    exe.write_text(f"""#!{sys.executable}
+import sys, time
+if sys.argv[1:] == ["--version"]:
+    print("vibe fixture")
+    sys.exit(0)
+time.sleep({before})
+sys.stdin.read()
+time.sleep({after})
+print({json.dumps(ANSWER)!r})
+""")
+    exe.chmod(0o700)
+    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path, startup_output_timeout_seconds=budget)
+    async with asyncio.timeout(8):
+        result = [m async for m in runtime.execute_task("x" * size)][-1]
+    assert result.is_error is fails
+    if fails:
+        assert result.data["error_type"] == "TimeoutError"
+    else:
+        assert result.content == "answer"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_blocked_input_is_discarded_before_worker_cleanup(cancel):
+    from unittest.mock import Mock
+
+    from ouroboros.providers.codex_cli_stream import deliver_runtime_prompt
+
+    blocked = asyncio.Event()
+    writer = Mock(spec=asyncio.StreamWriter)
+
+    async def drain():
+        blocked.set()
+        await asyncio.Event().wait()
+
+    writer.drain.side_effect = drain
+    task = asyncio.create_task(
+        deliver_runtime_prompt(writer, "prompt", "vibe", 5 if cancel else 0.05)
+    )
+    await asyncio.wait_for(blocked.wait(), timeout=2)
+    if cancel:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
+        await task
+    writer.transport.abort.assert_called_once()
+    writer.close.assert_called_once()

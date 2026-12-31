@@ -100,6 +100,16 @@ class VibeCliRuntime(CodexCliRuntime):
         if error is None or not dispatched_messages:
             return error
 
+        if dispatched_messages[0].tool_name == "ouroboros_interview":
+            # A failed interview that was saved can be retried. Sending its
+            # prompt to the worker would hide the error and lose the session.
+            # A retry may carry the id only in the tool input.
+            tool_input = dispatched_messages[0].data.get("tool_input")
+            retry_id = tool_input.get("session_id") if isinstance(tool_input, Mapping) else None
+            for session_id in (error.data.get("session_id"), retry_id):
+                if isinstance(session_id, str) and session_id.strip():
+                    return None
+
         # Only the provider that actually declined scoring or extraction marks this error.
         meta = error.data.get("meta")
         if (
@@ -206,7 +216,7 @@ class VibeCliRuntime(CodexCliRuntime):
     def _update_last_content(self, last_content: str, message: AgentMessage) -> str:
         return (
             message.content
-            if message.type == "assistant" and not message.tool_name
+            if message.type == "assistant" and not message.tool_name and message.content.strip()
             else last_content
         )
 
