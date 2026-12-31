@@ -208,6 +208,8 @@ async def test_local_calibration_does_not_inherit_worker_failure(vibe):
 async def test_explicit_provider_interview_after_worker(
     vibe_worker, tmp_path, monkeypatch, backend, code, outcome
 ):
+    if backend == "litellm":
+        pytest.importorskip("litellm")
     cli, spawn, _ = vibe_worker
     runtime = create_agent_runtime(
         backend="vibe", cwd=tmp_path, cli_path=cli, llm_backend=backend, permission_mode="default"
