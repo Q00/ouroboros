@@ -283,8 +283,8 @@ _PYTEST_CLOCK = r"(?: \(\d+:\d{2}:\d{2}\))?"
 # Text a check runner prints differently on every run of the same failure. Only
 # recognised forms are listed: a bare time, path or hex number can be the very
 # value under test, and removing it would hide a worker's progress. That includes the
-# time after a listed test and generated names in a temp directory: a repeat that
-# differs only there costs the remaining attempts, never a fix in progress.
+# time after a listed test, a log line's timestamp and generated names in a temp
+# directory: a repeat that differs only there costs the remaining attempts, never a fix in progress.
 _RUN_NOISE = (
     # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
     (
@@ -336,15 +336,6 @@ _RUN_NOISE = (
             r"/pytest-of-[^/\s]+)/pytest-\d+(?=/)"
         ),
         r"\1",
-    ),
-    # A log line's leading timestamp. Without a level after it, it can be a value.
-    (
-        re.compile(
-            r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{3}|\.\d{6}|\.\d{9})?"
-            r"(?:Z|[+-]\d{2}:?\d{2})?\]?"
-            r"(?= +\[?(?:DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)"
-        ),
-        "",
     ),
 )
 _MAX_LOG_ENTRY_CHARS = 600

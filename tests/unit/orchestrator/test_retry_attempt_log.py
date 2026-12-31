@@ -106,7 +106,6 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
             "not ok 1 - adds\n  ---\n  duration_ms: 4.5\n  type: 'test'",
         ),
         ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
-        ("2027-01-01T10:00:00Z ERROR boom", "2027-01-01T10:04:31Z ERROR boom"),
     ],
 )
 def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> None:
@@ -167,6 +166,7 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "2 mismatches\n" + "x" * 1965 + "\n1 failed in 10.90s\n\n\n",
         ),
         ("2026-01-01T00:00:00Z,900 ERROR timeout", "2026-01-01T00:00:00Z,200 ERROR timeout"),
+        ("2026-01-01T00:00:00Z ERROR-RATE=0.25", "2026-01-02T00:00:00Z ERROR-RATE=0.25"),
         ("2026-01-01 00:00:00-900 ERROR timeout", "2026-01-01 00:00:00-200 ERROR timeout"),
         ("got:\n=== login ===", "got:\n===== login ====="),
         ("FAIL\tlatency\t0.900s", "FAIL\tlatency\t0.200s"),
@@ -600,6 +600,29 @@ def test_a_change_before_the_cut_is_not_a_repeat() -> None:
     for output in (login, login):
         restored.record(0, _rejected(output[-2000:]), SPEC)
     assert not restored.is_stuck(0)
+
+
+@pytest.mark.parametrize("padding", [0, 1_986])
+@pytest.mark.parametrize(
+    ("value", "printed"),
+    [
+        ("REPORT_FINAL_42.csv", r"File missing: C:\report_final_42.csv"),
+        ("20items left_42", "100%20ITEMS%20left_42"),
+        ("x64\\FINAL_42", r"C:\X64\final_42"),
+        ("9Fabc final_42", "%C3%9FABC FINAL_42"),
+        ("next line\nfoo final_42", r"'\NEXT LINE\NFOO FINAL_42'"),
+        ("report & final_42", r"C:\REPORT &amp; final_42"),
+        ("report final_42", r"C:%5CREPORT%20final_42"),
+        ("next &#65;x final_42", r"C:\\NEXT%20%26%2365%3Bx%20final_42"),
+    ],
+)
+def test_text_that_looks_encoded_next_to_a_value_leaks_nothing(
+    value: str, printed: str, padding: int
+) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion=value
+    )
+    assert worker_output_tail(f"{printed}\n" + "z" * padding, spec) == ""
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 import functools
 import html
@@ -12,6 +12,7 @@ import itertools
 import json
 import re
 import shlex
+import string
 import unicodedata
 
 
@@ -77,7 +78,7 @@ _LINE_BREAK = r"(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])"
 # What stands between the parts of an encoded character that was cut: styling, or a
 # break with the indentation of the next line, and then possibly line prefixes.
 _CUT_RE = re.compile(
-    rf"{_CUT_ENCODING}(?:{_STYLE}*(?P<break>{_LINE_BREAK})(?:{_STYLE}|\s)*|{_STYLE}+)"
+    rf"{_CUT_ENCODING}(?:(?:{_STYLE}|[\ue010-\ue033])*(?P<break>{_LINE_BREAK})(?:{_STYLE}|\s)*|{_STYLE}+)"
 )
 _CUT_PREFIX_RE = re.compile(rf"(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*")
 _CUT_AGAIN_RE = re.compile(rf"{_CUT_ENCODING}(?:{_STYLE}|{_LINE_BREAK})")
@@ -112,11 +113,34 @@ _MAX_SPLIT_ROUNDS = 16
 # Private-use stand-ins for characters that open a line and may be a runner's
 # prefix or the text itself.
 _PREFIX_MARKS = {char: chr(0xE000 + index) for index, char in enumerate("EIWF+>~-")}
-_MARKED_CHARS = {mark: char.casefold() for char, mark in _PREFIX_MARKS.items()}
+# The same for what an encoded character was written with, which can be text that only
+# follows a backslash or a percent sign, as in ``C:\\report`` or ``100%20 left``.
+_LITERAL_MARKS = {
+    char: chr(0xE010 + index) for index, char in enumerate(string.digits + string.ascii_lowercase)
+}
+_MARK_LITERALS = str.maketrans(
+    _LITERAL_MARKS | {char.upper(): mark for char, mark in _LITERAL_MARKS.items()}
+)
+_DROP_LITERAL_MARKS = dict.fromkeys(map(ord, _LITERAL_MARKS.values()))
+# Private-use characters of a text itself, one for one: invisible, so never compared.
+_HIDE_LITERAL_MARKS = str.maketrans(dict.fromkeys(_LITERAL_MARKS.values(), "\u200b"))
+_MARKED_CHARS = {mark: char.casefold() for char, mark in (_PREFIX_MARKS | _LITERAL_MARKS).items()}
 _MARK_PREFIXES = str.maketrans(
     _PREFIX_MARKS | {char.lower(): mark for char, mark in _PREFIX_MARKS.items()}
 )
-_DROP_MARKS = dict.fromkeys(map(ord, (*_MARKED_CHARS, _KEPT_BREAK)))
+_DROP_MARKS = dict.fromkeys(map(ord, (*_PREFIX_MARKS.values(), _KEPT_BREAK)))
+_ENCODED_BREAK_RE = re.compile(
+    rf"(?i:{_ESCAPED_WHITESPACE_RE.pattern.removeprefix('(?ix)')}|{_ESCAPED_ESCAPE_RE.pattern.removeprefix('(?i)')})"
+)
+# One encoded character, however many bytes it takes.
+_ENCODED_CHAR_RE = re.compile(
+    r"%[c-fC-F][0-9a-fA-F](?:%[89abAB][0-9a-fA-F])+|%[0-9a-fA-F]{2}"
+    r"|\\[xX][c-fC-F][0-9a-fA-F](?:\\[xX][89abAB][0-9a-fA-F])+|\\[xX][0-9a-fA-F]{2}"
+    r"|\\3[0-7]{2}(?:\\2[0-7]{2})+|\\[0-7]{1,3}"
+    r"|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8}|\\[nNrRtTfFvV]"
+    r"|&#(?:\d+|[xX][0-9a-fA-F]+);?|&[a-zA-Z][a-zA-Z0-9]{1,31};?"
+)
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
     r"\\x(?![0-9a-f]{2})"
@@ -302,6 +326,41 @@ def _decode_contract_encodings(text: str) -> str | None:
     return None
 
 
+def _decode_keeping_literals(text: str, pattern: re.Pattern[str]) -> str | None:
+    """Decode what ``pattern`` finds, keeping the written form as ``_LITERAL_MARKS``.
+
+    Marks of an earlier turn can stand inside an encoded character. They are skipped
+    to find it and kept with it.
+    """
+    for _ in range(_MAX_HTML_ENTITY_DECODE_PASSES):
+        plain = text.translate(_DROP_LITERAL_MARKS)
+        places: Sequence[int] = range(len(text))
+        if len(plain) < len(text):
+            places = [
+                index for index, char in enumerate(text) if ord(char) not in _DROP_LITERAL_MARKS
+            ]
+        parts: list[str] = []
+        position = 0
+        for match in pattern.finditer(plain):
+            decoded = _decode_contract_encodings(match[0])
+            if decoded is None:
+                return None
+            if decoded == match[0]:
+                continue
+            start, end = places[match.start()], places[match.end() - 1] + 1
+            written = text[start:end].translate(_MARK_LITERALS)
+            literal = "".join(char for char in written if ord(char) in _DROP_LITERAL_MARKS)
+            # A copy that begins in the written form goes on after a letter or digit.
+            # Anything else can begin another encoded character, so it comes last.
+            form = decoded + literal if decoded.isalnum() else literal + decoded
+            parts += (text[position:start], form)
+            position = end
+        if not parts:
+            return text
+        text = "".join((*parts, text[position:]))
+    return None
+
+
 def _fold_case(text: str) -> str:
     """Fold case so that a text and any change of its letter case agree.
 
@@ -389,7 +448,7 @@ def contains_transformed_hidden_contract_value(
     for hidden in values:
         if not hidden:
             continue
-        remaining = text
+        remaining = text.translate(_HIDE_LITERAL_MARKS)
         for variant in hidden_contract_variants((hidden,)):
             remaining = remaining.replace(variant, "")
         normalized_hidden = _normalized_contract_text(hidden, preserve_punctuation=False)
@@ -441,6 +500,7 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     Lengths are compared after normalization, where padding inside a copy is gone,
     so no amount of whitespace moves a copy out of sight.
     """
+    text, hidden = (part.translate(_HIDE_LITERAL_MARKS) for part in (text, hidden))
     tail_start = max(0, len(text) - tail_chars)
     targets: set[str] = set()
     for keep in (False, True):
@@ -471,10 +531,11 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     readings = [(text, tail_start, exact)]
     # A copy may be quoted any number of times, so each depth is a text of its own.
     for _ in range(_MAX_QUOTING_DEPTH):
-        rejoined = _rejoined(text, tail_start, exact)
-        if rejoined is None:
-            return HiddenValueReach.IN_TAIL
-        readings += rejoined
+        for keep_literals in (False, True):
+            rejoined = _rejoined(text, tail_start, exact, keep_literals=keep_literals)
+            if rejoined is None:
+                return HiddenValueReach.IN_TAIL
+            readings += rejoined
         if not (quoted := [match.span() for match in _QUOTED_CHAR_RE.finditer(text)]):
             break
         unquoted = _QUOTED_CHAR_RE.sub(lambda match: _QUOTED_CHARS[match.group(1)], text)
@@ -497,14 +558,27 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
 _Reading = tuple[str, int, list[tuple[int, int]]]
 
 
-def _rejoined(text: str, tail_start: int, exact: list[tuple[int, int]]) -> list[_Reading] | None:
+def _rejoined(
+    text: str, tail_start: int, exact: list[tuple[int, int]], *, keep_literals: bool
+) -> list[_Reading] | None:
     """Return every reading of ``text`` that joins some of its cut encoded characters.
+
+    With ``keep_literals`` a reading also has the written form of what was decoded.
 
     Joining and decoding take turns until neither changes the reading: what cuts a
     character can be encoded itself, and joining one can reveal the next. ``None``
     when there are too many readings or one has no end.
     """
     limit = min(_MAX_CUT_READINGS, max(1, _MAX_CUT_READING_CHARS // max(1, len(text))))
+    decoders: tuple[Callable[[str], str | None], ...] = (
+        _decode_escaped_breaks,
+        _decode_contract_encodings,
+    )
+    if keep_literals:
+        decoders = (
+            functools.partial(_decode_keeping_literals, pattern=_ENCODED_BREAK_RE),
+            functools.partial(_decode_keeping_literals, pattern=_ENCODED_CHAR_RE),
+        )
     done: list[_Reading] = []
     pending = [(_single_forms(text), tail_start, exact, False, 0)]
     while pending:
@@ -526,7 +600,7 @@ def _rejoined(text: str, tail_start: int, exact: list[tuple[int, int]]) -> list[
             continue
         # Breaks and styling first: a character without a closing mark, such as
         # ``&#10``, would otherwise be decoded before the rest of it is joined.
-        for decode in (_decode_escaped_breaks, _decode_contract_encodings):
+        for decode in decoders:
             decoded = decode(current)
             if decoded is None:
                 return None
@@ -537,7 +611,7 @@ def _rejoined(text: str, tail_start: int, exact: list[tuple[int, int]]) -> list[
                 return None
             tail_start = max(0, min(len(head), len(decoded) - len(tail)))
             exact = _spans_after_decoding(current, exact, len(decoded), decode)
-            pending.append((decoded, tail_start, exact, cut, rounds + 1))
+            pending.append((decoded, tail_start, exact, cut or keep_literals, rounds + 1))
             break
         else:
             if cut:
