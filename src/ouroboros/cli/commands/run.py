@@ -195,6 +195,7 @@ def _resolve_raw_metadata_project_dir(
     seed_data: dict[str, Any],
     *,
     stable_base: Path,
+    reject_malformed: bool = False,
 ) -> Path | None:
     """Resolve legacy raw metadata project_dir/working_directory fields."""
     metadata = seed_data.get("metadata")
@@ -203,6 +204,10 @@ def _resolve_raw_metadata_project_dir(
 
     raw_project_dir = metadata.get("project_dir") or metadata.get("working_directory")
     if not isinstance(raw_project_dir, str) or not raw_project_dir.strip():
+        if reject_malformed and ("project_dir" in metadata or "working_directory" in metadata):
+            raise typer.BadParameter(
+                "Seed metadata.project_dir/working_directory must be a non-empty path."
+            )
         return None
 
     resolved = resolve_path_against_base(
@@ -231,6 +236,8 @@ def _resolve_brownfield_target_dir(
 
     raw_target_dir = brownfield_context.get("target_dir")
     if not isinstance(raw_target_dir, str) or not raw_target_dir.strip():
+        if reject_unavailable and "target_dir" in brownfield_context:
+            raise typer.BadParameter("Seed brownfield_context.target_dir must be a non-empty path.")
         return None
 
     try:
@@ -320,8 +327,8 @@ def _resolve_cli_project_dir(
     the current directory for the same reason. It stays a *fallback*: an explicit
     ``project_dir``, Seed metadata, and a valid brownfield target all still win,
     and every one of those decisions is made here, once. Desktop sets
-    ``reject_unavailable_target`` so a stale target cannot select the open
-    workspace by fallback.
+    ``reject_unavailable_target`` to require valid explicit paths and keep
+    known project roots when checking the open workspace.
     """
     if project_dir is not None:
         return project_dir.expanduser().resolve()
@@ -333,7 +340,9 @@ def _resolve_cli_project_dir(
         or (fallback_dir.expanduser().resolve() if fallback_dir is not None else None)
         or seed_file.parent.resolve()
     )
-    metadata_project_dir = _resolve_raw_metadata_project_dir(seed_data, stable_base=seed_base)
+    metadata_project_dir = _resolve_raw_metadata_project_dir(
+        seed_data, stable_base=seed_base, reject_malformed=reject_unavailable_target
+    )
     if metadata_project_dir is not None:
         return _directory_for_runtime(metadata_project_dir)
 
@@ -345,7 +354,9 @@ def _resolve_cli_project_dir(
     # from does, as for `init` (`ouroboros run ~/.ouroboros/seeds/<id>.yaml`
     # is the documented terminal flow).
     global_seed = (
-        detected_root is None and fallback_dir is None and _in_global_seed_store(seed_file)
+        detected_root is None
+        and (fallback_dir is None or reject_unavailable_target)
+        and _in_global_seed_store(seed_file)
     )
     project_root = detected_root or (Path.cwd().resolve() if global_seed else None)
     stable_base = target_dir or project_root or seed_base
@@ -358,6 +369,9 @@ def _resolve_cli_project_dir(
             "with --project-dir pointing at the target project."
         )
         raise typer.Exit(1)
+    if reject_unavailable_target and target_dir is not None:
+        # Desktop checks references for containment but must open the target itself.
+        return target_dir
     if project_root is not None and target_dir is None:
         # Central seed: the detected root *is* the project root; so is the
         # current directory for a Seed in the global store.
@@ -1222,6 +1236,7 @@ def vibe_desktop(
     import json
 
     from ouroboros.core.seed import Seed
+    from ouroboros.core.seed_contract import SeedContract
 
     raw = _load_seed_from_yaml(seed_file)
     try:
@@ -1243,13 +1258,23 @@ def vibe_desktop(
 
     # Only expose the worker-facing contract. Raw YAML may include private
     # evaluation metadata and terminal control characters.
+    contract = SeedContract.from_seed(seed)
     task = {
         "workspace": str(workspace),
         "seed_id": seed.metadata.seed_id,
-        "goal": seed.goal,
-        "constraints": seed.constraints,
-        "acceptance_criteria": [_vibe_desktop_criterion(ac) for ac in seed.acceptance_criteria],
+        "goal": contract.goal,
+        "constraints": contract.constraints,
+        "acceptance_criteria": (
+            contract.acceptance_criteria
+            if contract.sourced_only
+            else [_vibe_desktop_criterion(ac) for ac in seed.acceptance_criteria]
+        ),
     }
+    if contract.sourced_only and contract.requester_answers:
+        task["requester_answers"] = [
+            {"question": item.question, "answer": item.answer}
+            for item in contract.requester_answers
+        ]
     typer.echo(
         "Execute this Ouroboros Seed in the selected Vibe Code local workspace. "
         "Stop if the workspace differs. Respect all constraints and address every criterion. "

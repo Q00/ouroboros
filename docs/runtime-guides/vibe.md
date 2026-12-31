@@ -32,6 +32,8 @@ instead. It should identify the goal `Build hello CLI` in the handoff.
    workspace, Seed ID, goal, constraints and criteria. Plain criteria stay
    as text. Structured criteria also include any verification command,
    working directory, expected artifacts and output assertion.
+   For a Seed restricted to requester-sourced requirements, check the
+   original goal, confirmed constraints, criteria and requester answers.
    Review this text for sensitive data before sharing it. Paste the complete
    output into that conversation, or ask the local agent to run the command
    and carry out the returned task. Review proposed actions and the diff,
@@ -106,18 +108,28 @@ visible to a local provider even with the disable flag.
   sends prompts on stdin with `-p --output streaming`, reports tool effects
   and assistant text, and uses `--resume` with the captured session ID.
   A resumed session retains its model. If the executable changes, the
-  worker starts a fresh session instead of reusing the old handle.
+  worker starts a fresh session even after the runtime is rebuilt. This
+  check uses the executable fingerprint stored in newly issued handles.
+  Older handles and explicit session IDs lack that history and rely on
+  changes observed within the current runtime.
 - Vibe is an execution backend. For interviews, Seed generation and semantic
   evaluation, replace `deferred` with a configured completion backend such
   as `codex`. Omit `--llm-backend` in non-interactive setup to keep an
   existing selection. Each provider may incur charges.
 
-Once ready, start the worker and review the reported task results and
-working tree changes against the Seed criteria.
+For execution only with `deferred`, skip post-run QA and automatic formal
+evaluation. Review the reported results and working tree against the Seed.
 
 ```sh
-ouroboros run workflow seed.yaml --runtime vibe --orchestrator
+ouroboros run workflow seed.yaml --runtime vibe --orchestrator --no-qa --no-auto-evaluate
 ```
+
+For QA and semantic evaluation, configure a working completion provider
+first. For example, with an authenticated Codex installation, run
+`ouroboros setup --runtime vibe --llm-backend codex --non-interactive`.
+Then run `ouroboros run workflow seed.yaml --runtime vibe --orchestrator`.
+Automatic evaluation can start a follow-up Ralph loop under the default
+settings.
 
 **Validation limit.** With CLI 3.2.10 and hosted Mistral inference, the
 Ouroboros worker read a random marker from a file and returned it exactly.

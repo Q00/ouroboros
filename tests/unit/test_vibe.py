@@ -280,6 +280,7 @@ def test_health_follows_executable_precedence(tmp_path, monkeypatch):
 
 def test_saved_cli_fallback_and_catalog(tmp_path, monkeypatch):
     from ouroboros.backends.model_catalog import model_choices
+    from ouroboros.cli.commands.config import _resolve_cli_path
     from ouroboros.config import loader
     from ouroboros.config.models import OuroborosConfig
 
@@ -288,6 +289,7 @@ def test_saved_cli_fallback_and_catalog(tmp_path, monkeypatch):
     config = OuroborosConfig.model_validate({"orchestrator": {"vibe_cli_path": sys.executable}})
     monkeypatch.setattr(loader, "load_config", lambda: config)
     assert loader.get_vibe_cli_path() == sys.executable
+    assert _resolve_cli_path({"orchestrator": {"runtime_backend": "vibe"}}) == sys.executable
 
 
 async def test_cli_packaged_skill(tmp_path):
@@ -335,7 +337,8 @@ print('{{"type":"message","role":"assistant","sessionId":"demo","content":[{{"ty
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable fixture")
 @pytest.mark.parametrize("replace_cli", [True, False], ids=["changed", "stable"])
-async def test_cli_resume_after_executable_check(tmp_path, replace_cli):
+@pytest.mark.parametrize("rebuild", [False, True])
+async def test_cli_resume_after_executable_check(tmp_path, replace_cli, rebuild):
     exe = tmp_path / "vibe"
 
     def write_cli(version):
@@ -359,6 +362,8 @@ print(json.dumps(dict(type="message", role="assistant", sessionId="session-{vers
     assert runtime._resolve_resume_session_id(handle) == "session-1"
     if replace_cli:
         write_cli(2)
+    if rebuild:
+        runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path, model="initial")
 
     second = [
         m async for m in runtime.execute_task("second turn", resume_handle=handle, model="override")
@@ -382,3 +387,14 @@ def test_cli_workflow_dry_run(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "Dry run mode" in result.stdout
     assert not list(tmp_path.iterdir())
+
+
+def test_vibe_runner_approval_is_scoped_to_worker(tmp_path):
+    from ouroboros.orchestrator.runner import OrchestratorRunner
+
+    worker = VibeCliRuntime(cli_path=sys.executable, cwd=tmp_path, permission_mode="default")
+    assert worker._build_permission_args() == ["--approval-policy", "ask"]
+    OrchestratorRunner._force_adapter_permission_mode(worker)
+    assert worker._build_permission_args() == ["--approval-policy", "auto-approve"]
+    direct = VibeCliRuntime(cli_path=sys.executable, cwd=tmp_path)
+    assert direct._build_permission_args() == ["--approval-policy", "accept-edits"]

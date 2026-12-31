@@ -110,7 +110,6 @@ _CLI_PATH_ENV_BY_BACKEND = {
     "kiro": "OUROBOROS_KIRO_CLI_PATH",
     "opencode": "OUROBOROS_OPENCODE_CLI_PATH",
     "antigravity": "OUROBOROS_ANTIGRAVITY_CLI_PATH",
-    "vibe": "OUROBOROS_VIBE_CLI_PATH",
     "grok": "OUROBOROS_GROK_CLI_PATH",
     "ourocode": "OUROBOROS_OUROCODE_CLI_PATH",
     "dsh": "OUROBOROS_DSH_CLI_PATH",
@@ -210,6 +209,11 @@ def _resolve_cli_path(data: dict) -> str | None:
             log_namespace="config",
         )
         return resolution.cli_path
+
+    if resolved_backend == "vibe":
+        from ouroboros.config import get_vibe_cli_path
+
+        return get_vibe_cli_path() or shutil.which("vibe")
 
     env_var = _CLI_PATH_ENV_BY_BACKEND.get(resolved_backend)
     if env_var:

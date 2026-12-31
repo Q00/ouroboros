@@ -1568,7 +1568,6 @@ class CodexCliRuntime:
                 metadata=self._drift.stamp(current_handle.metadata, epoch=drift_epoch),
             )
 
-        # current_handle is guaranteed None here (early return above).
         return RuntimeHandle(
             backend=self._runtime_handle_backend,
             kind="agent_runtime",
@@ -2396,7 +2395,8 @@ class CodexCliRuntime:
             and handle.lifecycle_state not in {"cancelled", "terminated"}
         ):
             metadata = dict(handle.metadata)
-            metadata["runtime_event_type"] = "run.completed" if returncode == 0 else "run.failed"
+            failed = returncode != 0 or control_state.get("missing_answer")
+            metadata["runtime_event_type"] = "run.failed" if failed else "run.completed"
             effective_handle = replace(
                 handle,
                 updated_at=datetime.now(UTC).isoformat(),
@@ -3958,15 +3958,17 @@ class CodexCliRuntime:
                     )
             raise
         else:
-            # Normal completion path — stdout stream finished without timeout.
             returncode = await process.wait()
             process_finished = True
+            missing_answer = self._requires_answer and returncode == 0 and not last_content.strip()
+            control_state["missing_answer"] = missing_answer
             control_state["returncode"] = returncode
             if control_state.get("runtime_status") != "termination_unconfirmed":
                 if control_state.get("terminated") is True and returncode < 0:
                     control_state["runtime_status"] = "terminated"
                 else:
-                    control_state["runtime_status"] = "completed" if returncode == 0 else "failed"
+                    failed = returncode != 0 or missing_answer
+                    control_state["runtime_status"] = "failed" if failed else "completed"
             current_handle = self._bind_runtime_handle_controls(
                 current_handle,
                 process=process,
@@ -3974,9 +3976,7 @@ class CodexCliRuntime:
             )
             stderr_lines = await stderr_task
 
-            # If a final result was already yielded during streaming
-            # (e.g. from turn.failed handling), do not emit a second
-            # result message that could incorrectly override the error.
+            # Preserve a final streaming error instead of yielding a second result.
             if yielded_final:
                 return
 
@@ -4032,7 +4032,7 @@ class CodexCliRuntime:
                 "subtype": "success" if returncode == 0 else "error",
                 "returncode": returncode,
             }
-            if self._requires_answer and returncode == 0 and not last_content.strip():
+            if missing_answer:
                 result_data.update(subtype="error", error_type="MissingAssistantResponse")
                 final_message = f"{self._display_name} exited without an assistant answer."
             if model_observation is not None:

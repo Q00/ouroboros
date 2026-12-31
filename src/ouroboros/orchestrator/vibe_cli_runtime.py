@@ -1,6 +1,7 @@
 """Mistral Vibe Code CLI programmatic runtime (3.x streaming messages)."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 import re
 from typing import Any
 
@@ -16,6 +17,7 @@ from ouroboros.orchestrator.codex_cli_runtime import (
     _CodexItemCorrelationScope,
     _CodexToolCall,
 )
+from ouroboros.orchestrator.runtime_drift import DRIFT_EPOCH_UNKNOWN
 from ouroboros.runtime.child_env import DEFAULT_OUROBOROS_STRIP_KEYS, build_child_env
 
 _TOOLS = {
@@ -26,6 +28,7 @@ _TOOLS = {
     "WebFetch": "web_fetch",
 }
 _POLICIES = {"default": "ask", "acceptEdits": "accept-edits", "bypassPermissions": "auto-approve"}
+_EXECUTABLE_KEY = "vibe_cli_executable_fingerprint"
 
 
 class VibeCliRuntime(CodexCliRuntime):
@@ -81,6 +84,42 @@ class VibeCliRuntime(CodexCliRuntime):
             ),
         )
 
+    def _executable_fingerprint(self) -> str | None:
+        # Both values are digests. The first covers the launch path and file
+        # generation even for launchers that don't implement --version.
+        snapshot = self._cli_executable_version_attestation_snapshot
+        if snapshot is None or snapshot.nonexecuting_identity is None:
+            return None
+        return self._hash_json_payload((snapshot.nonexecuting_identity, snapshot.identity))
+
+    def _build_runtime_handle(
+        self,
+        session_id: str | None,
+        current_handle: RuntimeHandle | None = None,
+        *,
+        drift_epoch: int | None = None,
+    ) -> RuntimeHandle | None:
+        handle = super()._build_runtime_handle(session_id, current_handle, drift_epoch=drift_epoch)
+        if handle is not None and drift_epoch != DRIFT_EPOCH_UNKNOWN:
+            # The parent creates fresh metadata. A delayed session event must
+            # never acquire a concurrent worker's newer executable identity.
+            handle.metadata[_EXECUTABLE_KEY] = (
+                self._executable_fingerprint() if drift_epoch in (None, self._drift.epoch) else None
+            )
+        return handle
+
+    def _matches_executable(self, handle: RuntimeHandle | None) -> bool:
+        # Explicit IDs and legacy handles retain the shared local drift policy.
+        if handle is None or _EXECUTABLE_KEY not in handle.metadata:
+            return True
+        fingerprint = self._executable_fingerprint()
+        return fingerprint is not None and handle.metadata[_EXECUTABLE_KEY] == fingerprint
+
+    def _resolve_resume_session_id(self, current_handle: RuntimeHandle | None) -> str | None:
+        if not self._matches_executable(current_handle):
+            return None
+        return super()._resolve_resume_session_id(current_handle)
+
     def _build_command(
         self,
         output_last_message_path: str,
@@ -93,7 +132,10 @@ class VibeCliRuntime(CodexCliRuntime):
         tools: list[str] | None = None,
     ) -> list[str]:
         self._reconcile_cli_executable_identity()
-        resume_session_id = self._drift.retire_resume(resume_session_id, runtime_handle)
+        if runtime_handle is not None:
+            resume_session_id = self._resolve_resume_session_id(runtime_handle)
+        else:
+            resume_session_id = self._drift.retire_resume(resume_session_id, None)
         args = [self._cli_path, "--output", "streaming", *self._build_permission_args()]
         # Existing sessions retain their own model. A bare -p reads stdin.
         selected = self._normalize_model(model if model is not None else self._model)
@@ -120,6 +162,30 @@ class VibeCliRuntime(CodexCliRuntime):
             message.content
             if message.type == "assistant" and not message.tool_name
             else last_content
+        )
+
+    def _bind_runtime_handle_controls(
+        self, handle: RuntimeHandle | None, *, process: Any, control_state: dict[str, Any]
+    ) -> RuntimeHandle | None:
+        if not control_state.get("vibe_started"):
+            control_state["vibe_started"] = True
+            # Even a worker that already exited can still have unread stdout.
+            control_state["returncode"] = None
+            if handle is not None and handle.native_session_id:
+                if self._resolve_resume_session_id(handle) is None:
+                    # Force a fresh binding even if the new CLI reuses the ID.
+                    handle = replace(handle, native_session_id=None)
+                elif _EXECUTABLE_KEY not in handle.metadata:
+                    # An explicit resume can keep the same ID throughout.
+                    fingerprint = self._executable_fingerprint()
+                    handle = replace(
+                        handle, metadata={**handle.metadata, _EXECUTABLE_KEY: fingerprint}
+                    )
+            if handle is not None and handle.runtime_event_type in {"run.completed", "run.failed"}:
+                handle = self._neutralize_terminal_handle_event_type(handle, "run.started")
+
+        return super()._bind_runtime_handle_controls(
+            handle, process=process, control_state=control_state
         )
 
     def _convert_event(
@@ -172,24 +238,22 @@ class VibeCliRuntime(CodexCliRuntime):
                     handle=current_handle,
                 ),
             ]
+        text = self._assistant_text(event)
+        if not text:
+            return []
+        return [AgentMessage(type="assistant", content=text, resume_handle=current_handle)]
+
+    @staticmethod
+    def _assistant_text(event: Mapping[str, Any]) -> str:
         if event.get("type") != "message" or event.get("role") != "assistant":
-            return []
+            return ""
         if event.get("generationStatus", "completed") != "completed":
-            return []
+            return ""
         parts = event.get("content")
         if not isinstance(parts, list):
-            return []
-        text = "".join(
+            return ""
+        return "".join(
             p["text"]
             for p in parts
             if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
-        )
-        if not text:
-            return []
-        return [
-            AgentMessage(
-                type="assistant",
-                content=text[:MAX_LLM_RESPONSE_LENGTH],
-                resume_handle=current_handle,
-            )
-        ]
+        )[:MAX_LLM_RESPONSE_LENGTH]
