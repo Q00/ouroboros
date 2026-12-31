@@ -1107,7 +1107,8 @@ def _load_pm_seed_as_context(seed_path: Path) -> str:
     """
     result = _load_pm_seed_as_context_result(seed_path)
     if result.is_err:
-        raise ValueError(str(result.error))
+        print_error(str(result.error), markup=False)
+        raise typer.Exit(1)
     return result.value
 
 
@@ -1244,7 +1245,7 @@ def start(
         if context:
             resolved_context = resolve_initial_context_input(context, cwd=Path.cwd())
             if resolved_context.is_err:
-                print_error(str(resolved_context.error))
+                print_error(str(resolved_context.error), markup=False)
                 raise typer.Exit(code=1)
             context = resolved_context.value
 
