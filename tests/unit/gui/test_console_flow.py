@@ -284,6 +284,33 @@ def test_a_run_result_lists_and_counts_every_path_git_reports(tmp_path: Path) ->
     assert result["branch"] == f"ooo/{session}"
 
 
+@pytest.mark.parametrize("name", ["project", "문서", "한글"])
+def test_run_result_reads_worktree_and_changed_paths_with_a_cp949_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    project = _repo(tmp_path / name)
+    base = _git(project, "rev-parse", "HEAD").strip()
+    session = "orch_0123456789ab"
+    worktree = tmp_path / "worktrees" / name / session
+    _git(project, "worktree", "add", "-q", "-b", f"ooo/{session}", str(worktree))
+    # Exercise UTF-8 output from diff and status even with an ASCII worktree.
+    _git(worktree, "config", "core.quotePath", "false")
+    (worktree / "한글.txt").write_text("committed", encoding="utf-8")
+    _git(worktree, "add", "한글.txt")
+    _git(worktree, "-c", "user.name=t", "-c", "user.email=t@x.invalid", "commit", "-qm", "add")
+    (worktree / "문서.txt").write_text("pending", encoding="utf-8")
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp949")
+
+    result = harness._run_result(str(project), session)
+
+    assert result is not None
+    assert Path(result["worktree"]) == worktree.resolve()
+    assert result["branch"] == f"ooo/{session}"
+    assert result["base"] == base[:12]
+    assert result["files"] == ["문서.txt", "한글.txt"]
+    assert (result["file_count"], result["uncommitted"]) == (2, 1)
+
+
 def test_the_folder_probe_reads_git_state_and_creates_nothing(tmp_path: Path) -> None:
     state = _state()
     empty = tmp_path / "empty"
