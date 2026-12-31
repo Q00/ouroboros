@@ -186,3 +186,24 @@ def test_fixed_project_can_reuse_original_seed(seed_data, monkeypatch, detected)
     monkeypatch.chdir(project)
     retry = CliRunner().invoke(app, ["run", "vibe-desktop", str(seed)])
     assert retry.exit_code == 0, retry.output
+
+
+@pytest.mark.parametrize("path", [Path("seed.yaml"), Path(".ouroboros/seeds/seed.yaml")])
+@pytest.mark.parametrize("nested", [True, False])
+def test_relative_brownfield_recovery(seed_data, monkeypatch, path, nested):
+    project = Path.cwd() / "app"
+    project.mkdir()
+    if nested:
+        (project / "app").mkdir()
+    seed_data["brownfield_context"] = {"project_type": "brownfield", "target_dir": "app"}
+    first = _handoff(seed_data, path)
+    assert first.exit_code == 2
+    message = " ".join(first.output.replace("│", " ").split())
+    assert "brownfield_context.target_dir" in message and "absolute path" in message
+    monkeypatch.chdir(project)
+    retry = CliRunner().invoke(app, ["run", "vibe-desktop", str(Path("..") / path)])
+    assert retry.exit_code == 2
+    seed_data["brownfield_context"]["target_dir"] = str(project)
+    recovered = _handoff(seed_data, Path("../local.yaml"))
+    assert recovered.exit_code == 0, recovered.output
+    assert json.loads(recovered.stdout.split("\n", 1)[1])["workspace"] == str(project)

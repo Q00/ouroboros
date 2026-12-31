@@ -19,6 +19,7 @@ class DeferredCompletion:
             ProviderError(
                 f"{stage} requires a separate completion provider. "
                 "Set llm.backend in ~/.ouroboros/config.yaml (for example codex or gemini) "
-                "or set OUROBOROS_LLM_BACKEND and restart the MCP server."
+                "or set OUROBOROS_LLM_BACKEND and restart the MCP server.",
+                provider="deferred",
             )
         )

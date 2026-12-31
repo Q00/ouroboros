@@ -1268,7 +1268,6 @@ class GenerateSeedHandler:
                         )
                     )
 
-            # Use injected or create seed generator
             generator = self.seed_generator or SeedGenerator(
                 llm_adapter=llm_adapter,
                 model=get_llm_model_for_role("seed_generation", backend=backend),
@@ -1303,6 +1302,7 @@ class GenerateSeedHandler:
                     MCPToolError(
                         f"Failed to generate seed: {error}",
                         tool_name="ouroboros_generate_seed",
+                        details={"provider": "deferred"} if error.provider == "deferred" else None,
                     )
                 )
 

@@ -9,6 +9,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from ouroboros.cli.commands.setup_runtime_only import setup_vibe
+from ouroboros.core.types import Result
+from ouroboros.mcp.tools.authoring_handlers import InterviewHandler
+from ouroboros.mcp.types import MCPToolResult
 from ouroboros.orchestrator.adapter import RuntimeHandle
 from ouroboros.orchestrator.interview_session import (
     INTERVIEW_CALIBRATION_METADATA_KEY,
@@ -197,3 +200,39 @@ async def test_local_calibration_does_not_inherit_worker_failure(vibe):
     )
     assert INTERVIEW_CALIBRATION_METADATA_KEY not in handle.to_session_state_dict()["metadata"]
     assert old.lifecycle_state == "failed" and (await old.observe())["returncode"] == 3
+
+
+@pytest.mark.parametrize("backend", ["codex", "gemini", "litellm"])
+@pytest.mark.parametrize("code", [0, 3])
+@pytest.mark.parametrize("outcome", ["calibration", "failure", "fallback"])
+async def test_explicit_provider_interview_after_worker(
+    vibe_worker, tmp_path, monkeypatch, backend, code, outcome
+):
+    cli, spawn, _ = vibe_worker
+    runtime = create_agent_runtime(
+        backend="vibe", cwd=tmp_path, cli_path=cli, llm_backend=backend, permission_mode="default"
+    )
+    spawn.side_effect = [_worker(code), _worker(0)]
+    old = [m async for m in runtime.execute_task("work")][-1].resume_handle
+    before = await old.observe()
+    assert before["returncode"] == code
+    prompt = "ooo idk Explain retries"
+    if outcome != "calibration":
+        prompt = "ooo interview Build a CLI"
+        failure = MCPToolResult(is_error=True, meta={"recoverable": outcome == "fallback"})
+        monkeypatch.setattr(InterviewHandler, "handle", AsyncMock(return_value=Result.ok(failure)))
+    messages = [m async for m in runtime.execute_task(prompt, resume_handle=old)]
+    assert await old.observe() == before
+    if outcome != "fallback":
+        spawn.assert_awaited_once()
+        call, final = messages
+        assert project_runtime_message(call).is_tool_call
+        assert not call.resume_handle.can_terminate
+        handle = final.resume_handle
+        assert handle.lifecycle_state == ("failed" if outcome == "failure" else "completed")
+        assert await handle.observe() == handle.snapshot()
+        messages = [m async for m in runtime.execute_task("continue", resume_handle=handle)]
+    assert spawn.await_count == 2
+    args = spawn.await_args.args
+    assert "--resume=worker" in args and args[args.index("--approval-policy") + 1] == "ask"
+    assert messages[-1].content == "worker" and not messages[-1].is_error

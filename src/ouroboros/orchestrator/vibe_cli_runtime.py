@@ -77,6 +77,24 @@ class VibeCliRuntime(CodexCliRuntime):
 
         return get_vibe_cli_path()
 
+    def _extract_recoverable_dispatch_error(
+        self, dispatched_messages: tuple[AgentMessage, ...] | None
+    ) -> AgentMessage | None:
+        error = super()._extract_recoverable_dispatch_error(dispatched_messages)
+        if error is None or not dispatched_messages or self.llm_backend != "deferred":
+            return error
+
+        # Keep the local setup error. A worker answer cannot complete Seed extraction.
+        meta = error.data.get("meta")
+        if (
+            dispatched_messages[0].tool_name == "ouroboros_generate_seed"
+            and error.data.get("error_type") == "MCPToolError"
+            and isinstance(meta, Mapping)
+            and meta.get("provider") == "deferred"
+        ):
+            return None
+        return error
+
     def _build_child_env(self) -> dict[str, str]:
         return build_child_env(
             strip_keys=DEFAULT_OUROBOROS_STRIP_KEYS,
@@ -174,11 +192,14 @@ class VibeCliRuntime(CodexCliRuntime):
             not messages
             or current_handle is None
             or not current_handle.native_session_id
-            or self._llm_backend != "deferred"
-            or not any(m.tool_name == "ouroboros_interview" for m in messages)
+            or not any(
+                m.tool_name == "ouroboros_interview"
+                or (self.llm_backend == "deferred" and m.tool_name == "ouroboros_generate_seed")
+                for m in messages
+            )
         ):
             return messages
-        # Keep the dispatcher's interview state, but give this turn its own lifecycle.
+        # Keep the dispatcher's session state, but give this turn its own lifecycle.
         return tuple(self._local_message(m) for m in messages)
 
     def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:

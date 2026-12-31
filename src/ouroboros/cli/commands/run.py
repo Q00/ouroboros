@@ -1255,13 +1255,23 @@ def vibe_desktop(
     if target.resolve() != workspace:
         metadata = raw.get("metadata") or {}
         field = "project_dir" if metadata.get("project_dir") else "working_directory"
-        if (
-            metadata.get(field)
-            and not Path(metadata[field]).expanduser().is_absolute()
-            and _detect_project_root_from_seed_path(seed_file) is None
-        ):
+        relative_field = None
+        context = raw.get("brownfield_context")
+        if metadata.get(field):
+            if (
+                not Path(metadata[field]).expanduser().is_absolute()
+                and _detect_project_root_from_seed_path(seed_file) is None
+            ):
+                relative_field = f"metadata.{field}"
+        elif isinstance(context, dict) and (raw_target := context.get("target_dir")):
+            # Even for central Seeds, target_dir follows the terminal. A path
+            # like ../app can still point to the same project after changing folders.
+            path = Path(raw_target).expanduser()
+            if not path.is_absolute() and (target / path).resolve() != target:
+                relative_field = "brownfield_context.target_dir"
+        if relative_field:
             raise typer.BadParameter(
-                f"Relative metadata.{field} uses the terminal's current directory, "
+                f"Relative {relative_field} uses the terminal's current directory, "
                 f"so changing folders changes the target ({target}). "
                 "In a local Seed copy, set this field to the intended project's absolute path. "
                 "Open that project in Vibe Desktop and retry from its root with the copy."
