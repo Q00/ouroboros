@@ -1,8 +1,4 @@
-"""Unit tests for the shared opencode_config helper.
-
-All tests patch ``opencode_config_dir`` directly so they are
-platform-agnostic — no reliance on Linux-specific XDG paths.
-"""
+"""Unit tests for the shared opencode_config helper."""
 
 from __future__ import annotations
 
@@ -180,16 +176,52 @@ class TestOpencodeConfigDir:
         monkeypatch.setenv("OUROBOROS_OPENCODE_CLI_PATH", "/bin/opencode")
         monkeypatch.delenv("OPENCODE_CLI_PATH", raising=False)
 
-        completed = SimpleNamespace(
-            returncode=0,
-            stdout=f"home       {tmp_path}\nconfig     {reported}\nstate      {tmp_path / '.state'}\n",
-        )
+        output = f"home       {tmp_path}\nconfig     {reported}\nstate      {tmp_path / '.state'}\n"
+        completed = SimpleNamespace(returncode=0, stdout=output.encode())
         with patch("ouroboros.cli.opencode_config.subprocess.run", return_value=completed) as run:
             result = opencode_config_dir()
 
         assert result == reported
         run.assert_called_once()
-        assert run.call_args.args[0][:3] == ["/bin/opencode", "debug", "paths"]
+        assert run.call_args.args[0] == [str(Path("/bin/opencode")), "debug", "paths"]
+        assert not run.call_args.kwargs.get("text")
+
+    @pytest.mark.parametrize("name", ["문서", "한글"])
+    def test_utf8_debug_paths_selects_existing_jsonc(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        real_debug_paths_probe: None,
+        name: str,
+    ) -> None:
+        """CP949 misreads 문서 and rejects 한글 when OpenCode emits UTF-8."""
+        reported = tmp_path / name / "OpenCode config"
+        reported.mkdir(parents=True)
+        expected = reported / "opencode.jsonc"
+        expected.write_text("{}", encoding="utf-8")
+        monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+        monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+        monkeypatch.setenv("OUROBOROS_OPENCODE_CLI_PATH", "/bin/opencode")
+        completed = SimpleNamespace(returncode=0, stdout=f"config     {reported}\r\n".encode())
+
+        with patch("ouroboros.cli.opencode_config.subprocess.run", return_value=completed):
+            assert find_opencode_config() == expected
+            assert find_opencode_config(allow_default=False) == expected
+
+    def test_invalid_utf8_config_path_falls_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_debug_paths_probe: None
+    ) -> None:
+        """A replacement character in a write target could redirect setup."""
+        monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+        monkeypatch.setenv("OUROBOROS_OPENCODE_CLI_PATH", "/bin/opencode")
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        completed = SimpleNamespace(returncode=0, stdout=b"config     bad-\xff-path\n")
+
+        with (
+            patch("ouroboros.cli.opencode_config.sys.platform", "win32"),
+            patch("ouroboros.cli.opencode_config.subprocess.run", return_value=completed),
+        ):
+            assert opencode_config_dir() == tmp_path / "OpenCode"
 
     def test_uses_persisted_opencode_cli_path_for_debug_paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_debug_paths_probe: None
@@ -206,7 +238,7 @@ class TestOpencodeConfigDir:
         monkeypatch.delenv("OUROBOROS_OPENCODE_CLI_PATH", raising=False)
         monkeypatch.delenv("OPENCODE_CLI_PATH", raising=False)
 
-        completed = SimpleNamespace(returncode=0, stdout=f"config     {reported}\n")
+        completed = SimpleNamespace(returncode=0, stdout=f"config     {reported}\n".encode())
         with (
             patch("pathlib.Path.home", return_value=tmp_path),
             patch("ouroboros.cli.opencode_config.subprocess.run", return_value=completed) as run,
@@ -214,24 +246,35 @@ class TestOpencodeConfigDir:
             result = opencode_config_dir()
 
         assert result == reported
-        assert run.call_args.args[0][:3] == ["/configured/bin/opencode", "debug", "paths"]
+        assert run.call_args.args[0] == [str(Path("/configured/bin/opencode")), "debug", "paths"]
 
+    @pytest.mark.parametrize(
+        ("platform", "default"),
+        [("linux", ".config/opencode"), ("win32", "AppData/Roaming/OpenCode")],
+    )
     def test_does_not_query_path_opencode_without_configured_cli(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_debug_paths_probe: None
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        real_debug_paths_probe: None,
+        platform: str,
+        default: str,
     ) -> None:
         """Avoid targeting a different OpenCode install from PATH after setup."""
         monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
         monkeypatch.delenv("OUROBOROS_OPENCODE_CLI_PATH", raising=False)
         monkeypatch.delenv("OPENCODE_CLI_PATH", raising=False)
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("APPDATA", raising=False)
 
         with (
+            patch("ouroboros.cli.opencode_config.sys.platform", platform),
             patch("pathlib.Path.home", return_value=tmp_path),
             patch("ouroboros.cli.opencode_config.subprocess.run") as run,
         ):
             result = opencode_config_dir()
 
-        assert result == tmp_path / ".config" / "opencode"
+        assert result == tmp_path / default
         run.assert_not_called()
 
     def test_darwin_defaults_to_xdg_config_path(
