@@ -324,7 +324,10 @@ class ArtifactCollector:
                 # Native evidence renders the complete path on one line. Do not
                 # split at spaces or guess a prefix when trailing prose or an
                 # unmatched quote makes the reported path invalid.
-                path = match.group(1).strip()
+                # Windows validation must see trailing spaces in unquoted names.
+                path = match.group(1).lstrip()
+                if os.name != "nt":
+                    path = path.rstrip()
                 if len(path) >= 2 and path[0] == path[-1] and path[0] in "\"'":
                     path = path[1:-1]
                 if os.name == "nt":
@@ -339,11 +342,11 @@ class ArtifactCollector:
                 if _is_sensitive_file(os.path.basename(path)):
                     continue
                 try:
-                    # Lexical containment alone cannot rule out symlinks.
-                    if real_project and not os.path.realpath(path).startswith(
-                        real_project + os.sep
-                    ):
-                        continue
+                    # Compare resolved components, including when the project is a drive root.
+                    if real_project:
+                        resolved = os.path.realpath(path)
+                        if os.path.commonpath((real_project, resolved)) != real_project:
+                            continue
                     if not os.path.isfile(path):
                         continue
                 except (OSError, ValueError):

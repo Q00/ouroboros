@@ -246,8 +246,8 @@ def test_reported_file_takes_priority_over_newer_files(tmp_path: Path, monkeypat
         assert [(Path(f.file_path), f.content) for f in bundle.files] == [(source, "x = 1")]
 
 
-def test_windows_reports_are_checked_before_filesystem_access() -> None:
-    root = r"C:\project"
+@pytest.mark.parametrize("root", [r"C:\project", "C:\\"])
+def test_windows_reports_are_checked_before_filesystem_access(root: str) -> None:
     source = "C:/project/main file.py"
     rejected = [
         r"C:source.py",
@@ -257,17 +257,18 @@ def test_windows_reports_are_checked_before_filesystem_access() -> None:
         "//server/share/file.py",
         r"\\?\C:\project\source.py",
         r"\\.\C:\project\source.py",
-        r"C:\project-sibling\source.py",
         r"C:\project\..\source.py",
         r"C:\project\source.py:stream",
         r"C:\project\credentials.json.",
         r"C:\project\.env",
     ]
+    if root != "C:\\":
+        rejected.append(r"C:\project-sibling\source.py")
     report = "\n".join(f'Write: "{path}"' for path in [*rejected, source])
+    report += "\nWrite: C:/project/other.py "
     # Use Windows path semantics on every host without probing a real share.
     with patch.object(artifact_collector_module, "os") as windows:
         windows.name = "nt"
-        windows.sep = ntpath.sep
         windows.path = Mock(wraps=ntpath)
         windows.path.realpath.side_effect = ntpath.normpath
         windows.path.isfile.return_value = True
