@@ -119,7 +119,7 @@ async def seed_command_evidence(
 
     ``hidden`` adds the values of criteria that are not evaluated here.
     """
-    from ouroboros.orchestrator.verify_cwd import resolve_verify_command_cwd
+    from ouroboros.orchestrator.verify_cwd import bind_verify_command_cwd
     from ouroboros.orchestrator.verify_shell import resolve_verify_shell
 
     declared = [spec for spec in contracts if spec is not None and spec.verify_command]
@@ -141,9 +141,12 @@ async def seed_command_evidence(
         if spec is None or not spec.verify_command:
             evidence.append(())
             continue
-        directory, unusable = resolve_verify_command_cwd(root, spec)
+        # Each criterion's own directory has to be usable. Another path to the same
+        # place, such as a refused link, must not borrow the result found there.
+        bound = bind_verify_command_cwd(root, spec)
+        directory, unusable = bound.cwd, bound.error
+        bound.close()
         if unusable is not None:
-            # The directory returned with an error is the root, not this one's.
             evidence.append((_undecided("its directory cannot be used"),))
             continue
         key = (spec.verify_command, str(Path(directory).resolve()))

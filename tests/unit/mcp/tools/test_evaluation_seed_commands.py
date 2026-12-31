@@ -96,11 +96,15 @@ async def test_one_run_answers_every_criterion_and_shows_none_of_their_values(
     assert not any(value in repr(checks) for value in ("total-42", "count-19", "lost-7"))
 
 
+@pytest.mark.parametrize("unusable", ["absent", "alias"])
 @pytest.mark.parametrize("missing_first", [False, True])
-async def test_a_missing_directory_never_borrows_the_roots_result(
-    tmp_path: Path, missing_first: bool
+async def test_an_unusable_directory_never_borrows_another_result(
+    tmp_path: Path, missing_first: bool, unusable: str
 ) -> None:
-    specs = [_spec("echo good"), _spec("echo good", verify_cwd="absent")]
+    (tmp_path / "real").mkdir()
+    (tmp_path / "alias").symlink_to("real", target_is_directory=True)
+    usable = {"verify_cwd": "real"} if unusable == "alias" else {}
+    specs = [_spec("echo good", **usable), _spec("echo good", verify_cwd=unusable)]
     if missing_first:
         specs.reverse()
 

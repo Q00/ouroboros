@@ -86,7 +86,11 @@ async def _run(script: str, shell: str, root: Path | None) -> _Run:
     from ouroboros.boundary.admission import _run_argv, _run_off_loop
     from ouroboros.boundary.check_env import default_interpreter, resolve_check_interpreter
     from ouroboros.boundary.tree import copy_checkout
+    from ouroboros.config.exec_sandbox import exec_sandbox_enabled
 
+    # Switched off, the runner would run a model's script with the user's rights.
+    if not exec_sandbox_enabled():
+        return _Run(None, "", "the execution sandbox is switched off")
     scratch = Path(await _run_off_loop(tempfile.mkdtemp, prefix="ouroboros-check-")).resolve()
     try:
         work = scratch / "project"
@@ -110,6 +114,8 @@ async def _run(script: str, shell: str, root: Path | None) -> _Run:
         return _Run(None, f"{output}\nThe script was stopped: it printed too much.")
     if done.timed_out:
         return _Run(None, f"{output}\nThe script did not finish in {_TIMEOUT_SECONDS} seconds.")
+    if done.return_code is not None and done.return_code < 0:
+        return _Run(None, f"{output}\nThe script was ended by signal {-done.return_code}.")
     return _Run(done.return_code, output)
 
 

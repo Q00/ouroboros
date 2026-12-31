@@ -131,18 +131,29 @@ async def test_a_result_that_changes_between_runs_decides_nothing(project: Path)
 
 
 @needs_shell
-@pytest.mark.parametrize("cut_short", ["timed_out", "output_overflow"])
+@pytest.mark.parametrize("cut_short", ["timed_out", "output_overflow", "signal"])
 async def test_a_run_that_was_stopped_is_neither_a_control_nor_a_failure(
     project: Path, cut_short: str
 ) -> None:
     def done(code: int, **flags: bool) -> _Completed:
         return replace(_Completed(code, b"", b"", False, None, 0.0), **flags)
 
-    stopped = done(-9, **{cut_short: True})
-    for runs, script in (([done(0), stopped], "wait"), ([stopped], "!wait")):
+    stopped = done(-15) if cut_short == "signal" else done(1, **{cut_short: True})
+    for runs, script in (([done(0), stopped], "wait"), ([done(1), stopped], "!wait")):
         run = AsyncMock(side_effect=runs * MAX_ATTEMPTS)
         with patch("ouroboros.boundary.admission._run_argv", run):
             assert await _check(_Author("wait", script), project) is None
+
+
+@needs_shell
+async def test_nothing_runs_when_the_sandbox_is_switched_off(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OUROBOROS_EXEC_SANDBOX", "off")
+    run = AsyncMock()
+    with patch("ouroboros.boundary.admission._run_argv", run):
+        assert await _check(_Author("grep hello greeting.txt"), project) is None
+    run.assert_not_awaited()
 
 
 @needs_shell
