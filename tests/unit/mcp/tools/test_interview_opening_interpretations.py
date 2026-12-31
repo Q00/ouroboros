@@ -56,6 +56,9 @@ async def test_sdk_start_resume_and_projection_preserve_proposals(tmp_path):
             {"initial_context": "Build a tool", "propose_opening_interpretations": True},
         )
         assert not started.is_error
+        opening = llm.complete.call_args.args[0][-1].content
+        assert "within stated constraints and exclusions" in opening
+        assert "Mark new ideas and missing information as uncertainty" in opening
         text = started.content[0].text
         assert text.index("SENTINEL_ALPHA") < text.index("SENTINEL_BETA") < text.index("Neither")
         assert started.meta["opening_interpretations"]["provenance"] == "proposed"

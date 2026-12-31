@@ -1334,8 +1334,22 @@ class TestInterviewEngineSystemPrompt:
         prompt = engine._build_system_prompt(state, max_chars=max_chars)
 
         assert RESPONSE_CONTRACT in prompt
+        assert "Offer new options within the user's goal, constraints and non-goals" in prompt
         if max_chars is not None:
             assert len(prompt) <= max_chars
+
+    def test_design_guidance_preserves_initial_constraints_with_long_history(self) -> None:
+        engine = InterviewEngine(llm_adapter=MagicMock())
+        state = InterviewState(
+            interview_id="design_space", initial_context="C" * 860 + " MUST NOT USE NETWORK"
+        )
+        for _ in range(10):
+            state.record_answer("Q" * 300, "A" * 561)
+
+        prompt = engine.prepare_next_question(state).value.messages[0].content
+
+        assert state.initial_context in prompt
+        assert "Offer new options" in prompt
 
     def test_response_contract_survives_a_saturating_initial_context(self) -> None:
         """A context long enough to be capped must not evict the contract."""
