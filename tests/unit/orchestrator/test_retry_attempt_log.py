@@ -108,6 +108,8 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("mismatch at 0x10", "mismatch at 0x80"),
         ("FAIL\nLatency 9s", "FAIL\nLatency 2s"),
         ("FAIL Latency 9s", "FAIL Latency 2s"),
+        ("--- FAIL: Latency (9s) exceeds limit 1s", "--- FAIL: Latency (2s) exceeds limit 1s"),
+        ("--- FAIL: L (9.00s) exceeds limit 1s", "--- FAIL: L (2.00s) exceeds limit 1s"),
         ("expected offset < 16, failed at 0x20", "expected offset < 16, failed at 0x11"),
         (
             "2026-01-01T00:00:00Z != expected 2026-01-03T00:00:00Z",
@@ -294,6 +296,17 @@ def test_a_wrapped_and_prefixed_value_leaks_nothing(prefix: str, width: int) -> 
 
     for padding in (0, *range(1_900, 2_000, 10)):
         assert "SECRET" not in worker_output_tail(f"{echo}\n" + "x" * padding, spec)
+
+
+@pytest.mark.parametrize("line_break", ["\r", "\r\n", "\\r", "\v", "\f", "\x85", "\u2028"])
+def test_a_prefix_after_any_line_break_leaks_nothing(line_break: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected SECRET_42"
+    )
+
+    for padding in (0, *range(1_900, 2_000, 5)):
+        echo = f"E   expected{line_break}E   SECRET_42\n"
+        assert "SECRET" not in worker_output_tail(echo + "x" * padding, spec)
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

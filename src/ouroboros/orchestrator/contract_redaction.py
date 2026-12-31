@@ -55,7 +55,9 @@ _ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
 _ESCAPED_OCTAL_RUN_RE = re.compile(r"(?:\\[0-7]{1,3})+")
 _PERCENT_BYTE_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
-_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?))+")
+_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWF][^\S\n]+|[+>~-][^\S\n]?))+")
+# Everything ``str.splitlines`` ends a line at.
+_LINE_BREAK_RE = re.compile("\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
 # Private-use stand-ins for characters that open a line and may be a runner's
 # prefix or the text itself.
 _PREFIX_MARKS = {char: chr(0xE000 + index) for index, char in enumerate("EIWF+>~-")}
@@ -236,6 +238,8 @@ def _normalized_contract_text(
     if unescaped is None:
         return None
     unescaped = unicodedata.normalize("NFKC", unescaped)
+    if mark_line_prefixes:
+        unescaped = _LINE_BREAK_RE.sub("\n", unescaped)
     without_ansi = _ANSI_ESCAPE_RE.sub("", unescaped)
     without_ansi = _OSC_ESCAPE_RE.sub("", without_ansi)
     without_ansi = "".join(

@@ -290,7 +290,7 @@ _RUN_NOISE = (
     ),
     # Go: "--- FAIL: TestX (0.01s)", and "FAIL example.com/x 0.312s" set with tabs.
     (re.compile(r"(?m)^((?:FAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
-    (re.compile(r"(?m)^( *--- (?:FAIL|PASS|SKIP): \S+) \(\d+(?:\.\d+)?s\)"), r"\1"),
+    (re.compile(r"(?m)^( *--- (?:FAIL|PASS|SKIP): \S+) \(\d+\.\d{2}s\)$"), r"\1"),
     # Jest, Vitest and Node, whole lines in the exact layout the runner prints.
     (re.compile(r"(?m)^Time: {2,}\d+(?:\.\d+)? m?s(?:, estimated \d+(?:\.\d+)? m?s)?$"), ""),
     (re.compile(r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}$"), ""),
