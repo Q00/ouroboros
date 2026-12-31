@@ -1024,6 +1024,18 @@ class EventStore:
             operation="append_session_terminal_if_active",
         )
 
+    async def append_job_event_if_active(self, event: BaseEvent) -> int | None:
+        """Append one job event without crossing a durable cancellation boundary.
+
+        The latest-state check and insert share one write transaction. This is
+        required because detached workers and the accepting MCP process use
+        separate connections: an in-memory check cannot close the race between
+        a cancellation request and a stale completion or progress event.
+        """
+        from ouroboros.persistence.job_event_transition import append_job_event_if_active
+
+        return await append_job_event_if_active(self, event)
+
     async def _append_session_terminal_if_active_unfenced(self, event: BaseEvent) -> bool:
         """Append one terminal session event only while no terminal event exists.
 
