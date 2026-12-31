@@ -55,6 +55,11 @@ async def test_the_report_never_carries_the_command_or_the_expected_output(tmp_p
 
     assert "total 42" not in repr(check)
 
+    # The cut would fall inside the expected value.
+    spec = _spec("cat out.txt", output_assertion="answer-" + "42" * 20)
+    (tmp_path / "out.txt").write_text(spec.output_assertion + "x" * 480, encoding="utf-8")
+    assert "4242" not in repr(await _check(spec, tmp_path))
+
 
 @pytest.mark.parametrize(
     "command", ["no-such-command-here", "touch created-by-check", "sleep 30"], ids=str

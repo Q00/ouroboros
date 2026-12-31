@@ -19,6 +19,8 @@ from ouroboros.core.seed import AcceptanceCriterionSpec
 from ouroboros.evaluation.models import CheckResult, CheckType
 
 _OUTPUT_TAIL_CHARS = 500
+# Beyond this the output is not shown; the verdict still counts.
+_MAX_REDACTED_CHARS = 200_000
 # What a POSIX shell returns when it found no command to run or could not run it.
 _NOT_RUNNABLE = {126, 127}
 
@@ -33,11 +35,32 @@ def _undecided(reason: str) -> CheckResult:
     )
 
 
+def _readable_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
+    """The end of the output without the hidden values, which are removed before the cut."""
+    from ouroboros.orchestrator.contract_redaction import (
+        contains_transformed_hidden_contract_value,
+        contains_unsupported_terminal_control,
+        redact_hidden_contract_values,
+    )
+    from ouroboros.orchestrator.decomposition_policy import redact_and_truncate_text
+
+    hidden = (spec.verify_command, spec.output_assertion)
+    if (
+        len(output) > _MAX_REDACTED_CHARS
+        or contains_unsupported_terminal_control(output)
+        or contains_transformed_hidden_contract_value(output, hidden)
+    ):
+        return ""
+    readable = redact_and_truncate_text(
+        redact_hidden_contract_values(output, hidden), max_chars=len(output) + 1_000
+    )
+    return readable[-_OUTPUT_TAIL_CHARS:]
+
+
 async def _run(
     spec: AcceptanceCriterionSpec, root: str, shell: str, timeout_seconds: int
 ) -> CheckResult:
     from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
-    from ouroboros.orchestrator.retry_hints import _sanitize_fragment
     from ouroboros.orchestrator.verify_command_runner import run_with_shell
     from ouroboros.orchestrator.verify_cwd import bind_verify_command_cwd
     from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
@@ -89,7 +112,7 @@ async def _run(
         # worker, and a worker must not see the values it is graded against.
         details={
             "return_code": run.returncode,
-            "stdout_tail": _sanitize_fragment(run.output[-_OUTPUT_TAIL_CHARS:], spec),
+            "stdout_tail": _readable_tail(run.output, spec),
         },
         executed=True,
     )
