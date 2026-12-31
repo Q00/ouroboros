@@ -217,6 +217,9 @@ class VibeCliRuntime(CodexCliRuntime):
     ) -> RuntimeHandle | None:
         if not control_state.get("vibe_started"):
             control_state["vibe_started"] = True
+            if handle is not None:
+                # A reconstructed worker can change workspace and policy before it has an ID.
+                handle = replace(handle, cwd=self._cwd, approval_mode=self._permission_mode)
             if handle is not None and handle.native_session_id:
                 if self._resolve_resume_session_id(handle) is None:
                     # Force a fresh binding even if the new CLI reuses the ID.

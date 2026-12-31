@@ -21,10 +21,13 @@ from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print(Path(__file__).with_suffix(".version").read_text())
     sys.exit(0)
-if sys.stdin.read() == "delayed":
+prompt = sys.stdin.read()
+if prompt == "delayed":
     print(json.dumps(dict(type="message", role="assistant",
                           content=[dict(type="text", text="started")])))
 args = [arg for arg in sys.argv if arg.startswith(("--model", "--resume"))]
+if prompt == "context":
+    args += [str(Path.cwd()), sys.argv[sys.argv.index("--approval-policy") + 1]]
 print(json.dumps(dict(type="message", role="assistant", sessionId="session-{version}",
                       content=[dict(type="text", text=json.dumps(args))])))
 """)
@@ -141,3 +144,41 @@ async def test_vibe_delayed_session_after_executable_change(tmp_path):
     assert not result.is_error and result.data["session_id"] == "session-1"
     args, _ = await _turn(_runtime(exe), resume_handle=result.resume_handle)
     assert args == ["--model=fixture"]
+
+
+@pytest.mark.parametrize("source", ["live", "serialized", "local"])
+@pytest.mark.parametrize("changed", [True, False])
+async def test_worker_reports_current_workspace_and_policy(tmp_path, source, changed):
+    exe = tmp_path / "vibe"
+    _install(exe, 1)
+    first = create_agent_runtime(
+        backend="vibe", cli_path=exe, cwd=tmp_path, permission_mode="default"
+    )
+    if source == "local":
+        previous = (
+            (await first.execute_task_to_result("ooo idk Explain retries")).unwrap().resume_handle
+        )
+        assert previous.native_session_id is None
+    else:
+        _, previous = await _turn(first)
+    saved = previous.to_session_state_dict()
+    handle = RuntimeHandle.from_dict(saved) if source == "serialized" else previous
+    before = await handle.observe()
+    if changed:
+        _install(exe, 2)
+    cwd = tmp_path / "other"
+    cwd.mkdir()
+    worker = create_agent_runtime(
+        backend="vibe", cli_path=exe, cwd=cwd, permission_mode="acceptEdits", model="fixture"
+    )
+    selection = "--model=fixture" if changed or source == "local" else "--resume=session-1"
+    async for message in worker.execute_task("context", resume_handle=handle):
+        current = message.resume_handle
+        for state in (current.snapshot(), await current.observe(), current.to_session_state_dict()):
+            assert (state["cwd"], state["approval_mode"]) == (str(cwd.resolve()), "acceptEdits")
+        if message.is_final:
+            assert not message.is_error
+            assert json.loads(message.content) == [selection, str(cwd.resolve()), "accept-edits"]
+    assert message.is_final
+    assert handle.to_session_state_dict() == saved
+    assert await handle.observe() == before

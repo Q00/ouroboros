@@ -119,6 +119,17 @@ visible to a local provider even with the disable flag.
   as `codex`. Omit `--llm-backend` in non-interactive setup to keep an
   existing selection. Each provider may incur charges.
 
+**Switching from Desktop to CLI.** Check the project root before running
+the same Seed in both places. Suppose the Seed YAML sets
+`brownfield_context.target_dir` to `/work/app` and its only context reference
+is an existing directory with `role: primary` and `path: src`. Desktop
+requires `/work/app`, while a fresh CLI workflow defaults to `/work/app/src`.
+An expected artifact named `src/hello.py` would then be checked at
+`/work/app/src/src/hello.py`. To resolve `verify_cwd` and `expected_artifacts`
+from the project root, run the workflow from `/work/app` and add
+`--project-dir .` to `ouroboros run workflow`. The Desktop handoff uses the
+open workspace and has no `--project-dir` option.
+
 For execution only with `deferred`, skip post-run QA and automatic formal
 evaluation. Review the reported results and working tree against the Seed.
 
