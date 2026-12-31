@@ -76,10 +76,12 @@ from ouroboros.mcp.tools.first_question_parameters import (
     normalize_first_selections,
 )
 from ouroboros.mcp.tools.interview_advisory import (
+    ADVISED_QUESTION_MISSING,
     _attach_question_assist_requests,
     _maybe_record_lateral_review_advisory,
     _milestone_for_score,
     plugin_question_advisory_meta,
+    plugin_question_to_advise,
     question_advisory_wanted,
 )
 from ouroboros.mcp.tools.interview_calibration import (
@@ -2187,8 +2189,14 @@ class InterviewHandler:
                     )
 
         advisory = question_advisory_wanted(arguments.get("question_advisory"))
+        advised = plugin_question_to_advise(arguments, plugin_state)
+        if advised is None and action == "resume" and arguments.get("question_advisory") is True:
+            return Result.err(
+                MCPToolError(ADVISED_QUESTION_MISSING, tool_name="ouroboros_interview")
+            )
         payload = build_interview_subagent(
             question_advisory=advisory,
+            question_to_advise=advised,
             session_id=real_session_id or "new",
             action=action,
             initial_context=initial_context,

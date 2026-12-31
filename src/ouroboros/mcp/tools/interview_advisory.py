@@ -12,12 +12,14 @@ grow, which is the #1797 ratchet's standing instruction for it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ouroboros.bigbang.ambiguity import AmbiguityScore, get_milestone
 from ouroboros.bigbang.interview import InterviewState
 from ouroboros.config import get_question_advisory_mode
 from ouroboros.mcp.host_context import QuestionDeliveryCapability, current_mcp_host_context
+from ouroboros.mcp.tools.advisory_dispatch import strip_bridge_notice
 from ouroboros.mcp.tools.fanout import FanoutRegistry
 from ouroboros.mcp.tools.question_advisory import attach_question_advisory
 from ouroboros.mcp.tools.subagent import SubagentDispatchMode
@@ -136,6 +138,12 @@ def _build_code_investigation_request(
     return request
 
 
+ADVISED_QUESTION_MISSING = (
+    "Send last_question with the exact question on screen: the server does not hold a "
+    "question that an interview child asked."
+)
+
+
 def question_advisory_wanted(requested: object) -> bool:
     """Whether this call's question carries the panel, on every dispatch path."""
     return requested is True or get_question_advisory_mode() != "on_demand"
@@ -149,6 +157,22 @@ def plugin_question_advisory_meta(wanted: bool) -> dict[str, Any]:
         "question_advisory_strategy": "plugin_child_question_first_advisory",
         "question_advisory_recommended": True,
     }
+
+
+def plugin_question_to_advise(
+    arguments: Mapping[str, Any], state: InterviewState | None
+) -> str | None:
+    """The displayed question a plugin caller asked for help with, if it did.
+
+    A plugin child asks its question without recording it, so the caller that
+    showed the question has to name it. A question the state did record wins.
+    """
+    if arguments.get("question_advisory") is not True or arguments.get("answer"):
+        return None
+    if state is not None and state.rounds and state.rounds[-1].user_response is None:
+        return state.rounds[-1].question
+    question = strip_bridge_notice(arguments.get("last_question"))
+    return question if isinstance(question, str) and question.strip() else None
 
 
 def _attach_question_assist_requests(

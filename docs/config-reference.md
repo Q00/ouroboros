@@ -573,7 +573,7 @@ clarification:
 | `max_interview_rounds` | `int >= 1` | `10` | Maximum number of question-answer rounds regardless of ambiguity score. |
 | `model_tier` | `"frugal"` \| `"standard"` \| `"frontier"` | `"standard"` | PAL tier used for the clarification phase. |
 | `default_model` | `string` | `"auto"` | Default model for interview and seed generation (see [`models`](#models)). Overridable via `OUROBOROS_CLARIFICATION_MODEL`. |
-| `question_advisory` | `"on_demand"` \| `"every_question"` | `"on_demand"` | When an interview question carries the advisory subagent panel. `on_demand` returns each question at once; a host gets the panel for the pending question by calling `ouroboros_interview` with `session_id` and `question_advisory: true`. `every_question` attaches the panel and the milestone lateral review to every question, which adds up to six child sessions per question. Overridable via `OUROBOROS_QUESTION_ADVISORY`. |
+| `question_advisory` | `"on_demand"` \| `"every_question"` | `"on_demand"` | When an interview question carries the advisory subagent panel. `on_demand` returns each question at once; a host gets the panel for the pending question by calling `ouroboros_interview` with `session_id`, `question_advisory: true` and `last_question`. `every_question` attaches the panel to every eligible question, up to six child sessions each, and restores the lateral review the first time the interview reaches each milestone. Overridable via `OUROBOROS_QUESTION_ADVISORY`. |
 
 ---
 

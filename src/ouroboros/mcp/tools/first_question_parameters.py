@@ -66,8 +66,8 @@ def first_question_parameters() -> tuple[MCPToolParameter, ...]:
             type=ToolInputType.BOOLEAN,
             required=False,
             description=(
-                "Send true with session_id and no answer to get the pending question again "
-                "with its advisory subagent panel. The panel takes minutes, so request it only "
+                "Send true with session_id, last_question set to the question on screen, and no "
+                "answer to get that question again with its advisory subagent panel. The panel takes minutes, so request it only "
                 "when the person asks for more help or the choice is hard to undo."
             ),
         ),

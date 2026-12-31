@@ -1170,6 +1170,7 @@ def build_interview_subagent(
     adapter_question: str | None = None,
     language_calibration: Any | None = None,
     question_advisory: bool = True,
+    question_to_advise: str | None = None,
 ) -> SubagentPayload:
     """Build a start, answer, or resume subagent payload for Socratic interview."""
     from ouroboros.agents.loader import load_agent_prompt
@@ -1260,6 +1261,27 @@ and ask the next clarifying question or declare ready only after the Seed-ready 
 
 Continue the interview."""
 
+    elif question_to_advise:
+        prompt = f"""{system_prompt}
+
+---
+
+## Your Task
+
+The user is looking at the interview question below and asked for help with it.
+Advise on that exact question. Do not ask a different one, do not answer it for
+the user, and do not score or close the interview.
+{transcript_section}
+{plugin_question_advisory}
+
+## Session ID
+{session_id}
+
+## Pending Question
+{question_to_advise}
+
+Show the pending question unchanged, then the helper, and wait for the user's answer."""
+
     else:
         prompt = f"""{system_prompt}
 
@@ -1291,6 +1313,8 @@ Continue the interview."""
         ),
         "adapter_question": adapter_question,
     }
+    if question_to_advise:
+        context["question_to_advise"] = question_to_advise
     if question_advisory:
         context["question_advisory_strategy"] = "plugin_child_question_first_advisory"
 

@@ -126,3 +126,30 @@ def test_the_environment_selects_the_mode(
 ) -> None:
     monkeypatch.setenv("OUROBOROS_QUESTION_ADVISORY", value)
     assert get_question_advisory_mode() == expected
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_child_advises_on_the_question_the_user_sees(tmp_path: Path) -> None:
+    engine = MagicMock()
+    engine.state_dir = tmp_path
+    handler = InterviewHandler(
+        interview_engine=engine,
+        event_store=AsyncMock(),
+        agent_runtime_backend="opencode",
+        opencode_mode="plugin",
+    )
+    started = await handler.handle({"initial_context": "Build a video tool"})
+    request = {"session_id": started.unwrap().meta["session_id"], "question_advisory": True}
+
+    unnamed = await handler.handle(request)
+    advised = await handler.handle({**request, "last_question": "Which codec matters most?"})
+    resumed = await handler.handle({"session_id": request["session_id"]})
+
+    assert unnamed.is_err and "last_question" in str(unnamed.error)
+    prompt = advised.unwrap().meta["_subagent"]["prompt"]
+    assert "## Pending Question\nWhich codec matters most?" in prompt
+    assert "Question-first Advisory" in prompt
+    assert "Continue the interview." not in prompt
+    # One request changes neither the interview nor the next call.
+    later = resumed.unwrap().meta["_subagent"]["prompt"]
+    assert "Which codec" not in later and "Question-first Advisory" not in later

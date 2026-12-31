@@ -248,7 +248,7 @@ partial protocol. If the schema or opt-in is unavailable, use the normal path.
 
    **Answer help (every question, no subagents)**: you are the advisor. Read the code, look something up, or measure it with your own tools when that changes the options, then ask at once. Offer 2-4 options that differ in substance, each with its concrete trade-off, and mark the one you recommend. Include a stronger option the user did not name when you see one inside their goal. If the question rests on a hidden assumption or a vague word, say so in one line. Never make the user wait for background work before they can answer.
 
-   **Advisory panel (on request)**: when the user asks for more help, or a choice is hard to undo and your own reading did not settle it, call `ouroboros_interview` with `session_id` and `question_advisory: true` and no `answer`. It returns the same pending question with a subagent panel. Ask at most once per question. A server set to `clarification.question_advisory: every_question` attaches the panel to every question.
+   **Advisory panel (on request)**: when the user asks for more help, or a choice is hard to undo and your own reading did not settle it, call `ouroboros_interview` with `session_id`, `question_advisory: true`, `last_question` set to the exact question on screen, and no `answer`. It returns the same pending question with a subagent panel. Ask at most once per question. A server set to `clarification.question_advisory: every_question` attaches the panel to every question.
 
    **Running an attached panel**: show the interview question first. The advisory helps the human answer; it never hides, replaces, or delays the question, which stays visible while lanes run.
 
