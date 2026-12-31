@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import html
 import json
 import re
@@ -63,10 +63,6 @@ _MALFORMED_ENCODING_RE = re.compile(
     r"|&\#x(?![0-9a-f]+;?)"
     r"|&\#(?!x?[0-9a-f]+;?)"
     r")"
-)
-_UNSUPPORTED_TERMINAL_CONTROL_RE = re.compile(
-    r"(?:\x1b(?:P|_|\^|X)|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c)",
-    re.DOTALL,
 )
 
 
@@ -212,35 +208,38 @@ def _decode_contract_encodings(text: str) -> str | None:
     return None
 
 
-def _normalized_contract_text(
-    text: str,
-    *,
-    preserve_punctuation: bool,
-    strip_line_prefixes: bool = True,
-) -> str | None:
-    """Normalize routine verifier-output transformations for leak detection."""
+def _drop_characters(text: str, unwanted: Callable[[str], bool]) -> str:
+    """Delete every unwanted character, judging each distinct character once."""
+    deleted = {ord(char): None for char in set(text) if unwanted(char)}
+    return text.translate(deleted) if deleted else text
+
+
+def _is_invisible(char: str) -> bool:
+    return char not in "\n\r\t" and unicodedata.category(char) in {"Cc", "Cf", "Mn", "Me"}
+
+
+def _visible_contract_text(text: str) -> str | None:
+    """Decode verifier output and drop terminal styling and invisible characters."""
     unescaped = _decode_contract_encodings(text)
     if unescaped is None:
         return None
     unescaped = unicodedata.normalize("NFKC", unescaped)
     without_ansi = _ANSI_ESCAPE_RE.sub("", unescaped)
     without_ansi = _OSC_ESCAPE_RE.sub("", without_ansi)
-    without_ansi = "".join(
-        char
-        for char in without_ansi
-        if char in "\n\r\t" or unicodedata.category(char) not in {"Cc", "Cf", "Mn", "Me"}
-    )
-    without_prefixes = (
-        _LINE_PREFIX_RE.sub("", without_ansi) if strip_line_prefixes else without_ansi
-    )
-    folded = "".join(char.casefold() for char in without_prefixes)
+    return _drop_characters(without_ansi, _is_invisible)
+
+
+def _comparable_contract_text(
+    visible: str,
+    *,
+    preserve_punctuation: bool,
+    strip_line_prefixes: bool,
+) -> str:
+    """Fold visible text so that routine reformatting compares equal."""
+    folded = (_LINE_PREFIX_RE.sub("", visible) if strip_line_prefixes else visible).casefold()
     if preserve_punctuation:
-        return "".join(
-            char
-            for char in folded
-            if not char.isspace() and unicodedata.category(char) not in {"Cf", "Mn", "Me"}
-        )
-    return "".join(char for char in folded if char.isalnum())
+        return _drop_characters(folded, lambda char: char.isspace() or _is_invisible(char))
+    return _drop_characters(folded, lambda char: not char.isalnum())
 
 
 def contains_unsupported_terminal_control(text: str) -> bool:
@@ -250,15 +249,13 @@ def contains_unsupported_terminal_control(text: str) -> bool:
         return True
     if _ESCAPED_TERMINAL_CONTROL_RE.search(decoded):
         return True
-    if _OSC_ESCAPE_RE.search(decoded):
-        return True
-    without_known = _ANSI_ESCAPE_RE.sub("", decoded)
-    if _UNSUPPORTED_TERMINAL_CONTROL_RE.search(without_known):
-        return True
+    # Every other control sequence (OSC, DCS, APC, ...) opens with ESC or a C1
+    # character, and both are control characters themselves. Looking for the
+    # characters finds each sequence without searching for its terminator.
     return any(
         (unicodedata.category(char) in {"Cc", "Cf", "Cs"} and char not in "\n\r\t")
         or 0x80 <= ord(char) <= 0x9F
-        for char in without_known
+        for char in set(_ANSI_ESCAPE_RE.sub("", decoded))
     )
 
 
@@ -267,40 +264,41 @@ def contains_transformed_hidden_contract_value(
     values: Iterable[str | None],
 ) -> bool:
     """Return whether a non-exact normalized copy carries a hidden value."""
+    # Values absent from ``text`` all leave it unchanged, so they share one decoding.
+    decoded: dict[str, str | None] = {}
+    comparable: dict[tuple[str, bool, bool], str] = {}
     for hidden in values:
         if not hidden:
             continue
         remaining = text
         for variant in hidden_contract_variants((hidden,)):
             remaining = remaining.replace(variant, "")
-        normalized_hidden = _normalized_contract_text(hidden, preserve_punctuation=False)
-        if normalized_hidden is None:
+        for carrier in (hidden, remaining):
+            if carrier not in decoded:
+                decoded[carrier] = _visible_contract_text(carrier)
+        visible_hidden, visible_remaining = decoded[hidden], decoded[remaining]
+        if visible_hidden is None or visible_remaining is None:
             return True
-        for strip_prefixes in (True, False):
-            normalized_remaining = _normalized_contract_text(
-                remaining,
-                preserve_punctuation=False,
-                strip_line_prefixes=strip_prefixes,
+        # Punctuation counts only for a value that has nothing else to compare.
+        for preserve_punctuation in (False, True):
+            needle = _comparable_contract_text(
+                visible_hidden,
+                preserve_punctuation=preserve_punctuation,
+                strip_line_prefixes=True,
             )
-            if normalized_remaining is None:
-                return True
-            if normalized_hidden and normalized_hidden in normalized_remaining:
-                return True
-        if normalized_hidden:
-            continue
-        compact_hidden = _normalized_contract_text(hidden, preserve_punctuation=True)
-        if compact_hidden is None:
-            return True
-        for strip_prefixes in (True, False):
-            compact_remaining = _normalized_contract_text(
-                remaining,
-                preserve_punctuation=True,
-                strip_line_prefixes=strip_prefixes,
-            )
-            if compact_remaining is None:
-                return True
-            if compact_hidden and compact_hidden in compact_remaining:
-                return True
+            if not needle:
+                continue
+            for strip_line_prefixes in (True, False):
+                key = (remaining, preserve_punctuation, strip_line_prefixes)
+                if key not in comparable:
+                    comparable[key] = _comparable_contract_text(
+                        visible_remaining,
+                        preserve_punctuation=preserve_punctuation,
+                        strip_line_prefixes=strip_line_prefixes,
+                    )
+                if needle in comparable[key]:
+                    return True
+            break
     return False
 
 

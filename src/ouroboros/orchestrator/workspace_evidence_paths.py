@@ -70,26 +70,42 @@ def is_git_ignored_path(relative: Path, *, ignored_paths: frozenset[Path] | None
     )
 
 
+def tracked_evidence_paths(
+    tracked_paths: frozenset[Path] | None,
+) -> tuple[frozenset[Path], frozenset[Path]] | None:
+    """Return the tracked paths at or under ``evidence``, and all their ancestors.
+
+    Only these can equal, contain, or lie inside a path under ``evidence``:
+    related paths share their first component.
+    """
+    if tracked_paths is None:
+        return None
+    tracked = frozenset(path for path in tracked_paths if path.parts[:1] == ("evidence",))
+    return tracked, frozenset(parent for path in tracked for parent in path.parents)
+
+
 def is_untracked_top_level_evidence_path(
     relative: Path,
     *,
-    tracked_paths: frozenset[Path] | None,
+    tracked_evidence: tuple[frozenset[Path], frozenset[Path]] | None,
     is_directory: bool,
 ) -> bool:
     """Return True only for an untracked evidence directory or descendant.
 
     A regular file or symlink named exactly evidence is not contained by that
     directory and must remain visible to workspace trust gates.
+
+    ``tracked_evidence`` comes from :func:`tracked_evidence_paths`; the lookups
+    cost the depth of ``relative``, not the number of tracked paths.
     """
     return bool(
-        tracked_paths is not None
+        tracked_evidence is not None
         and relative.parts
         and relative.parts[0] == "evidence"
         and (len(relative.parts) > 1 or is_directory)
-        and not any(
-            relative == tracked or relative in tracked.parents or tracked in relative.parents
-            for tracked in tracked_paths
-        )
+        and relative not in tracked_evidence[0]
+        and relative not in tracked_evidence[1]
+        and tracked_evidence[0].isdisjoint(relative.parents)
     )
 
 
@@ -112,6 +128,7 @@ def collect_bounded_workspace_paths(
 ) -> list[Path] | None:
     """List relevant workspace entries within strict entry and depth limits."""
     paths: list[Path] = []
+    tracked_evidence = tracked_evidence_paths(tracked_paths)
     pending_directories = [(root, 0)]
     visited_entries = 0
     while pending_directories:
@@ -136,7 +153,7 @@ def collect_bounded_workspace_paths(
             declared = is_declared_contract_path(relative, declared_paths)
             ignored = (
                 is_untracked_top_level_evidence_path(
-                    relative, tracked_paths=tracked_paths, is_directory=is_directory
+                    relative, tracked_evidence=tracked_evidence, is_directory=is_directory
                 )
                 or is_git_ignored_path(relative, ignored_paths=ignored_paths)
                 or any(part in ignored_directory_names for part in relative.parts)
@@ -159,4 +176,5 @@ __all__ = [
     "collect_bounded_workspace_paths",
     "load_ignored_workspace_paths",
     "load_tracked_workspace_paths",
+    "tracked_evidence_paths",
 ]
