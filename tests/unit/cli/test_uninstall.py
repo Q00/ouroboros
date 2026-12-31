@@ -10,7 +10,7 @@ import subprocess
 import sys
 import textwrap
 import tomllib
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -661,6 +661,72 @@ class TestUninstallCLI:
         assert config.read_bytes() == b"{}\n"
         servers = json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]
         assert ("ouroboros" in servers) == (option == "--dry-run")
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    def test_keep_data_preserves_hard_linked_claude_files(
+        self, tmp_path: Path, option: str
+    ) -> None:
+        data = tmp_path / ".ouroboros"
+        data.mkdir()
+        mcp = tmp_path / ".claude" / "mcp.json"
+        mcp.parent.mkdir()
+        document = tmp_path / "CLAUDE.md"
+        originals = {
+            mcp: b'{"mcpServers":{"ouroboros":{},"other":{}}}\n',
+            document: b"Keep me\n<!-- ooo:START -->managed<!-- ooo:END -->\n",
+        }
+        for path, content in originals.items():
+            saved = data / path.name
+            saved.write_bytes(content)
+            path.hardlink_to(saved)
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert "MCP server registration" in result.output
+        assert "CLAUDE.md integration block" in result.output
+        for path, content in originals.items():
+            saved = data / path.name
+            assert saved.read_bytes() == content
+            assert path.samefile(saved) == (option == "--dry-run")
+        if option == "--yes":
+            assert json.loads(mcp.read_bytes()) == {"mcpServers": {"other": {}}}
+            assert document.read_text(encoding="utf-8") == "Keep me\n"
+
+    @pytest.mark.parametrize("failure", ["read-only", "replace"])
+    def test_keep_data_reports_failed_hard_link_replacement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        saved = tmp_path / ".ouroboros" / "saved.md"
+        saved.parent.mkdir()
+        original = b"<!-- ooo:START -->managed<!-- ooo:END -->\n"
+        saved.write_bytes(original)
+        document = tmp_path / "CLAUDE.md"
+        document.hardlink_to(saved)
+        if failure == "read-only":
+            saved.chmod(0o444)
+        else:
+            monkeypatch.setattr(os, "replace", Mock(side_effect=PermissionError))
+
+        try:
+            with (
+                patch("pathlib.Path.home", return_value=tmp_path),
+                patch("pathlib.Path.cwd", return_value=tmp_path),
+            ):
+                result = runner.invoke(app, ["--keep-data", "--yes"])
+        finally:
+            if failure == "read-only":
+                saved.chmod(0o600)
+
+        assert result.exit_code == 1, result.output
+        assert "partially removed" in result.output
+        assert document.samefile(saved)
+        assert saved.read_bytes() == original
+        assert not list(tmp_path.glob(".CLAUDE.md.*.tmp"))
 
     @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
     @pytest.mark.parametrize("location", ["shared", "config", "bridge", "external", "parent"])

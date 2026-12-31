@@ -44,12 +44,28 @@ app = typer.Typer(
 )
 
 
+def _write_claude_text(path: Path, content: str, *, keep_data: bool) -> None:
+    """Edit only the external file when a hard link may share kept data."""
+    info = path.stat() if keep_data else None
+    if info is None or info.st_nlink == 1:
+        path.write_text(content, encoding="utf-8")
+        return
+
+    # The atomic writer copies the mode. Windows cannot remove a read-only temp on failure.
+    if not info.st_mode & 0o222:
+        raise PermissionError(path)
+
+    from ouroboros.cli.commands.setup import _atomic_write_text
+
+    _atomic_write_text(path, content)
+
+
 # ── Removal helpers ──────────────────────────────────────────────
 # Each returns True on success, False on skip/failure.
 # Failures are reported via print_warning — never raise.
 
 
-def _remove_claude_mcp(dry_run: bool) -> bool:
+def _remove_claude_mcp(dry_run: bool, *, keep_data: bool = False) -> bool:
     """Remove ouroboros entry from ~/.claude/mcp.json."""
     mcp_path = Path.home() / ".claude" / "mcp.json"
     if not mcp_path.exists():
@@ -70,7 +86,7 @@ def _remove_claude_mcp(dry_run: bool) -> bool:
 
     del servers["ouroboros"]
     try:
-        mcp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _write_claude_text(mcp_path, json.dumps(data, indent=2) + "\n", keep_data=keep_data)
     except OSError:
         print_warning("Could not write ~/.claude/mcp.json — skipping.")
         return False
@@ -296,7 +312,7 @@ def _remove_opencode_mcp(dry_run: bool, *, config_path: Path | None = None) -> b
     return True
 
 
-def _remove_claude_md_block(project_dir: Path, dry_run: bool) -> bool:
+def _remove_claude_md_block(project_dir: Path, dry_run: bool, *, keep_data: bool = False) -> bool:
     """Remove <!-- ooo:START --> … <!-- ooo:END --> block from CLAUDE.md."""
     claude_md = project_dir / "CLAUDE.md"
     if not claude_md.exists():
@@ -321,7 +337,7 @@ def _remove_claude_md_block(project_dir: Path, dry_run: bool) -> bool:
         flags=re.DOTALL,
     )
     try:
-        claude_md.write_text(cleaned, encoding="utf-8")
+        _write_claude_text(claude_md, cleaned, keep_data=keep_data)
     except OSError:
         print_warning(f"Could not write {claude_md} — skipping.")
         return False
@@ -670,7 +686,7 @@ def uninstall(
     console.print()
     failed: list[str] = list(manual_cleanup)
 
-    if remove_claude_mcp and not _remove_claude_mcp(dry_run=False):
+    if remove_claude_mcp and not _remove_claude_mcp(dry_run=False, keep_data=keep_data):
         # Only record as failed if we expected to clean it (was in targets)
         if any("mcp.json" in t for t in targets):
             failed.append("~/.claude/mcp.json")
@@ -685,7 +701,7 @@ def uninstall(
     if (rules or skills) and not _remove_codex_artifacts(dry_run=False, paths=(rules, skills)):
         failed.append("~/.codex/ rules/skills")
 
-    if remove_claude_md and not _remove_claude_md_block(cwd, dry_run=False):
+    if remove_claude_md and not _remove_claude_md_block(cwd, dry_run=False, keep_data=keep_data):
         if any("CLAUDE.md" in t for t in targets):
             failed.append("CLAUDE.md block")
 
