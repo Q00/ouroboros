@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import bisect
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from enum import Enum
 import html
 import itertools
@@ -47,37 +47,39 @@ _ESCAPED_WHITESPACE_RE = re.compile(
     r"(?ix)\\(?:n|r|t|f|v|x0[9ad]|u000[9ad]|U0000000[9ad]|0(?:11|12|15))"
 )
 _ESCAPED_UNICODE_RE = re.compile(
-    r"\\(?:x(?P<byte>[0-9a-fA-F]{2})|u(?P<short>[0-9a-fA-F]{4})|U(?P<long>[0-9a-fA-F]{8}))"
+    r"\\(?:[xX](?P<byte>[0-9a-fA-F]{2})|u(?P<short>[0-9a-fA-F]{4})|U(?P<long>[0-9a-fA-F]{8}))"
 )
 _ESCAPED_SURROGATE_PAIR_RE = re.compile(
     r"\\u(?P<high>[dD][89aAbB][0-9a-fA-F]{2})\\u(?P<low>[dD][c-fC-F][0-9a-fA-F]{2})"
 )
 _NUMERIC_ENTITY_RE = re.compile(r"&#(?:(?P<decimal>\d+)|[xX](?P<hex>[0-9a-fA-F]+));?")
-_ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
+_ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\[xX][0-9a-fA-F]{2})+")
 _ESCAPED_OCTAL_RUN_RE = re.compile(r"(?:\\[0-7]{1,3})+")
 _PERCENT_BYTE_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
-_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWF][^\S\n]+|[+>~-][^\S\n]?))+")
+_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWFeiwf][^\S\n]+|[+>~-][^\S\n]?))+")
 # Everything ``str.splitlines`` ends a line at.
 _LINE_BREAK_RE = re.compile("\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _STYLE = r"(?:\x1b\[[0-9;:]*m)"
 _CUT_ENCODING = (
     # A character that needs more digits, or its end.
-    r"(\\(?:x[0-9a-fA-F]?|u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|[0-7]{0,2})|%[0-9a-fA-F]?"
+    r"(\\(?:[xX][0-9a-fA-F]?|u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|[0-7]{0,2})|%[0-9a-fA-F]?"
     r"|&(?:#[xX][0-9a-fA-F]{0,8}|#\d{0,8}|[a-zA-Z]{0,31})"
     # The first bytes of a character that takes several, or half a surrogate pair.
-    r"|%[c-fC-F89abAB][0-9a-fA-F]|\\x[c-fC-F89abAB][0-9a-fA-F]|\\[23][0-7]{2}"
+    r"|%[c-fC-F89abAB][0-9a-fA-F]|\\[xX][c-fC-F89abAB][0-9a-fA-F]|\\[23][0-7]{2}"
     r"|\\u[dD][89abAB][0-9a-fA-F]{2})"
 )
 # An encoded character that styling or a wrapped line cuts in two, up to where it
 # goes on: past a break, styling, indentation and the prefixes of the line. A runner
 # opens every line alike, so each number of prefixes is one reading of the text.
-# Decoding a break or styling that was escaped more than once leaves backslashes.
+# Decoding a break or styling that was escaped more than once leaves backslashes: one
+# alone before a cut is either that or the start of a character, which makes two more.
 _SPLIT_ENCODING_RES = tuple(
     re.compile(
-        rf"{_CUT_ENCODING}(?:(?:{_STYLE}|\\)*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
-        rf"(?:(?:[EIWF](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|(?:\\*{_STYLE})+)"
+        rf"{lone}{_CUT_ENCODING}(?:(?:{_STYLE}|\\)*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
+        rf"(?:(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|(?:\\*{_STYLE})+)"
     )
+    for lone in ("", rf"(?!\\+(?:{_STYLE}|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]))")
     for prefixes in ("{0}", "{0,1}", "{0,2}", "*")
 )
 # One character is cut at most between any two of its own, ten in the longest form
@@ -87,7 +89,9 @@ _MAX_SPLIT_ROUNDS = 16
 # prefix or the text itself.
 _PREFIX_MARKS = {char: chr(0xE000 + index) for index, char in enumerate("EIWF+>~-")}
 _MARKED_CHARS = {mark: char.casefold() for char, mark in _PREFIX_MARKS.items()}
-_MARK_PREFIXES = str.maketrans(_PREFIX_MARKS)
+_MARK_PREFIXES = str.maketrans(
+    _PREFIX_MARKS | {char.lower(): mark for char, mark in _PREFIX_MARKS.items()}
+)
 _DROP_MARKS = dict.fromkeys(map(ord, _MARKED_CHARS))
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
@@ -177,7 +181,7 @@ def _decode_escaped_byte_runs(text: str) -> str | None:
             return ""
 
     def replace_hex(match: re.Match[str]) -> str:
-        return decode_bytes(bytes.fromhex(match.group(0).replace("\\x", "")))
+        return decode_bytes(bytes.fromhex(match.group(0).lower().replace("\\x", "")))
 
     def replace_octal(match: re.Match[str]) -> str:
         nonlocal invalid
@@ -210,7 +214,7 @@ def _decode_percent_runs(text: str) -> str | None:
 
     def replace(match: re.Match[str]) -> str:
         nonlocal invalid
-        raw = bytes.fromhex(match.group(0).replace("%", ""))
+        raw = bytes.fromhex(match.group(0).lower().replace("%", ""))
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -435,30 +439,42 @@ def _rejoined(
             )
             exact = list(zip(places[::2], places[1::2], strict=True))
             current = replace_spans(current, gaps, "")
-        decoded = _decode_contract_encodings(current)
-        if decoded is None:
-            return None
-        if decoded != current:
-            head = _decode_contract_encodings(current[:tail_start])
-            tail = _decode_contract_encodings(current[tail_start:])
+        # Breaks and styling first: a character without a closing mark, such as
+        # ``&#10``, would otherwise be decoded before the rest of it is joined.
+        for decode in (_decode_escaped_breaks, _decode_contract_encodings):
+            decoded = decode(current)
+            if decoded is None:
+                return None
+            if decoded == current:
+                continue
+            head, tail = decode(current[:tail_start]), decode(current[tail_start:])
             if head is None or tail is None:
                 return None
             tail_start = max(0, min(len(head), len(decoded) - len(tail)))
-            exact = _spans_after_decoding(current, exact, len(decoded))
+            exact = _spans_after_decoding(current, exact, len(decoded), decode)
             current = decoded
+            break
         if current == previous:
             return (current, tail_start, exact) if cut else (text, tail_start, exact)
     return None
 
 
+def _decode_escaped_breaks(text: str) -> str | None:
+    decoded = _decode_escaped_unicode(text)
+    return None if decoded is None else _decode_escaped_whitespace(decoded)
+
+
 def _spans_after_decoding(
-    text: str, spans: list[tuple[int, int]], decoded_length: int
+    text: str,
+    spans: list[tuple[int, int]],
+    decoded_length: int,
+    decode: Callable[[str], str | None],
 ) -> list[tuple[int, int]]:
     """Map ordered spans; none when an encoded character crosses one of their ends."""
     bounds = [0, *(at for span in spans for at in span), len(text)]
     lengths = []
     for start, end in itertools.pairwise(bounds):
-        piece = _decode_contract_encodings(text[start:end])
+        piece = decode(text[start:end])
         if piece is None:
             return []
         lengths.append(len(piece))

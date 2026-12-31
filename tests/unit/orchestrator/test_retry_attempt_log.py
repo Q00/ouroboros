@@ -143,6 +143,15 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("FAILED suites/pytest-7/test.py", "FAILED suites/pytest-8/test.py"),
         ("diff /project/tmp/tmp.expected", "diff /project/tmp/tmp.received"),
         ("diff /tmp/tmp.expected", "diff /tmp/tmp.received"),
+        (
+            "   Duration  900ms (transform 9ms) (FAILED login)",
+            "   Duration  900ms (transform 9ms) (FAILED logout)",
+        ),
+        (
+            "FAILED fixtures/pytest-of-user/pytest-1/test.py",
+            "FAILED fixtures/pytest-of-user/pytest-2/test.py",
+        ),
+        ("  ---\n  duration_ms: 900", "  ---\n  duration_ms: 200"),
         ("no /tmp/tmpcase900x/file", "no /tmp/tmpcase200x/file"),
         (
             "✖ p95 exceeds 100 ms (900 ms)\n# todo 0\n# duration_ms 41.2",
@@ -395,6 +404,38 @@ def test_a_cut_that_is_encoded_itself_leaks_nothing(layers: int, cut: str) -> No
 
     for padding in (0, *range(1_975, 1_995)):
         assert "SECRET" not in worker_output_tail(f"{printed}\n" + "0" * padding, spec)
+
+
+@pytest.mark.parametrize("change", [str.lower, str.upper, str.swapcase])
+@pytest.mark.parametrize("cut", ["\n", " \nE   ", "%2\nE   0", "\\x2\nE   0"])
+def test_a_copy_in_another_letter_case_leaks_nothing(cut: str, change: Any) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected SECRET_42"
+    )
+    printed = change(f"E   expected{cut}SECRET_42")
+
+    for padding in (0, *range(1_975, 1_995)):
+        shown = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
+        assert "SECRET" not in shown.upper()
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "expected%2\nE   0SECRET&#9\nE   5;42",
+        "expected%2\n0SECRET_\n42",
+        "expected %5\n3ECRET_\\\n42",
+    ],
+)
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_two_ways_to_read_a_cut_are_both_searched(printed: str, layers: int) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected SECRET_42"
+    )
+    for _ in range(layers):
+        printed = json.dumps(printed)
+
+    assert "ECRET" not in worker_output_tail(f"{printed}\n", spec)
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

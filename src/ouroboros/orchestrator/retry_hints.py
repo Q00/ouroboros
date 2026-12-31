@@ -307,8 +307,8 @@ _RUN_NOISE = (
         r"\1",
     ),
     (re.compile(r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}(?=\n +Duration  )"), ""),
-    (re.compile(r"(?m)^ +Duration  \d+(?:\.\d+)?m?s \(transform \d.*\)$"), ""),
-    (re.compile(r"(?m)^( +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
+    (re.compile(r"(?m)^ +Duration  \d+(?:\.\d+)?m?s \((?:[a-z]+ \d+(?:\.\d+)?m?s(?:, )?)+\)$"), ""),
+    (re.compile(r"(?m)^( *(?:not )?ok \d+.*\n +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
     (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
     # Object addresses.
     (
@@ -319,7 +319,13 @@ _RUN_NOISE = (
         r"\1",
     ),
     # The numbered directory of a pytest run.
-    (re.compile(r"(/pytest-of-[^/\s]+)/pytest-\d+(?=/)"), r"\1"),
+    (
+        re.compile(
+            r"(?<![\w.~/-])((?:(?:/private)?(?:/var)?/tmp|(?:/private)?/var/folders/\w+/\w+/T)"
+            r"/pytest-of-[^/\s]+)/pytest-\d+(?=/)"
+        ),
+        r"\1",
+    ),
     # A log line's leading timestamp. Without a level after it, it can be a value.
     (
         re.compile(
