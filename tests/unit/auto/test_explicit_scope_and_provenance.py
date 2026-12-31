@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ouroboros.auto.answer_binding import answer_provenance
 from ouroboros.auto.answer_text import answer_problems
 from ouroboros.auto.answerer import AutoAnswerer
@@ -112,6 +114,42 @@ def test_explicit_bullets_preserve_literal_prefixes_in_seed_and_worker_scope() -
         assert scope.goal == GOAL
         assert scope.constraints == seed.constraints
         assert scope.acceptance_criteria == criteria
+
+
+def test_repeated_steps_keep_their_positions_in_seed_and_worker_scope() -> None:
+    brief = GOAL.partition("Acceptance criteria are")[0]
+    ledger = SeedDraftLedger.from_goal(
+        f"{brief}Acceptance criteria are\n"
+        "- Run the smoke test\n- Restart the service\n- Run the smoke test\n"
+        "Verification plan is inspect output. Failure modes are missing."
+    )
+    expected = ("Run the smoke test", "Restart the service", "Run the smoke test")
+    for seed in (
+        synthesize_seed_from_ledger(ledger),
+        partial_seed_from_evidence(ledger, reason="test"),
+    ):
+        assert ac_texts(seed.acceptance_criteria) == expected
+        scope = with_ledger_carryover(seed, ledger).sourced_scope
+        assert scope is not None
+        assert scope.acceptance_criteria == expected
+        assert render_sourced_objective(scope).splitlines() == [
+            "1. Run the smoke test",
+            "2. Restart the service",
+            "3. Run the smoke test",
+        ]
+
+
+def test_copied_ledger_entries_do_not_duplicate_the_whole_sequence() -> None:
+    ledger = SeedDraftLedger.from_goal(
+        "Validate service. Constraints are\n- Stay offline\n- Stay offline\n"
+        "Acceptance criteria are\n* Check status\n* Check status\n* Record results"
+    )
+    original = ledger.sections["acceptance_criteria"].entries[0]
+    ledger.add_entry("acceptance_criteria", replace(original, key="acceptance_criteria.copy"))
+    restored = SeedDraftLedger.from_dict(ledger.to_dict())
+    seed = partial_seed_from_evidence(restored, reason="test")
+    assert ac_texts(seed.acceptance_criteria) == ("Check status", "Check status", "Record results")
+    assert seed.constraints.count("Stay offline") == 1
 
 
 def test_choice_stays_one_requirement_in_seed_and_worker_scope() -> None:

@@ -856,7 +856,7 @@ def _lines_from_section(
     closure: bool = True,
     keep: Callable[[LedgerEntry], bool] | None = None,
 ) -> tuple[str, ...]:
-    """Split a ledger section's active values into deduplicated lines.
+    """Split active ledger values while preserving ordered acceptance steps.
 
     Only sibling bullets in a list of requirements split a value. A list
     introduced by prose belongs to that prose, as do indented sublists.
@@ -871,7 +871,7 @@ def _lines_from_section(
     safe-default closure entry. ``keep`` keeps only the entries it accepts.
     """
     bullet = re.compile(r"^[-*][ \t]+", re.MULTILINE)
-    lines: list[str] = []
+    groups: dict[tuple[str, ...], None] = {}
     for entry in _active_entries(ledger, section_name):
         if binding is not None and entry.binds_seed is not binding:
             continue
@@ -888,6 +888,7 @@ def _lines_from_section(
         value = entry.value.strip()
         # A marker needs whitespace. Preserve literal flags, signs and wildcards.
         parts = bullet.split(value) if bullet.match(value) else [value]
+        lines: list[str] = []
         for part in parts:
             # Splitting an option's clauses would detach them from the choice.
             has_sublist = re.search(r"\n[ \t]*[-*][ \t]+", part)
@@ -896,7 +897,14 @@ def _lines_from_section(
                 cleaned = clause.strip().rstrip(" \t\r\n:;.")
                 if cleaned:
                     lines.append(cleaned)
-    return tuple(dict.fromkeys(lines))
+        # A repeated check can be intentional, e.g. before and after a restart.
+        # Deduplicate copied acceptance entries as whole sequences only.
+        if section_name == "acceptance_criteria" and entry.binds_seed:
+            groups[tuple(lines)] = None
+        else:
+            for line in lines:
+                groups[(line,)] = None
+    return tuple(line for group in groups for line in group)
 
 
 def _active_values(ledger: SeedDraftLedger, section_name: str) -> tuple[str, ...]:
