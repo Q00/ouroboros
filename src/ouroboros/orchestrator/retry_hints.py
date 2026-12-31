@@ -16,6 +16,7 @@ from ouroboros.orchestrator.contract_redaction import (
     HiddenValueReach,
     contains_transformed_hidden_contract_value,
     contains_unsupported_terminal_control,
+    hidden_contract_variants,
     redact_hidden_contract_values,
     transformed_value_reach,
 )
@@ -67,12 +68,22 @@ def worker_output_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
     prefixed value can remain that no detector recognises.
     """
     hidden = tuple(value for value in (spec.verify_command, spec.output_assertion) if value)
+    longest_form = max(map(len, hidden_contract_variants(hidden)), default=0)
     size = 2 * _VERIFY_OUTPUT_TAIL_CHARS + 16 * max(map(len, hidden), default=0)
     while True:
         window = output[-size:]
         redacted = redact_hidden_contract_values(window, hidden, replacement=_REMOVED)
+        # A shown character stands for at least one of the output's, and a removed
+        # copy for as many as its longest form has.
+        removed = redacted[-_VERIFY_OUTPUT_TAIL_CHARS:].count(_REMOVED)
+        shown = _VERIFY_OUTPUT_TAIL_CHARS + removed * longest_form
+        # Each value is searched for with only its own copies removed: removing
+        # another one first can break up the copy that carries it.
         reach = [
-            transformed_value_reach(redacted, value, _VERIFY_OUTPUT_TAIL_CHARS) for value in hidden
+            transformed_value_reach(
+                redact_hidden_contract_values(window, (value,), replacement=_REMOVED), value, shown
+            )
+            for value in hidden
         ]
         if HiddenValueReach.IN_TAIL in reach:
             return ""
@@ -272,8 +283,9 @@ _RUN_NOISE = (
     # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
     (
         re.compile(
-            r"(?m)^(.*(?:\b\d+ (?:passed|failed|errors?|skipped)\b|\bRan \d+ tests?\b).*?) in "
-            r"\d+(?:\.\d+)?s(?: \(\d+:\d{2}:\d{2}\))?"
+            r"(?m)^((?:=+ )?(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|"
+            r"warnings?)(?:, )?)+|Ran \d+ tests?) in \d+(?:\.\d+)?s"
+            r"(?: \(\d+:\d{2}:\d{2}\))?(?=(?: =+)?$)"
         ),
         r"\1",
     ),
@@ -323,7 +335,7 @@ def _without_run_noise(text: str) -> str:
 @dataclass(frozen=True, slots=True)
 class _FailedAttempt:
     failure_class: str | None
-    # What the harness check observed, or None when no check output owns the failure.
+    # What the harness check or the verifier observed, or None when the class names it.
     observed: tuple[object, ...] | None
     output: str
     summary: str
@@ -362,6 +374,12 @@ class AttemptLog:
             raw_output = outcome.output_tail
             reason = _sanitize_fragment(outcome.reason or "", criterion)
         else:
+            if package_repair(result) is None:
+                verdict = result.atomic_verifier_verdict
+                observed = (
+                    _without_run_noise(result.error or ""),
+                    verdict.reasons if verdict is not None else (),
+                )
             output = _sanitize_fragment(package_repair(result) or result.error or "", criterion)
             reason = ""
         # The output is redacted already: never cut it first.

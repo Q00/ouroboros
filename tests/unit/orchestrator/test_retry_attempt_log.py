@@ -105,6 +105,10 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("mismatch at 0x10", "mismatch at 0x80"),
         ("Duration 9s exceeds limit 1s", "Duration 2s exceeds limit 1s"),
         ("Duration 9s", "Duration 2s"),
+        (
+            "1 failed request completed in 9s (limit 1s)",
+            "1 failed request completed in 2s (limit 1s)",
+        ),
         ("Time: 9 s", "Time: 2 s"),
         ("duration_ms: 900", "duration_ms: 200"),
         ("✖ p95 900ms", "✖ p95 200ms"),
@@ -169,6 +173,39 @@ def test_padding_inside_an_echo_does_not_carry_its_end_past_redaction(gap: int) 
     spec = AcceptanceCriterionSpec(description="ac", verify_command="check --expect HIDDEN_42")
 
     assert "HIDDEN" not in worker_output_tail("check --expect" + " " * gap + "HIDDEN_42", spec)
+
+
+def test_removing_one_hidden_value_does_not_hide_another_that_contains_it() -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac",
+        verify_command="python check.py  --assert READY --expect SECRET_ANSWER_42",
+        output_assertion="READY",
+    )
+    echo = "python check.py --assert READY --expect SECRET_ANSWER_42\n"
+
+    for padding in range(1_900, 2_100, 5):
+        for lead in ("", "READY\n" * 50, "detail\n" * 900):
+            assert "SECRET" not in worker_output_tail(lead + echo + "x" * padding, spec)
+
+
+def test_a_verifier_reason_that_changes_is_progress() -> None:
+    def failed(reason: str) -> ACExecutionResult:
+        return ACExecutionResult(
+            ac_index=0,
+            ac_content="ac",
+            success=False,
+            error="evidence rejected",
+            outcome=ACExecutionOutcome.FAILED,
+            atomic_verifier_verdict=VerifierVerdict(
+                passed=False, reasons=(reason,), failure_class="EVIDENCE_MISSING"
+            ),
+        )
+
+    for second, stuck in (("missing index.html", False), ("missing report.csv", True)):
+        log = AttemptLog()
+        log.record(0, failed("missing report.csv"))
+        log.record(0, failed(second))
+        assert log.is_stuck(0) is stuck
 
 
 def test_an_echo_far_before_the_tail_does_not_withhold_the_output() -> None:
