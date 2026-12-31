@@ -146,6 +146,38 @@ async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
             await asyncio.wait_for(process.wait(), timeout=1.0)
 
 
+async def _finish_after_cancellation[T](
+    task: asyncio.Task[T], cancellation: asyncio.CancelledError
+) -> T:
+    """Keep ownership until the task finishes, even if the caller cancels again."""
+    while not task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            # asyncio.wait leaves the owned task running when its waiter is cancelled.
+            await asyncio.wait((task,))
+    if task.cancelled():
+        raise cancellation
+    if (error := task.exception()) is not None:
+        raise cancellation from error
+    return task.result()
+
+
+async def _reap_command(
+    process: asyncio.subprocess.Process,
+    cancellation: asyncio.CancelledError | None = None,
+) -> None:
+    """Run one cleanup and finish waiting for it if the caller cancels."""
+    reap_task = asyncio.create_task(_kill_and_reap(process))
+    if cancellation is not None:
+        await _finish_after_cancellation(reap_task, cancellation)
+        return
+    try:
+        await asyncio.wait((reap_task,))
+    except asyncio.CancelledError as cancellation:
+        await _finish_after_cancellation(reap_task, cancellation)
+        raise
+    reap_task.result()
+
+
 async def run_command(
     command: tuple[str, ...],
     timeout: int,
@@ -174,14 +206,25 @@ async def run_command(
     except ValueError as e:
         return CommandResult(return_code=-1, stdout="", stderr=str(e))
     try:
-        process = await asyncio.create_subprocess_exec(
-            *prepared_command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=working_dir,
-            env=env,
-            **_spawn_kwargs(),
+        # Keep spawn running if the caller cancels after the OS creates the child
+        # but before asyncio delivers the process handle.
+        spawn_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *prepared_command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=working_dir,
+                env=env,
+                **_spawn_kwargs(),
+            )
         )
+        try:
+            await asyncio.wait((spawn_task,))
+        except asyncio.CancelledError as cancellation:
+            process = await _finish_after_cancellation(spawn_task, cancellation)
+            await _reap_command(process, cancellation)
+            raise
+        process = spawn_task.result()
 
         try:
             stdout, stderr = await asyncio.wait_for(
@@ -195,7 +238,7 @@ async def run_command(
                 executed_command=prepared_command,
             )
         except TimeoutError:
-            await _kill_and_reap(process)
+            await _reap_command(process)
             return CommandResult(
                 return_code=-1,
                 stdout="",
@@ -203,8 +246,8 @@ async def run_command(
                 timed_out=True,
                 executed_command=prepared_command,
             )
-        except asyncio.CancelledError:
-            await _kill_and_reap(process)
+        except asyncio.CancelledError as cancellation:
+            await _reap_command(process, cancellation)
             raise
     except FileNotFoundError as e:
         return CommandResult(

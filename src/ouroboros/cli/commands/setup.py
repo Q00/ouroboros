@@ -3838,21 +3838,20 @@ def _setup_runtime_only_backend(
 ) -> None:
     """Configure runtime setup for Antigravity, Grok, Zcode, or host.
 
-    This setup path intentionally sets only ``orchestrator.runtime_backend`` and
-    (when applicable) the CLI path. Antigravity and Grok are runtime-only; Zcode
-    also supports explicit LLM-completion selection, but setup does not silently
-    move ``llm.backend`` because that changes authoring/evaluation traffic.
-    ``host`` has no CLI at all — pass ``cli_path=None, cli_config_key=None`` for
-    it. No setup-owned instruction artifact is installed yet — a documented gap
-    in ``docs/runtime-guides/skill-capability-guides.md``.
+    Set the runtime and optional CLI path, preserving the completion backend.
+    Zcode supports separate completion selection. Pass None for both host CLI
+    arguments. See docs/runtime-guides/skill-capability-guides.md for setup gaps.
     """
     from ouroboros.config.loader import create_default_config, ensure_config_dir
+    from ouroboros.config.models import fresh_config_data
 
     config_dir = ensure_config_dir()
     config_path = config_dir / "config.yaml"
 
     if config_path.exists():
         config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    elif (config_dir / "credentials.yaml").is_file():
+        config_dict = fresh_config_data()
     else:
         create_default_config(config_dir)
         config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
@@ -4452,15 +4451,14 @@ def _cleanup_plugin_artifacts() -> None:
 def _setup_opencode(opencode_path: str, mode: str = "plugin") -> bool:
     """Configure Ouroboros for the OpenCode runtime.
 
-    mode (mutually exclusive — pick one, run setup twice if you deliberately want both):
+    Choose one mode. Running setup again replaces the saved selection.
         ``plugin``     install bridge plugin + register plugin/MCP in opencode.jsonc
                        (interactive OpenCode sessions; recommended default)
-        ``subprocess`` write ~/.ouroboros/config.yaml runtime_backend=opencode only
+        ``subprocess`` configure OpenCode as the runtime and LLM backend
                        (headless / CI / scripted ``ouroboros run``)
 
-    Wiring both at once wastes tokens: an Ouroboros MCP tool called inside a
-    subprocess-driven ``opencode run`` would also trigger the globally
-    registered plugin, causing duplicate subagent dispatch. Choose one.
+    Subprocess setup attempts to remove the bridge plugin and its V1 entry.
+    Cleanup is best effort, so some files or entries may remain.
 
     Returns:
         True when setup completed; False when plugin-mode setup failed before
@@ -4935,12 +4933,8 @@ def setup(
             console.print(
                 "  [2] subprocess  — subprocess runtime (headless ouroboros run, CI, scripted)"
             )
-            console.print(
-                "[dim]Mutually exclusive — wiring both causes duplicate subagent dispatch.[/dim]"
-            )
-            console.print(
-                "[dim]To wire both deliberately: run setup twice with different --opencode-mode.[/dim]"
-            )
+            console.print("[dim]Setup saves one mode. A new choice replaces the old one.[/dim]")
+            console.print("[dim]Subprocess setup attempts to remove the bridge plugin.[/dim]")
             console.print()
             default_pick = "1" if mode == "plugin" else "2"
             pick = typer.prompt("Select mode", default=default_pick)

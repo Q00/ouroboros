@@ -24,6 +24,7 @@ from ouroboros.evaluation.models import (
     AcceptanceState,
     EvaluationResult,
     model_review_withhold_reason,
+    review_scope,
 )
 
 log = structlog.get_logger(__name__)
@@ -224,6 +225,7 @@ async def evaluate_generation_with_pipeline(
         ),
     )
 
+    goal, constraints = review_scope(seed)
     bundle = ArtifactCollector().collect(artifact, project_dir)
     if project_dir:
         bundle = with_artifact_file(bundle, eval_artifact_path(Path(project_dir)), artifact)
@@ -234,8 +236,8 @@ async def evaluate_generation_with_pipeline(
         current_ac=current_ac,
         artifact=artifact,
         artifact_type="code",
-        goal=seed.goal,
-        constraints=tuple(seed.constraints),
+        goal=goal,
+        constraints=constraints,
         artifact_bundle=bundle,
     )
 
@@ -303,6 +305,7 @@ async def evaluate_criteria_with_pipeline(
             semantic=SemanticConfig(model=semantic_model),
         ),
     )
+    goal, constraints = review_scope(seed)
     bundle = ArtifactCollector().collect(artifact, project_dir)
     if project_dir:
         bundle = with_artifact_file(bundle, eval_artifact_path(Path(project_dir)), artifact)
@@ -319,8 +322,8 @@ async def evaluate_criteria_with_pipeline(
             current_ac_spec=criterion if isinstance(criterion, AcceptanceCriterionSpec) else None,
             artifact=artifact,
             artifact_type="code",
-            goal=seed.goal,
-            constraints=tuple(seed.constraints),
+            goal=goal,
+            constraints=constraints,
             artifact_bundle=bundle,
         )
         outcome = await pipeline.evaluate(context, stage1_result=stage1)
