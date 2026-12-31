@@ -2346,17 +2346,12 @@ class CodexCliRuntime:
 
         process_returncode = getattr(process, "returncode", None)
         control_state["terminated"] = True
+        control_state["runtime_status"] = "terminated"
         if isinstance(process_returncode, int):
             control_state["returncode"] = process_returncode
-            if process_returncode < 0 or self._runtime_backend == "vibe":
-                control_state["runtime_status"] = "terminated"
-            else:
-                control_state["runtime_status"] = (
-                    "completed" if process_returncode == 0 else "failed"
-                )
-        else:
-            control_state["runtime_status"] = "terminated"
-
+            # A Vibe SIGTERM handler may exit normally after a confirmed stop.
+            if process_returncode >= 0 and self._runtime_backend != "vibe":
+                control_state["runtime_status"] = "failed" if process_returncode else "completed"
         return True
 
     def _bind_runtime_handle_controls(
@@ -3961,10 +3956,16 @@ class CodexCliRuntime:
             if codex_input_error and returncode == 0 and not yielded_final:
                 answer = answer or codex_answer
                 missing_answer = not answer.strip()
-            failed = returncode != 0 or missing_answer or control_state.get("failed", False)
+            vibe_stopped = self._runtime_backend == "vibe" and control_state["terminated"]
+            failed = (
+                vibe_stopped
+                or returncode != 0
+                or missing_answer
+                or control_state.get("failed", False)
+            )
             control_state.update(failed=failed, returncode=returncode)
-            if control_state.get("runtime_status") != "termination_unconfirmed":
-                if control_state.get("terminated") is True and returncode < 0:
+            if not vibe_stopped and control_state["runtime_status"] != "termination_unconfirmed":
+                if control_state["terminated"] and returncode < 0:
                     control_state["runtime_status"] = "terminated"
                 else:
                     control_state["runtime_status"] = "failed" if failed else "completed"
@@ -4024,7 +4025,10 @@ class CodexCliRuntime:
                 "subtype": "error" if failed else "success",
                 "returncode": returncode,
             }
-            if missing_answer:
+            if vibe_stopped:
+                result_data.update(error_type=self._runtime_error_type, termination_confirmed=True)
+                final_message = f"{self._display_name} was terminated."
+            elif missing_answer:
                 result_data["error_type"] = codex_input_error or "MissingAssistantResponse"
                 reason = "closed stdin during prompt delivery" if codex_input_error else "exited"
                 final_message = f"{self._display_name} {reason} without an assistant answer."

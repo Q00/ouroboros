@@ -42,6 +42,8 @@ if prompt.startswith("stall"):
         import signal
         status = int(prompt.split()[1])
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(status))
+    if prompt.endswith("answer"):
+        print({json.dumps(ANSWER)!r}, flush=True)
     print({json.dumps(EFFECT)!r}, flush=True)
     time.sleep(10)
     sys.exit(1)
@@ -292,3 +294,34 @@ async def test_terminate_after_exit_with_pending_tool_output(worker, monkeypatch
     assert result.is_error and result.data["error_type"] == "MissingAssistantResponse"
     assert result.resume_handle.runtime_event_type == "run.failed"
     assert project_runtime_message(output).message_type == "tool_result"
+
+
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize("answer", [False, True])
+async def test_confirmed_vibe_stop_survives_output_drain(
+    tmp_path, worker_cli, monkeypatch, code, answer
+):
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path)
+
+    async def stop_worker(process):
+        process.terminate()
+        return await process.wait() == code
+
+    monkeypatch.setattr(runtime, "_terminate_process", stop_worker)
+    stream = runtime.execute_task(f"stall {code}" + (" answer" if answer else ""))
+    if answer:
+        assert (await anext(stream)).content == "answer"
+    tool = await anext(stream)
+    assert tool.tool_name == "file_system.read_file"
+    assert await tool.resume_handle.terminate()
+    assert (await tool.resume_handle.observe())["lifecycle_state"] == "terminated"
+    output, result = [message async for message in stream]
+    assert result.is_error and result.data["returncode"] == code
+    assert result.data["termination_confirmed"] is True
+    for message in (tool, output, result):
+        live = await message.resume_handle.observe()
+        assert live["lifecycle_state"] == "terminated"
+        assert live["terminated"] and live["returncode"] == code
+    restored = RuntimeHandle.from_dict(result.resume_handle.to_session_state_dict())
+    assert restored.lifecycle_state == "terminated"
+    assert restored.runtime_event_type == "session.terminated"
