@@ -126,6 +126,12 @@ async def test_overlapping_hidden_values_leave_no_part_behind(tmp_path: Path) ->
     assert "SECRET" not in repr(checks)
 
 
+async def test_a_seed_command_that_crashes_fails(tmp_path: Path) -> None:
+    ((check,),) = await seed_command_evidence((_spec("kill -TERM $$"),), tmp_path)
+
+    assert check.executed and not check.passed
+
+
 async def test_a_missing_artifact_named_like_a_hidden_value_is_not_repeated(
     tmp_path: Path,
 ) -> None:

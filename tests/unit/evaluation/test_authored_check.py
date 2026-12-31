@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
+import socket
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -143,6 +144,26 @@ async def test_a_run_that_was_stopped_is_neither_a_control_nor_a_failure(
         run = AsyncMock(side_effect=runs * MAX_ATTEMPTS)
         with patch("ouroboros.boundary.admission._run_argv", run):
             assert await _check(_Author("wait", script), project) is None
+
+
+@needs_shell
+async def test_a_project_that_cannot_be_copied_leaves_the_criterion_undecided(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(scratch))
+    monkeypatch.chdir(project)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind("dev.sock")
+        assert await _check(_Author("test -f greeting.txt"), project) is None
+    assert list(scratch.iterdir()) == []
+
+
+@needs_shell
+async def test_no_scratch_directory_leaves_the_criterion_undecided(project: Path) -> None:
+    with patch("tempfile.mkdtemp", side_effect=OSError("disk full")):
+        assert await _check(_Author("test -f greeting.txt"), project) is None
 
 
 @needs_shell

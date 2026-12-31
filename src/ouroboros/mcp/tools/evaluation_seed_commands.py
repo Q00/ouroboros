@@ -87,6 +87,8 @@ def _judge(
         return _undecided(observed)
     unmatched = bool(spec.output_assertion) and spec.output_assertion not in observed.output
     missing = _missing_expected_artifacts(spec.expected_artifacts, root)
+    # A signal counts as a failure here: a shell can replace itself with its last
+    # command, so the crash of the product itself ends the run that way.
     passed = observed.returncode == 0 and not unmatched and not missing
     outcome = "passed" if passed else "failed"
     reason = ""

@@ -91,7 +91,11 @@ async def _run(script: str, shell: str, root: Path | None) -> _Run:
     # Switched off, the runner would run a model's script with the user's rights.
     if not exec_sandbox_enabled():
         return _Run(None, "", "the execution sandbox is switched off")
-    scratch = Path(await _run_off_loop(tempfile.mkdtemp, prefix="ouroboros-check-")).resolve()
+    try:
+        made = await _run_off_loop(tempfile.mkdtemp, prefix="ouroboros-check-")
+    except OSError as error:
+        return _Run(None, "", f"no directory could be made for a check: {error}")
+    scratch = Path(made).resolve()
     try:
         work = scratch / "project"
         if root is None:
@@ -104,6 +108,9 @@ async def _run(script: str, shell: str, root: Path | None) -> _Run:
             _TIMEOUT_SECONDS,
             interpreter=default_interpreter() if root is None else resolve_check_interpreter(root),
         )
+    except OSError as error:
+        # For example a socket or an unreadable file in the project.
+        return _Run(None, "", f"the project could not be prepared for a check: {error}")
     finally:
         await _run_off_loop(shutil.rmtree, scratch, ignore_errors=True)
     refused = done.unavailable or done.launch_error
