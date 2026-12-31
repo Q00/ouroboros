@@ -1941,6 +1941,13 @@ class CodexCliRuntime:
         dispatcher = self._skill_dispatcher or self._dispatch_skill_intercept_locally
         try:
             dispatched_messages = await dispatcher(intercept, current_handle)
+            # Keep the resumable interview and setup guidance local.
+            if (
+                self._runtime_backend == "vibe"
+                and self._llm_backend == "deferred"
+                and intercept.mcp_tool == "ouroboros_interview"
+            ):
+                return dispatched_messages
         except Exception as e:
             failure_context = self._build_intercept_failure_context(intercept)
             auto_handler_missing = (
@@ -2004,24 +2011,13 @@ class CodexCliRuntime:
             return None
 
         final_message = next(
-            (
-                message
-                for message in reversed(dispatched_messages)
-                if message.is_final and message.is_error
-            ),
-            None,
+            (m for m in reversed(dispatched_messages) if m.is_final and m.is_error), None
         )
         if final_message is None:
             return None
 
         data = final_message.data
-        metadata_candidates = (
-            data,
-            data.get("meta") if isinstance(data.get("meta"), Mapping) else None,
-            data.get("mcp_meta") if isinstance(data.get("mcp_meta"), Mapping) else None,
-        )
-
-        for metadata in metadata_candidates:
+        for metadata in (data, data.get("meta"), data.get("mcp_meta")):
             if not isinstance(metadata, Mapping):
                 continue
             if metadata.get("recoverable") is True:
@@ -2029,10 +2025,7 @@ class CodexCliRuntime:
             if metadata.get("is_retriable") is True or metadata.get("retriable") is True:
                 return final_message
 
-        if self._is_recoverable_mcp_error_type(final_message):
-            return final_message
-
-        return None
+        return final_message if self._is_recoverable_mcp_error_type(final_message) else None
 
     def _build_command(
         self,
@@ -2337,11 +2330,14 @@ class CodexCliRuntime:
 
         process_returncode = getattr(process, "returncode", None)
         if process_returncode is not None:
+            # A zero exit alone cannot establish whether the worker answered.
+            if process_returncode == 0 and (
+                self._requires_answer or control_state.get("missing_answer")
+            ):
+                return False
             control_state["returncode"] = process_returncode
             if control_state.get("runtime_status") != "termination_unconfirmed":
-                control_state["runtime_status"] = (
-                    "completed" if process_returncode == 0 else "failed"
-                )
+                control_state["runtime_status"] = "failed" if process_returncode else "completed"
             return False
 
         control_state["runtime_status"] = "terminating"
@@ -2391,7 +2387,7 @@ class CodexCliRuntime:
             )
         elif (
             isinstance(returncode, int)
-            and not handle.is_terminal
+            and (not handle.is_terminal or control_state.get("missing_answer"))
             and handle.lifecycle_state not in {"cancelled", "terminated"}
         ):
             metadata = dict(handle.metadata)
@@ -3770,24 +3766,23 @@ class CodexCliRuntime:
             "terminated": False,
         }
         current_handle = self._bind_runtime_handle_controls(
-            current_handle,
-            process=process,
-            control_state=control_state,
+            current_handle, process=process, control_state=control_state
         )
         stderr_task = asyncio.create_task(
-            self._collect_stream_lines(
-                process.stderr,
-                max_lines=self._max_stderr_lines,
-            )
+            self._collect_stream_lines(process.stderr, max_lines=self._max_stderr_lines)
         )
 
+        codex_input_error = None
+        codex_answer = ""
         try:
             stdin = getattr(process, "stdin", None)
             if composed_prompt and stdin is not None and self._feeds_prompt_via_stdin():
-                # An early exit can close the pipe. Collect the child's actual outcome below.
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                try:
                     stdin.write(composed_prompt.encode("utf-8"))
                     await stdin.drain()
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    if self._runtime_backend == "codex":
+                        codex_input_error = type(exc).__name__
                 with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                     stdin.close()
             if process.stdout is not None:
@@ -3893,6 +3888,11 @@ class CodexCliRuntime:
                             )
                             message = replace(message, resume_handle=current_handle)
                         last_content = self._update_last_content(last_content, message)
+                        if codex_input_error:
+                            # last_content can also be session, tool or diagnostic text.
+                            match event:
+                                case {"type": "item.completed", "item": {"type": "agent_message"}}:
+                                    codex_answer = message.content
                         if message.is_final:
                             yielded_final = True
                             if model_observation is not None:
@@ -3956,34 +3956,30 @@ class CodexCliRuntime:
         else:
             returncode = await process.wait()
             process_finished = True
+            answer = "" if yielded_final else self._load_output_message(output_path)
             missing_answer = self._requires_answer and returncode == 0 and not last_content.strip()
-            control_state["missing_answer"] = missing_answer
-            control_state["returncode"] = returncode
+            if codex_input_error and returncode == 0 and not yielded_final:
+                answer = answer or codex_answer
+                missing_answer = not answer.strip()
+            control_state.update(missing_answer=missing_answer, returncode=returncode)
+            failed = returncode != 0 or missing_answer
             if control_state.get("runtime_status") != "termination_unconfirmed":
                 if control_state.get("terminated") is True and returncode < 0:
                     control_state["runtime_status"] = "terminated"
                 else:
-                    failed = returncode != 0 or missing_answer
                     control_state["runtime_status"] = "failed" if failed else "completed"
             current_handle = self._bind_runtime_handle_controls(
-                current_handle,
-                process=process,
-                control_state=control_state,
+                current_handle, process=process, control_state=control_state
             )
             stderr_lines = await stderr_task
 
-            # Preserve a final streaming error instead of yielding a second result.
             if yielded_final:
                 return
 
-            final_message = self._load_output_message(output_path)
+            final_message = answer or last_content or "\n".join(stderr_lines).strip()
             if not final_message:
-                final_message = last_content or "\n".join(stderr_lines).strip()
-            if not final_message:
-                if returncode == 0:
-                    final_message = f"{self._display_name} task completed."
-                else:
-                    final_message = f"{self._display_name} exited with code {returncode}."
+                outcome = f"exited with code {returncode}" if returncode else "task completed"
+                final_message = f"{self._display_name} {outcome}."
 
             resume_recovery = self._build_resume_recovery(
                 attempted_resume_session_id=attempted_resume_session_id,
@@ -4025,12 +4021,13 @@ class CodexCliRuntime:
                 return
 
             result_data: dict[str, Any] = {
-                "subtype": "success" if returncode == 0 else "error",
+                "subtype": "error" if failed else "success",
                 "returncode": returncode,
             }
             if missing_answer:
-                result_data.update(subtype="error", error_type="MissingAssistantResponse")
-                final_message = f"{self._display_name} exited without an assistant answer."
+                result_data["error_type"] = codex_input_error or "MissingAssistantResponse"
+                reason = "closed stdin during prompt delivery" if codex_input_error else "exited"
+                final_message = f"{self._display_name} {reason} without an assistant answer."
             if model_observation is not None:
                 result_data["model_observation"] = dict(model_observation)
             if current_handle is not None and current_handle.native_session_id:

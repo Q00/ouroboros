@@ -1,11 +1,13 @@
 """Vibe worker results, live handles and projected workflow events must agree."""
 
+import asyncio
 import json
+import signal
 import sys
 
 import pytest
 
-from ouroboros.orchestrator.adapter import ResolvedWorkerCwd
+from ouroboros.orchestrator.adapter import ResolvedWorkerCwd, RuntimeHandle
 from ouroboros.orchestrator.runtime_message_projection import project_runtime_message
 from ouroboros.orchestrator.vibe_cli_runtime import VibeCliRuntime
 
@@ -27,21 +29,35 @@ ANSWER = {
 
 
 @pytest.fixture
-def worker(tmp_path):
+def worker_cli(tmp_path):
     exe = tmp_path / "vibe"
     exe.write_text(f"""#!{sys.executable}
-import json, sys
+import json, sys, time
 if sys.argv[1:] == ["--version"]:
     print("vibe fixture")
     sys.exit(0)
-events, code, resumed = json.load(sys.stdin)
+prompt = sys.stdin.read()
+if prompt == "stall":
+    print({json.dumps(EFFECT)!r}, flush=True)
+    time.sleep(10)
+    sys.exit(1)
+if prompt == "follow-up":
+    assert "--resume=demo" in sys.argv
+    print({json.dumps(ANSWER)!r})
+    sys.exit(0)
+events, code, resumed = json.loads(prompt)
 assert ("--resume=demo" in sys.argv) == resumed
 for event in events:
     print(json.dumps(event))
 sys.exit(code)
 """)
     exe.chmod(0o700)
-    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path)
+    return exe
+
+
+@pytest.fixture
+def worker(tmp_path, worker_cli):
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path)
 
     def stream(events, code, handle=None):
         prompt = json.dumps([events, code, handle is not None])
@@ -85,6 +101,11 @@ async def test_vibe_tool_only_exit(worker, code, error_type):
         "result",
     ]
     await _check_terminal(messages, code, error_type)
+    final = messages[-1].resume_handle
+    before = await final.observe()
+    for message in messages:
+        assert not await message.resume_handle.terminate()
+        assert await message.resume_handle.observe() == before
 
 
 async def test_vibe_answer_before_tool(worker):
@@ -160,15 +181,26 @@ async def test_vibe_interleaved_worker_answers(worker):
     await _check_terminal(completed, 0, None)
 
 
-@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resumed"])
-async def test_vibe_exit_before_reading_stdin(tmp_path, resume):
+@pytest.mark.parametrize(
+    ("resume", "code", "answer", "error"),
+    [
+        (False, 3, False, "VibeCliError"),
+        (True, 3, False, "VibeCliError"),
+        (False, 0, False, "MissingAssistantResponse"),
+        (False, 0, True, None),
+    ],
+    ids=["fresh", "resumed", "silent", "answered"],
+)
+async def test_vibe_exit_before_reading_stdin(tmp_path, resume, code, answer, error):
     exe = tmp_path / "vibe"
     exe.write_text(f"""#!{sys.executable}
 import sys
 if sys.argv[1:] == ["--version"]:
     print("vibe fixture")
 elif "--resume=demo" in sys.argv or not {resume}:
-    sys.exit(3)
+    if {answer}:
+        print({json.dumps(ANSWER)!r})
+    sys.exit({code})
 else:
     sys.stdin.read()
     print({json.dumps(ANSWER)!r})
@@ -181,12 +213,73 @@ else:
         handle = first[-1].resume_handle
         assert handle.native_session_id == "demo"
 
-    (result,) = [m async for m in runtime.execute_task("x" * 524288, resume_handle=handle)]
-    assert result.is_final and result.is_error
-    assert result.data["error_type"] == "VibeCliError"
-    assert result.data["returncode"] == 3
-    if resume:
-        await _check_terminal([result], 3, "VibeCliError")
+    messages = [m async for m in runtime.execute_task("x" * 524288, resume_handle=handle)]
+    (result,) = [m for m in messages if m.is_final]
+    assert result.data["returncode"] == code
+    assert result.is_error == bool(error)
+    assert result.data.get("error_type") == error
+    if answer:
+        assert result.content == "answer"
+    elif resume:
+        await _check_terminal(messages, code, error)
         assert handle.runtime_event_type == "run.completed"
     else:
         assert result.resume_handle is None
+
+
+@pytest.mark.parametrize("persist", [False, True], ids=["live", "restored"])
+async def test_vibe_resume_after_confirmed_idle_timeout(tmp_path, monkeypatch, persist, worker_cli):
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path, stdout_idle_timeout_seconds=0.25)
+
+    # The fixture never forks. Verify its actual exit without a host process scan.
+    async def stop_worker(process):
+        process.terminate()
+        return await process.wait() == -signal.SIGTERM
+
+    monkeypatch.setattr(runtime, "_terminate_process", stop_worker)
+    tool, _, timeout = [m async for m in runtime.execute_task("stall")]
+    assert timeout.is_final and timeout.is_error
+    assert timeout.data["error_type"] == "TimeoutError"
+    assert "idle" in timeout.content
+    assert timeout.data["termination_confirmed"] is True
+    old = timeout.resume_handle
+    assert old.can_resume and old.native_session_id == "demo"
+    assert old.runtime_event_type == "session.terminated"
+    observed = await tool.resume_handle.observe()
+    assert observed["lifecycle_state"] == "terminated"
+    assert observed["terminated"] is True and observed["returncode"] < 0
+
+    handle = RuntimeHandle.from_dict(old.to_session_state_dict()) if persist else old
+    assert handle is not None
+    assistant, result = [m async for m in runtime.execute_task("follow-up", resume_handle=handle)]
+    assert result.is_final and not result.is_error and result.data["returncode"] == 0
+    assert result.content == "answer" and result.data["session_id"] == "demo"
+    assert old.lifecycle_state == "terminated"
+    assert await old.observe() == observed
+    projected = project_runtime_message(result)
+    assert projected.runtime_signal == "session_completed"
+    assert result.resume_handle.runtime_event_type == "run.completed"
+    assert projected.runtime_metadata["runtime_event_type"] == "run.completed"
+    assert assistant.resume_handle.lifecycle_state == "running"
+    assert project_runtime_message(assistant).runtime_signal is None
+    assert (await assistant.resume_handle.observe())["lifecycle_state"] == "completed"
+
+
+async def test_terminate_after_exit_with_pending_tool_output(worker, monkeypatch):
+    launch = asyncio.create_subprocess_exec
+    child = None
+
+    async def capture(*args, **kwargs):
+        nonlocal child
+        child = await launch(*args, **kwargs)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    stream = worker([EFFECT], 0)
+    tool = await anext(stream)
+    assert await asyncio.wait_for(child.wait(), timeout=5) == 0
+    assert await tool.resume_handle.terminate() is False
+    output, result = [m async for m in stream]
+    assert result.is_error and result.data["error_type"] == "MissingAssistantResponse"
+    assert result.resume_handle.runtime_event_type == "run.failed"
+    assert project_runtime_message(output).message_type == "tool_result"

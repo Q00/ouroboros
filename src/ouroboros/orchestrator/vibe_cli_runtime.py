@@ -194,7 +194,11 @@ class VibeCliRuntime(CodexCliRuntime):
                     handle = replace(
                         handle, metadata={**handle.metadata, _EXECUTABLE_KEY: fingerprint}
                     )
-            if handle is not None and handle.runtime_event_type in {"run.completed", "run.failed"}:
+            if handle is not None and handle.runtime_event_type in {
+                "run.completed",
+                "run.failed",
+                "session.terminated",
+            }:
                 handle = self._neutralize_terminal_handle_event_type(handle, "run.started")
 
         return super()._bind_runtime_handle_controls(
