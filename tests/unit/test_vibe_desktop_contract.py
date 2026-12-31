@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 import yaml
 
@@ -222,7 +223,11 @@ def test_desktop_retry_from_another_project(seed_data, monkeypatch, layout):
     seed_data["metadata"]["project_dir"] = str(other)
     first = _handoff(seed_data, seed)
     assert first.exit_code != 0 and "Execute this Ouroboros Seed" not in first.stdout
-    assert "--project-dir" not in first.output and "Vibe Desktop" in first.output
+    # Rich can wrap the label mid-phrase in a long workspace path.
+    visible = Text.from_ansi(first.output).plain.replace("│", " ")
+    assert "--project-dir" not in first.output
+    assert "--project-dir" not in "".join(visible.split())
+    assert "Vibe Desktop" in " ".join(visible.split())
     monkeypatch.chdir(other)
     retry = CliRunner().invoke(app, ["run", "vibe-desktop", str(seed)])
     assert retry.exit_code == 0, retry.output

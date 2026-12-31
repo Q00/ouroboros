@@ -3,7 +3,10 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+import os
+from pathlib import Path
 import re
+import shutil
 from typing import Any
 
 from ouroboros.core.security import MAX_LLM_RESPONSE_LENGTH
@@ -76,6 +79,19 @@ class VibeCliRuntime(CodexCliRuntime):
         from ouroboros.config import get_vibe_cli_path
 
         return get_vibe_cli_path()
+
+    def _resolve_cli_path(self, cli_path: str | Path | None) -> str:
+        """Keep the launch symlink visible to both the worker and executable checks."""
+        if cli_path is None:
+            cli_path = self._get_configured_cli_path() or self._default_cli_name
+        candidate = os.path.expanduser(str(cli_path))
+        # Check before Path strips the leading "./" from an explicit local path.
+        if not os.path.dirname(candidate):
+            found = shutil.which(candidate)
+            if found is None:
+                return candidate
+            candidate = found
+        return str(Path(candidate).absolute())
 
     def _extract_recoverable_dispatch_error(
         self, dispatched_messages: tuple[AgentMessage, ...] | None
@@ -200,8 +216,42 @@ class VibeCliRuntime(CodexCliRuntime):
         messages = await super()._maybe_dispatch_skill_intercept(prompt, current_handle)
         if not messages or not messages[-1].is_final:
             return messages
+        final = messages[-1]
+        if (
+            self._llm_backend == "deferred"
+            and messages[0].tool_name == "ouroboros_interview"
+            and self._is_unscored_close(final)
+        ):
+            final = replace(
+                final,
+                content=(
+                    "Ambiguity scoring requires a separate completion provider. "
+                    "Set llm.backend and retry closing this interview.\n\n"
+                    f"{final.content}"
+                ),
+                data={**final.data, "subtype": "error", "recoverable": True},
+            )
+            messages = (*messages[:-1], final)
         # Dispatch settled this turn locally. Only fallthrough starts a worker.
         return tuple(self._local_message(m) for m in messages)
+
+    @staticmethod
+    def _is_unscored_close(result: AgentMessage) -> bool:
+        # Both dispatchers expose authoring metadata at the top level. Only an
+        # explicit null score at the completion gate signals a failed rescore.
+        match result.data:
+            case {
+                "subtype": "success",
+                "seed_ready": False,
+                "ambiguity_score": None,
+                "interview_reasoning": {
+                    "phase": "completion_gate",
+                    "answered_rounds": int(answered),
+                },
+            }:
+                # An unanswered opening may still require an initial context summary.
+                return answered > 0
+        return False
 
     def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:
         return self._local_message(message)
