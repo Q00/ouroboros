@@ -59,8 +59,11 @@ async def _observe(
 
     assert spec.verify_command is not None
 
-    def digest() -> str | None:
-        return ParallelACExecutor._workspace_content_digest(root, expected_artifacts=artifacts)
+    def digest() -> tuple[str, tuple[str, ...]] | None:
+        # A path that leads nowhere cannot be compared; a command can make one.
+        usable = tuple(path for path in artifacts if _resolves(root, path))
+        content = ParallelACExecutor._workspace_content_digest(root, expected_artifacts=usable)
+        return None if content is None else (content, usable)
 
     before = digest()
     bound = bind_verify_command_cwd(root, spec)
@@ -150,13 +153,7 @@ async def seed_command_evidence(
     route = resolve_verify_shell()
     root = str(working_dir)
     hidden = (*hidden, *hidden_seed_values(declared))
-    # A path that leads nowhere is a missing artifact. It cannot be compared, and
-    # must not keep the commands of other criteria from being judged.
-    artifacts = tuple(
-        path
-        for path in dict.fromkeys(path for spec in declared for path in spec.expected_artifacts)
-        if _resolves(root, path)
-    )
+    artifacts = tuple(dict.fromkeys(path for spec in declared for path in spec.expected_artifacts))
     # What each run showed, with the artifacts absent when it ended: a command that
     # runs later can add or remove files, which says nothing about this one.
     observed: dict[

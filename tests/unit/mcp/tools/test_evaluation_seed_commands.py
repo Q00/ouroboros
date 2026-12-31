@@ -201,6 +201,23 @@ async def test_a_link_to_itself_affects_only_its_own_criterion(tmp_path: Path) -
     assert absent.executed and not absent.passed
 
 
+@pytest.mark.parametrize("ending", ["", "; exit 127"])
+async def test_a_command_that_makes_a_link_to_itself_affects_only_its_criterion(
+    tmp_path: Path, ending: str
+) -> None:
+    (made,), (good,), (later,) = await seed_command_evidence(
+        (
+            _spec(f"ln -s loop loop{ending}", expected_artifacts=("loop",)),
+            _spec("echo ok"),
+            _spec("true", verify_cwd="loop"),
+        ),
+        tmp_path,
+    )
+
+    assert not made.executed and not later.executed
+    assert good.executed and good.passed
+
+
 async def test_turning_verify_commands_off_runs_nothing(tmp_path: Path) -> None:
     config = AsyncMock()
     config.execution.run_verify_commands = False
