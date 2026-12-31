@@ -89,7 +89,7 @@ class GlossaryManifest(_StrictFrozenModel):
         unknown = keys - _APPROVED_MANIFEST_KEYS
         reserved = {key for key in keys if _RESERVED_KEY_PATTERN.search(str(key))}
         if unknown or reserved:
-            bad = sorted(unknown | reserved)
+            bad = sorted(str(key) for key in unknown | reserved)
             raise ValueError(f"manifest contains unapproved keys: {', '.join(bad)}")
         return data
 
@@ -134,7 +134,7 @@ class GlossaryManifest(_StrictFrozenModel):
 def _parse_manifest_text(text: str, *, source: str) -> GlossaryManifest:
     try:
         raw = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         raise ManifestError(f"{source} is not valid YAML: {exc}") from exc
     if not isinstance(raw, dict):
         raise ManifestError(f"{source} must be a YAML mapping")
@@ -153,6 +153,8 @@ def load_manifest_resource(package: str, resource_name: str) -> GlossaryManifest
         resource = resources.files(package).joinpath(resource_name)
         with resource.open("r", encoding="utf-8") as handle:
             text = handle.read()
+    except UnicodeDecodeError as exc:
+        raise ManifestError(f"{package}:{resource_name} is not valid UTF-8: {exc}") from exc
     except (FileNotFoundError, ModuleNotFoundError, OSError) as exc:
         raise ManifestError(f"manifest resource not found: {package}:{resource_name}") from exc
     return _parse_manifest_text(text, source=f"{package}:{resource_name}")

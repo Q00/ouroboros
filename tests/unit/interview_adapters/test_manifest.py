@@ -114,3 +114,26 @@ def test_loader_uses_packaged_resources_not_source_tree_paths(
 def test_duplicate_pack_names_fail_deterministically() -> None:
     with pytest.raises(ManifestError, match="duplicate glossary pack name"):
         BuiltinGlossaryRegistry.load(names=("ui_ux_basics", "ui_ux_basics"))
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        pytest.param(b"0:", "unapproved keys: 0", id="numeric-key"),
+        pytest.param(b"0:\nother:", "unapproved keys: 0, other", id="mixed-keys"),
+        pytest.param(b"domain: 2026-02-29", "not valid YAML", id="invalid-date"),
+        pytest.param(b"\xff", "not valid UTF-8", id="invalid-utf8"),
+    ],
+)
+def test_loader_reports_invalid_resources_as_manifest_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, reason: str
+) -> None:
+    package = tmp_path / "glossary_test_resources"
+    package.mkdir()
+    (package / "pack.yaml").write_bytes(content)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    with pytest.raises(ManifestError, match=reason) as error:
+        load_manifest_resource(package.name, "pack.yaml")
+
+    assert "glossary_test_resources:pack.yaml" in str(error.value)
