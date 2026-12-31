@@ -416,6 +416,40 @@ async def test_high_stakes_short_ac_raises_to_high_effort() -> None:
     assert runtime.received_effort == "high"
 
 
+@pytest.mark.parametrize(
+    ("high_axis", "missing_axis"), [("difficulty", "stakes"), ("stakes", "difficulty")]
+)
+@pytest.mark.asyncio
+async def test_partial_high_investment_records_reason_for_effort_floor(
+    high_axis: str, missing_axis: str
+) -> None:
+    from ouroboros.core.seed import AcceptanceCriterionSpec
+
+    criterion = AcceptanceCriterionSpec.model_validate(
+        {"description": "Implement a thing", "investment": {high_axis: "high"}}
+    )
+    store, events = _capturing_event_store()
+    runtime = _EnforcedRuntime()
+    executor = ParallelACExecutor(
+        adapter=runtime,
+        event_store=store,
+        console=MagicMock(),
+        enable_decomposition=False,
+        reasoning_effort="low",
+    )
+
+    await _run_one_ac(executor, is_sub_ac=False, investment_spec=criterion.investment)
+
+    assessed = _investment_events(events)[0].data
+    routed = _effort_events(events)[0].data
+    assert routed["effort_level"] == runtime.received_effort == "high"
+    assert assessed["missing_signals"] == [missing_axis]
+    assert routed["investment_assessment"]["rationale"] == assessed["rationale"]
+    assert f"high {high_axis} requires at least high effort" in assessed["rationale"]
+    assert f"missing {missing_axis}" in assessed["rationale"]
+    assert "base effort preserved" not in assessed["rationale"]
+
+
 @pytest.mark.asyncio
 async def test_advised_runtime_records_advised_and_does_not_pass_kwarg() -> None:
     store, events = _capturing_event_store()

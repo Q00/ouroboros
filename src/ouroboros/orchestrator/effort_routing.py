@@ -167,15 +167,17 @@ def assess_investment(spec: InvestmentSpec | None) -> InvestmentAssessment:
         and spec.confidence == "high"
     )
 
-    if missing_signals:
-        rationale = f"missing {' and '.join(missing_signals)}; base effort preserved"
-    elif minimum_effort is not None:
+    if minimum_effort is not None:
         high_axes = " and ".join(
             axis
             for axis, value in (("difficulty", difficulty), ("stakes", stakes))
             if value == "high"
         )
         rationale = f"high {high_axes} requires at least high effort"
+        if missing_signals:
+            rationale += f"; missing {' and '.join(missing_signals)}"
+    elif missing_signals:
+        rationale = f"missing {' and '.join(missing_signals)}; base effort preserved"
     elif can_cheapen:
         rationale = (
             f"low difficulty and stakes with {spec.provenance} high-confidence evidence; "
