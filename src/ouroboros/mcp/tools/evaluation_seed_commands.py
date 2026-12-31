@@ -93,7 +93,8 @@ def _judge(
     if observed.returncode == 0 and unmatched:
         reason = "without the declared output"
     elif observed.returncode == 0 and missing:
-        reason = "because declared artifacts are missing: " + ", ".join(missing)
+        names = readable_tail(", ".join(missing), hidden)
+        reason = "because declared artifacts are missing" + (f": {names}" if names else "")
     return CheckResult(
         check_type=CheckType.SEED_COMMAND,
         passed=passed,

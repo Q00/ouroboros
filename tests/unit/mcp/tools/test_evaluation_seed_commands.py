@@ -122,6 +122,19 @@ async def test_overlapping_hidden_values_leave_no_part_behind(tmp_path: Path) ->
     assert "SECRET" not in repr(checks)
 
 
+async def test_a_missing_artifact_named_like_a_hidden_value_is_not_repeated(
+    tmp_path: Path,
+) -> None:
+    ((check,),) = await seed_command_evidence(
+        (_spec("exit 0", expected_artifacts=("result-547.txt",)),),
+        tmp_path,
+        hidden=("result-547.txt",),
+    )
+
+    assert not check.passed and "artifacts are missing" in check.message
+    assert "547" not in repr(check)
+
+
 async def test_values_of_criteria_not_evaluated_here_stay_hidden(tmp_path: Path) -> None:
     ((check,),) = await seed_command_evidence(
         (_spec("echo SECRET-42"),), tmp_path, hidden=("SECRET-42",)
@@ -205,3 +218,54 @@ async def test_a_project_without_tests_is_judged_by_its_seed_commands(tmp_path: 
     meta = outcome.unwrap().meta
     assert [item["passed"] for item in meta["checklist"]] == [True, False]
     assert meta["acceptance_state"] == "rejected"
+
+
+@pytest.mark.parametrize(
+    ("selected", "siblings"),
+    [
+        (["greets"], [("waves", "never shouts")]),
+        (["greets", "never shouts"], [("waves", "never shouts"), ("greets", "waves")]),
+        (["greets", "added by hand"], [("waves", "never shouts"), ("greets",)]),
+    ],
+)
+async def test_a_judge_sees_the_whole_seed_when_only_part_of_it_is_evaluated(
+    tmp_path: Path, selected: list[str], siblings: list[tuple[str, ...]]
+) -> None:
+    seed = {
+        "goal": "A greeting",
+        "constraints": [],
+        "acceptance_criteria": ["greets", "waves", "never shouts"],
+        "ontology_schema": {"name": "Greeting", "description": "A greeting", "fields": []},
+        "metadata": {"seed_id": "seed-greeting", "ambiguity_score": 0.1},
+    }
+    seen: dict[str, tuple[str, ...]] = {}
+
+    review = SemanticResult(
+        score=0.95,
+        ac_compliance=True,
+        goal_alignment=0.9,
+        drift_score=0.1,
+        uncertainty=0.1,
+        reasoning="ok",
+    )
+
+    async def evaluate(_self: object, context: EvaluationContext, *_: object) -> Result:
+        seen[context.current_ac] = context.other_criteria
+        return Result.ok((review, []))
+
+    with (
+        patch("ouroboros.evaluation.ensure_mechanical_toml", AsyncMock()),
+        patch("ouroboros.evaluation.pipeline.SemanticEvaluator.evaluate", evaluate),
+        patch("ouroboros.evaluation.pipeline.author_check", AsyncMock(return_value=None)),
+    ):
+        await EvaluateHandler(event_store=AsyncMock()).handle(
+            {
+                "session_id": "run-1",
+                "artifact": "done",
+                "seed_content": yaml.safe_dump(seed),
+                "acceptance_criteria": selected,
+                "working_dir": str(tmp_path),
+            }
+        )
+
+    assert [seen[text] for text in selected] == siblings

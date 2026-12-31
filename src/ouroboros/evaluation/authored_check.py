@@ -106,6 +106,8 @@ async def _run(script: str, shell: str, root: Path | None) -> _Run:
     if refused is not None:
         return _Run(None, "", refused)
     output = (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace").strip()
+    if done.output_overflow:
+        return _Run(None, f"{output}\nThe script was stopped: it printed too much.")
     if done.timed_out:
         return _Run(None, f"{output}\nThe script did not finish in {_TIMEOUT_SECONDS} seconds.")
     return _Run(done.return_code, output)

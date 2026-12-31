@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ouroboros.boundary.admission import _Completed
 from ouroboros.core.errors import ProviderError
 from ouroboros.core.types import Result
 from ouroboros.evaluation import EvaluationPipeline, PipelineConfig, SemanticConfig
@@ -23,11 +25,14 @@ from ouroboros.evaluation.models import (
     SemanticResult,
 )
 from ouroboros.evaluation.semantic import build_evaluation_prompt
+from ouroboros.orchestrator.verify_shell import resolve_verify_shell
 from ouroboros.runtime.exec_sandbox import sandbox_unavailable_reason
 
 needs_sandbox = pytest.mark.skipif(
     sandbox_unavailable_reason() is not None, reason="checks run only inside the sandbox"
 )
+
+needs_shell = pytest.mark.skipif(resolve_verify_shell() is None, reason="needs a POSIX shell")
 
 CONTEXT = EvaluationContext(
     execution_id="e",
@@ -117,13 +122,30 @@ async def test_only_the_same_script_failing_again_confirms_a_defect(project: Pat
     check = await _check(_Author("grep bye *.txt", "!"), project)
     assert check is not None and check.executed and not check.passed
 
-    # A result that changes between runs decides nothing.
+
+@needs_shell
+async def test_a_result_that_changes_between_runs_decides_nothing(project: Path) -> None:
     runs = AsyncMock(side_effect=[_Run(1, "no"), _Run(0, "yes"), _Run(1, "no"), _Run(1, "no")])
     with patch("ouroboros.evaluation.authored_check._run", runs):
         assert await _check(_Author("flaky", "!", "flaky"), project) is None
 
 
-@needs_sandbox
+@needs_shell
+@pytest.mark.parametrize("cut_short", ["timed_out", "output_overflow"])
+async def test_a_run_that_was_stopped_is_neither_a_control_nor_a_failure(
+    project: Path, cut_short: str
+) -> None:
+    def done(code: int, **flags: bool) -> _Completed:
+        return replace(_Completed(code, b"", b"", False, None, 0.0), **flags)
+
+    stopped = done(-9, **{cut_short: True})
+    for runs, script in (([done(0), stopped], "wait"), ([stopped], "!wait")):
+        run = AsyncMock(side_effect=runs * MAX_ATTEMPTS)
+        with patch("ouroboros.boundary.admission._run_argv", run):
+            assert await _check(_Author("wait", script), project) is None
+
+
+@needs_shell
 async def test_a_control_that_never_finishes_proves_nothing(project: Path) -> None:
     runs = AsyncMock(side_effect=[_Run(0, ""), _Run(None, "timeout")] * MAX_ATTEMPTS)
     with patch("ouroboros.evaluation.authored_check._run", runs):
@@ -200,8 +222,6 @@ async def test_executed_evidence_needs_no_written_check(project: Path) -> None:
     pipeline = EvaluationPipeline(
         author, PipelineConfig(semantic=SemanticConfig(model="judge"), project_dir=project)
     )
-    from dataclasses import replace
-
     known = CheckResult(CheckType.SEED_COMMAND, True, "ok", executed=True)
     with patch(
         "ouroboros.evaluation.pipeline.SemanticEvaluator.evaluate",

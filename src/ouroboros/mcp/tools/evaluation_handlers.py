@@ -180,6 +180,18 @@ def _contracts_for_criteria(
     return tuple(by_text.get(text) for text in criteria)
 
 
+def _siblings_of_criteria(
+    criteria: tuple[str, ...], seed: Seed | None
+) -> tuple[tuple[str, ...], ...]:
+    """The product's other criteria for each one, evaluated in this call or not."""
+    declared = tuple(ac_text(ac).strip() for ac in seed.acceptance_criteria) if seed else ()
+    siblings = []
+    for index, text in enumerate(criteria):
+        known, at = (declared, declared.index(text)) if text in declared else (criteria, index)
+        siblings.append((*known[:at], *known[at + 1 :]))
+    return tuple(siblings)
+
+
 async def _default_brownfield_project_dir() -> Path | None:
     """Return the registered default brownfield project directory, if any."""
     from ouroboros.persistence.brownfield import BrownfieldStore
@@ -784,6 +796,7 @@ class EvaluateHandler:
             )
 
             contracts = _contracts_for_criteria(acceptance_criteria, seed)
+            siblings = _siblings_of_criteria(acceptance_criteria, seed)
 
             # Evaluation reads multiple spec files (one Read call per AC).
             # Use a dedicated adapter with a higher turn budget — the shared
@@ -897,6 +910,7 @@ class EvaluateHandler:
                     emit_terminal_telemetry=emit_terminal_telemetry,
                     recorded_checks=recorded_checks,
                     hidden_values=hidden,
+                    other_criteria=siblings,
                     shares_stage1=mechanical_config.has_commands,
                 )
 
@@ -914,6 +928,7 @@ class EvaluateHandler:
                 executor_backend=executor_backend,
                 recorded_checks=recorded_checks[0] if acceptance_criteria else (),
                 hidden_values=hidden,
+                other_criteria=siblings[0] if siblings else (),
             )
             result = await pipeline.evaluate(context)
 
@@ -1066,6 +1081,7 @@ class EvaluateHandler:
         recorded_checks: tuple[tuple[CheckResult, ...], ...] = (),
         shares_stage1: bool = True,
         hidden_values: tuple[str, ...] = (),
+        other_criteria: tuple[tuple[str, ...], ...] = (),
     ) -> Result[MCPToolResult, MCPServerError]:
         """Evaluate each AC individually and return an aggregated checklist (#366).
 
@@ -1092,6 +1108,7 @@ class EvaluateHandler:
         contracts = contracts or (None,) * len(acceptance_criteria)
         # Each criterion's own recorded evidence, by position.
         recorded = recorded_checks or tuple(() for _ in acceptance_criteria)
+        siblings = other_criteria or _siblings_of_criteria(acceptance_criteria, None)
 
         log.info(
             "mcp.tool.evaluate.multi_ac_started",
@@ -1117,7 +1134,7 @@ class EvaluateHandler:
                 executor_backend=executor_backend,
                 recorded_checks=recorded[index],
                 hidden_values=hidden_values,
-                other_criteria=(*acceptance_criteria[:index], *acceptance_criteria[index + 1 :]),
+                other_criteria=siblings[index],
             )
             return await pipeline.evaluate(  # type: ignore[attr-defined]
                 context,
@@ -1146,7 +1163,7 @@ class EvaluateHandler:
             executor_backend=executor_backend,
             recorded_checks=recorded[0],
             hidden_values=hidden_values,
-            other_criteria=acceptance_criteria[1:],
+            other_criteria=siblings[0],
         )
         # With no project command there is nothing to run once and share, so
         # the first criterion does not have to finish before the others start.
