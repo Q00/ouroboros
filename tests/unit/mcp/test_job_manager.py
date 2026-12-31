@@ -175,6 +175,13 @@ class TestJobManager:
                     await manager.cancel_job(started.job_id)
                 snapshot = await _wait_for_job_status(manager, started.job_id, JobStatus.CANCELLED)
                 await manager.cancel_job(started.job_id)
+                # The cancelled row can be visible before its writer emits telemetry.
+                # Wait for the job first, since it can start a backstop as it exits.
+                async with asyncio.timeout(5):
+                    for tasks in (manager._tasks, manager._backstops):
+                        writer = tasks.get(started.job_id)
+                        if writer is not None:
+                            await asyncio.wait({writer})
             events = await original_query(aggregate_id=started.job_id)
             terminals = [event for event in events if event.type == "mcp.job.cancelled"]
             assert len(terminals) == 1
