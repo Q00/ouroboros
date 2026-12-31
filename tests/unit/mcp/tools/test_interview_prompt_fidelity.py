@@ -179,6 +179,94 @@ def test_long_observation_alone_cannot_displace_the_original_brief() -> None:
     assert "[truncated]" in history and history.endswith(" Publish.")
 
 
+@pytest.mark.parametrize("size", [120, 300])
+@pytest.mark.parametrize("position", ["before", "between", "after"])
+def test_resume_preserves_fitting_corrections_across_unrelated_decisions(
+    size: int, position: str
+) -> None:
+    state = InterviewState(interview_id="iv", initial_context="Publish the report.")
+
+    def observe() -> None:
+        declare_provenance(
+            state.record_answer("Prior practice?", "x" * size + " Publish."),
+            {"answer_provenance": "assumption"},
+        )
+
+    if position == "before":
+        observe()
+    correction = state.record_answer("May we publish?", "Correction: internal draft only.")
+    declare_provenance(correction, {"answer_provenance": "requester"})
+    if position == "between":
+        observe()
+    document = state.record_answer("Format?", "PDF.")
+    if position == "after":
+        observe()
+    state.record_answer("Language?", "English.")
+
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q4:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    assert history.startswith("Publish the report.")
+    q, f = correction.round_number, document.round_number
+    first = f"**Q{q}:** May we publish?\n**A{q}:** [requester] Correction: internal draft only."
+    second = f"**Q{f}:** Format?\n**A{f}:** PDF."
+    assert history.index(first) < history.index(second)
+    assert "**Q4:** Language?\n**A4:** English." in prompt
+
+
+def test_resume_skips_oversized_intervening_pair_without_losing_fitting_decisions() -> None:
+    state = InterviewState(interview_id="iv")
+    state.record_answer("Audience?", "Staff only.")
+    state.record_answer("Background?", "x" * 300)
+    state.record_answer("When?", "Friday.")
+    state.record_answer("Format?", "PDF.")
+    state.record_answer("Language?", "English.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q5:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    first = history.index("**Q1:** Audience?\n**A1:** Staff only.")
+    third = history.index("**Q3:** When?\n**A3:** Friday.")
+    fourth = history.index("**Q4:** Format?\n**A4:** PDF.")
+    assert first < third < fourth
+
+
+def test_resume_keeps_a_short_correction_even_if_its_question_is_oversized() -> None:
+    state = InterviewState(interview_id="iv", initial_context="Publish the report.")
+    correction = state.record_answer("Publication options? " * 20, "Internal draft only.")
+    declare_provenance(correction, {"answer_provenance": "requester"})
+    state.record_answer("Format?", "PDF.")
+    state.record_answer("Language?", "English.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    assert "**A1:** [requester] Internal draft only.\n**Q2:** Format?\n**A2:** PDF." in prompt
+
+
+@pytest.mark.parametrize("marker", ["[from-research]", "  [FROM-CODE][auto-confirmed]"])
+@pytest.mark.parametrize("available", [40, 83])
+def test_resume_never_splits_adopted_fact_markers(marker: str, available: int) -> None:
+    state = InterviewState(interview_id="iv")
+    question = "Q" * (200 - available - 1 - len("**Q1:** \n**A1:** No."))
+    state.record_answer(question, "No.")
+    state.record_answer("Prior practice?", marker + " " + "x" * 300 + " Publish.")
+    state.record_answer("Format?", "PDF.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q3:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    pair = f"**Q1:** {question}\n**A1:** No."
+    if available == 40:
+        assert history == pair
+    else:
+        assert history.startswith(f"{pair}\n**A2:** {marker} x")
+        assert history.endswith(" Publish.")
+
+
 def test_resume_tiny_remaining_budget_does_not_displace_source_or_answer() -> None:
     state = InterviewState(interview_id="iv", initial_context="Original brief. " * 20)
     answer = "Candidate. " * 15 + "Unconfirmed."

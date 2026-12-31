@@ -1,5 +1,6 @@
 """Interview transcript formatting and response-size accounting."""
 
+import re
 from typing import Any
 
 from ouroboros.bigbang.ambiguity import AmbiguityScore
@@ -43,13 +44,21 @@ def _history_answer(turn: InterviewRound, budget: int | None = None) -> str:
     label = f"[{turn.provenance}] " if turn.provenance in DECLARED_PROVENANCES else ""
     prefix = f"**A{turn.round_number}:** {label}"
     answer = turn.user_response or ""
-    if budget is not None:
+    if budget is not None and len(prefix) + len(answer) > budget:
+        if turn.provenance == "observation":
+            # Adopted facts carry their source in the answer, sometimes with
+            # a second marker such as [auto-confirmed]. Keep both intact.
+            markers = re.match(r"\s*(?:\[[^\]\n]+\])+\s*", answer)
+            if not markers:
+                return ""
+            prefix += markers.group()
+            answer = answer[markers.end() :]
         answer = _keep_ends(answer, budget - len(prefix))
     return prefix + answer if answer else ""
 
 
 def _prior_history(state: InterviewState, budget: int) -> str:
-    """Reserve the latest decision as a unit before fitting observations around it."""
+    """Fit decisions first, then render the selected rounds in conversation order."""
     answered = [r for r in state.rounds[:-1] if r.user_response]
     brief = state.initial_context or ""
     if not answered:
@@ -57,47 +66,58 @@ def _prior_history(state: InterviewState, budget: int) -> str:
 
     questions = [f"**Q{r.round_number}:** {r.question}\n" for r in answered]
     replies = [_history_answer(r) for r in answered]
-    recent = len(answered) - 1
-    decision = next(
-        (i for i in range(recent, -1, -1) if answered[i].provenance in {"user", "requester"}),
-        None,
-    )
-    # A later assumption must never turn a fitting decision into an orphaned "No".
-    if decision is not None:
-        pair = questions[decision] + replies[decision]
-        if len(pair) <= budget:
-            replies[decision] = pair
-            questions[decision] = ""
-        elif len(replies[decision]) > budget:
-            return _history_answer(answered[decision], budget)
+    selected = [""] * len(answered)
+    oversized: list[int] = []
+    observations: list[int] = []
+    # Charge each included block one newline. The last block needs none.
+    space = budget + 1
+    for i in reversed(range(len(answered))):
+        turn = answered[i]
+        if turn.provenance not in {"user", "requester"}:
+            observations.append(i)
+            continue
+        pair = questions[i] + replies[i]
+        if len(pair) >= space:
+            if space != budget + 1:
+                # Try its answer only after checking for earlier fitting pairs.
+                oversized.append(i)
+                continue
+            # Even the newest decision alone is oversized. Retain its answer.
+            pair = _history_answer(turn, budget)
+        selected[i] = pair
+        space -= len(pair) + 1
 
-    # Keep the brief with the decision when they fit. An observation can use
-    # the remaining characters, but its source marker must travel with it.
-    chosen = replies[decision] if decision is not None else ""
-    free = budget - len(chosen) - (1 if chosen else 0)
-    brief_size = len(brief) + 1 if brief and len(brief) <= free else 0
-    compact = "\n".join(replies)
-    if len(compact) + brief_size <= budget:
-        reserved = brief_size or min(len(brief), budget // 2)
-        remaining = budget - len(compact) - reserved
-        for i in range(recent, -1, -1):
-            if len(questions[i]) <= remaining:
-                replies[i] = questions[i] + replies[i]
-                remaining -= len(questions[i])
-        compact = "\n".join(replies)
-    elif decision == recent:
-        compact = chosen
-    else:
-        # Only the latest observation competes with the decision on overflow.
-        opening = brief if brief_size else _keep_ends(brief, free // 2)
-        available = free - len(opening) - (1 if opening else 0)
-        observation = questions[recent] + replies[recent]
-        if len(observation) > available:
-            observation = _history_answer(answered[recent], available)
-        compact = "\n".join(filter(None, (chosen, observation)))
+    # An oversized question can still have a short, explicit correction.
+    for i in oversized:
+        if len(replies[i]) < space:
+            selected[i] = replies[i]
+            space -= len(replies[i]) + 1
 
-    opening = _keep_ends(brief, budget - len(compact) - 1)
-    return opening + "\n" + compact if opening else compact
+    # Reserve a fitting brief. For a long brief, keep both ends alongside
+    # complete observation answers, sharing the space if both are oversized.
+    opening = brief
+    if len(brief) >= space:
+        cost = sum(len(replies[i]) + 1 for i in observations)
+        opening = _keep_ends(brief, (space - cost - 1) if cost <= space else (space - 1) // 2)
+    if opening:
+        space -= len(opening) + 1
+
+    # Keep observation sources and answers together before adding their questions.
+    for i in observations:
+        if len(replies[i]) < space:
+            selected[i] = replies[i]
+            space -= len(replies[i]) + 1
+    for i in observations:
+        if selected[i] and len(questions[i]) <= space:
+            selected[i] = questions[i] + selected[i]
+            space -= len(questions[i])
+    for i in observations:
+        if not selected[i]:
+            selected[i] = _history_answer(answered[i], space - 1)
+            if selected[i]:
+                break
+
+    return "\n".join(filter(None, [opening, *selected]))
 
 
 def _latest_prompt_answer(state: InterviewState | None, answer: str | None) -> str | None:
