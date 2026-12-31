@@ -665,21 +665,29 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
         return bool(value and value.strip())
 
     @staticmethod
-    def _path_exists(value: str | None, child: str | None = None) -> bool:
-        """Return whether an env-backed path exists without raising."""
-        if not value:
+    def _path_exists(base: Path | None, child: str) -> bool:
+        """Keep an inaccessible path from masking the original CLI failure."""
+        try:
+            return base is not None and (base / child).exists()
+        except OSError:
             return False
-        path = Path(value).expanduser()
-        if child:
-            path = path / child
-        return path.exists()
 
     @classmethod
     def _codex_auth_context(cls) -> dict[str, object]:
         """Return non-secret Codex auth-plane diagnostics for nested CLI failures."""
         codex_home = os.environ.get("CODEX_HOME")
         home = os.environ.get("HOME")
-        auth_base = codex_home or (str(Path(home).expanduser() / ".codex") if home else None)
+        auth_base: Path | None = None
+        with contextlib.suppress(OSError, RuntimeError):
+            if codex_home:
+                auth_base = Path(codex_home).expanduser()
+            elif home:
+                auth_base = Path(home).expanduser() / ".codex"
+            elif os.name == "nt":
+                # An empty USERPROFILE can resolve to the working directory.
+                default_home = resolve_codex_home()
+                if default_home.is_absolute():
+                    auth_base = default_home
         return {
             "codex_home": codex_home or "",
             "home": home or "",
