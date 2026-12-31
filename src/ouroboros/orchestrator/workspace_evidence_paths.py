@@ -75,12 +75,16 @@ def tracked_evidence_paths(
 ) -> tuple[frozenset[Path], frozenset[Path]] | None:
     """Return the tracked paths at or under ``evidence``, and all their ancestors.
 
-    Only these can equal, contain, or lie inside a path under ``evidence``:
-    related paths share their first component.
+    Only these, and the root itself, can equal, contain, or lie inside a path
+    under ``evidence``: other related paths share their first component. Windows
+    paths compare without case, so the filter keeps every spelling and leaves
+    the exact comparison to the path lookups.
     """
     if tracked_paths is None:
         return None
-    tracked = frozenset(path for path in tracked_paths if path.parts[:1] == ("evidence",))
+    tracked = frozenset(
+        path for path in tracked_paths if not path.parts or path.parts[0].lower() == "evidence"
+    )
     return tracked, frozenset(parent for path in tracked for parent in path.parents)
 
 

@@ -6,7 +6,7 @@ random inputs built from the fragments that take part in the rules.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import random
 import re
 import time
@@ -22,7 +22,7 @@ from ouroboros.orchestrator.workspace_evidence_paths import (
 
 _FRAGMENTS = (
     *("\\x1b", "\\n", "\\u0041", "&amp;", "&#65;", "&#x41", "%41", "%C3%A9", "\\303\\251"),
-    *("\x1b[31m", "\x1b]0;t\x07", "\x1bP", "\x1b\\", "\x90", "\x9c", "\u200b", "\u0301"),
+    *("\x1b[31m", "\x1b]0;t\x07", "\x1bP", "\x1b\\", "\x90", "\x9c", "\u200b", "\u0301", "\u20dd"),
     *("E   ", "> ", "\n", " ", "\t", "a", "B", "ab", "1", "-", "==", "'", '"', "\\", "%", "&"),
     *("é", "ß", "İ", "Ａ", "\ud800", "ς", "Σ", "_", "✓"),
 )
@@ -128,22 +128,25 @@ def test_unterminated_control_sequences_are_scanned_in_linear_time() -> None:
     assert time.perf_counter() - started < 10
 
 
-def _related(relative: Path, tracked: Path) -> bool:
+def _related(relative: PurePath, tracked: PurePath) -> bool:
     return relative == tracked or relative in tracked.parents or tracked in relative.parents
 
 
+@pytest.mark.parametrize("flavour", [PurePosixPath, PureWindowsPath])
 @pytest.mark.parametrize("seed", range(4))
-def test_evidence_lookup_equals_comparison_with_every_tracked_path(seed: int) -> None:
+def test_evidence_lookup_equals_comparison_with_every_tracked_path(
+    seed: int, flavour: type[PurePath]
+) -> None:
     rng = random.Random(seed)
 
-    def path() -> Path:
-        first = rng.choice(("evidence", "evidence", "src", "evidence2"))
-        return Path(first, *rng.choices(("a", "b", "evidence"), k=rng.randint(0, 3)))
+    def path() -> PurePath:
+        first = rng.choice(("evidence", "evidence", "Evidence", "src", "evidence2", "."))
+        return flavour(first, *rng.choices(("a", "A", "b", "evidence"), k=rng.randint(0, 3)))
 
     seen = set()
     for _ in range(1500):
         tracked = frozenset(path() for _ in range(rng.randint(0, 4)))
-        relative, is_directory = rng.choice((path(), Path())), rng.random() < 0.5
+        relative, is_directory = rng.choice((path(), flavour())), rng.random() < 0.5
         expected = (
             relative.parts[:1] == ("evidence",)
             and (len(relative.parts) > 1 or is_directory)
