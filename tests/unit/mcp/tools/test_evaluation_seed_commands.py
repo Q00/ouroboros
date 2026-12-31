@@ -184,8 +184,11 @@ async def test_a_command_in_between_does_not_change_an_earlier_result(
     assert first.passed is last.passed is present
 
 
-async def test_a_link_to_itself_affects_only_its_own_criterion(tmp_path: Path) -> None:
-    (tmp_path / "loop").symlink_to("loop")
+@pytest.mark.parametrize("target", ["loop", "x" * 256])
+async def test_a_link_that_leads_nowhere_affects_only_its_own_criterion(
+    tmp_path: Path, target: str
+) -> None:
+    (tmp_path / "loop").symlink_to(target)
 
     (good,), (nowhere,), (absent,) = await seed_command_evidence(
         (
@@ -201,13 +204,14 @@ async def test_a_link_to_itself_affects_only_its_own_criterion(tmp_path: Path) -
     assert absent.executed and not absent.passed
 
 
+@pytest.mark.parametrize("target", ["loop", "x" * 256])
 @pytest.mark.parametrize("ending", ["", "; exit 127"])
-async def test_a_command_that_makes_a_link_to_itself_affects_only_its_criterion(
-    tmp_path: Path, ending: str
+async def test_a_command_that_makes_a_link_to_nowhere_affects_only_its_criterion(
+    tmp_path: Path, ending: str, target: str
 ) -> None:
     (made,), (good,), (later,) = await seed_command_evidence(
         (
-            _spec(f"ln -s loop loop{ending}", expected_artifacts=("loop",)),
+            _spec(f"ln -s {target} loop{ending}", expected_artifacts=("loop",)),
             _spec("echo ok"),
             _spec("true", verify_cwd="loop"),
         ),

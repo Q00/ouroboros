@@ -23,7 +23,8 @@ from ouroboros.orchestrator.verify_command_runner import VerifyRun, run_with_she
 
 # What a POSIX shell returns when it found no command to run or could not run it.
 _NOT_RUNNABLE = {126, 127}
-# What ``Path.resolve`` raises, for example for a link to itself.
+# What looking up a path raises, for example for a link to itself or to a name that
+# is too long.
 _UNRESOLVABLE = (OSError, RuntimeError, ValueError)
 
 
@@ -39,10 +40,19 @@ def _undecided(reason: str) -> CheckResult:
 
 def _resolves(root: str, path: str) -> bool:
     try:
-        (Path(root) / path).resolve()
+        (Path(root) / path).resolve().exists()
     except _UNRESOLVABLE:
         return False
     return True
+
+
+def _absent(root: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    """The declared artifacts that are missing; a path that leads nowhere is."""
+    from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
+
+    usable = tuple(name for name in names if _resolves(root, name))
+    unusable = tuple(name for name in names if name not in usable)
+    return (*_missing_expected_artifacts(usable, root), *unusable)
 
 
 async def _observe(
@@ -138,7 +148,6 @@ async def seed_command_evidence(
     ``hidden`` adds the values of criteria that are not evaluated here.
     """
     from ouroboros.orchestrator.verify_cwd import bind_verify_command_cwd
-    from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
     from ouroboros.orchestrator.verify_shell import resolve_verify_shell
 
     declared = [spec for spec in contracts if spec is not None and spec.verify_command]
@@ -192,7 +201,7 @@ async def seed_command_evidence(
             observed[key] = (
                 run,
                 {
-                    names: _missing_expected_artifacts(names, root)
+                    names: _absent(root, names)
                     for names in {other.expected_artifacts for other in declared}
                 },
             )
