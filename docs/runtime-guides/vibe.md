@@ -3,15 +3,22 @@
 Use **Desktop** to work on a validated Seed in a local Code conversation.
 Use **CLI** to have the Ouroboros orchestrator run Vibe workers and track
 their results. Both paths need an Ouroboros build containing this integration.
-From this checkout, install with `uv tool install .` or prefix the examples
-with `uv run` while working in the Ouroboros repository.
+
+With uv and Python 3.12 or newer, run `uv tool install .` from this checkout.
+Check `ouroboros run vibe-desktop --help` in the terminal you will use.
+If the command is missing, check PATH for an older installation. In the
+examples, replace `seed.yaml` with your trusted Seed file. For a handoff
+or dry run in this repository, try `tests/fixtures/seeds/legacy-seed-minimal.json`
+instead. It should identify the goal `Build hello CLI` in the handoff.
 
 ## Desktop · local Code session
 
 1. Install [Vibe Desktop](https://docs.mistral.ai/vibe/code/desktop), sign in,
    choose **Code** and start a local session in your repository. Desktop shares
    the core agent engine with CLI. You can use this path without installing Vibe CLI or
-   configuring a separate completion provider.
+   configuring a separate completion provider. No Desktop config file or
+   MCP registration is required. The open folder selects the workspace,
+   and Ouroboros reads the Seed as YAML from the path you supply.
 2. In the selected conversation open **+ → Terminal** as described in
    [Follow and inspect work](https://docs.mistral.ai/vibe/code/desktop/follow-work).
    Check the current folder, especially when using a worktree. From the
@@ -21,7 +28,8 @@ with `uv run` while working in the Ouroboros repository.
    ouroboros run vibe-desktop seed.yaml
    ```
 
-3. Check the printed workspace, Seed ID, goal, constraints and criteria.
+3. Look for `Execute this Ouroboros Seed` followed by JSON. Check the
+   workspace, Seed ID, goal, constraints and criteria.
    Review this text for sensitive data before sharing it. Paste the complete
    output into that conversation, or ask the local agent to run the command
    and carry out the returned task. Review proposed actions and the diff,
@@ -32,7 +40,10 @@ on an invalid Seed or a project target different from the terminal directory.
 Open the correct checkout if that happens. The app performs the work after
 you send the task. This handoff creates no orchestrator job, verification
 verdict or resume checkpoint. It does not configure Work or cloud sessions.
-For automatic orchestration from Desktop, use the CLI path in its terminal.
+
+**Validation limit.** Desktop 1.14.0 launched on macOS. The fixture command
+was checked in a separate local shell. Sending the task and reviewing
+changes in a signed-in Desktop conversation remain unverified.
 
 ## CLI · orchestrated execution
 
@@ -42,19 +53,35 @@ and configure a provider in Vibe. The adapter was exercised with
 stdin prompts, approval policies and session IDs.
 
 ```sh
-uv tool install mistral-vibe
+uv tool install 'mistral-vibe==3.2.10'
 vibe --version
 vibe --help
 vibe
 ```
 
-Finish Vibe setup, try a short prompt, then exit. Configure the runtime
-and validate the Seed before executing it in a trusted checkout.
+Finish Vibe setup, try a short prompt, then exit. Vibe reads
+[TOML configuration](https://docs.mistral.ai/vibe/code/cli/configuration)
+from `~/.vibe/config.toml` by default. Setting `VIBE_HOME` relocates the
+user directory. Check the nearest project `.vibe/config.toml` for overrides.
+
+In a trusted checkout, configure Ouroboros and validate the Seed.
 
 ```sh
 ouroboros setup --runtime vibe --llm-backend deferred --non-interactive
-ouroboros run workflow seed.yaml --dry-run
-ouroboros run workflow seed.yaml --runtime vibe --orchestrator
+ouroboros run workflow seed.yaml --runtime vibe --orchestrator --dry-run
+```
+
+Look for `Configured vibe runtime` and `Dry run mode`. Setup writes the
+following keys in `~/.ouroboros/config.yaml` (shown as a partial example,
+with an illustrative executable path). The preview checks Seed format
+without testing provider access or starting a worker.
+
+```yaml
+orchestrator:
+  runtime_backend: vibe
+  vibe_cli_path: /absolute/path/to/vibe
+llm:
+  backend: deferred
 ```
 
 **Review permissions first.** Runner-driven execution can request
@@ -81,7 +108,18 @@ visible to a local provider even with the disable flag.
   as `codex`. Omit `--llm-backend` in non-interactive setup to keep an
   existing selection. Each provider may incur charges.
 
-## Optional CLI chat tools
+Once ready, start the worker and review the reported task results and
+working tree changes against the Seed criteria.
+
+```sh
+ouroboros run workflow seed.yaml --runtime vibe --orchestrator
+```
+
+**Validation limit.** CLI 3.2.10 ran with a loopback provider for file read,
+streaming and session resume. Hosted inference, interactive chat and a
+complete evaluated workflow remain unverified.
+
+### Optional CLI chat tools
 
 To use Ouroboros tools from interactive Vibe, install the MCP extra
 (`uv tool install --force '.[mcp]'` from this checkout), then register
@@ -91,7 +129,9 @@ the local server with [Vibe MCP](https://docs.mistral.ai/vibe/code/cli/mcp-serve
 vibe mcp add ouroboros --transport stdio --command ouroboros --arg mcp --arg serve
 ```
 
-Start a new CLI session, check `/mcp`, and ask Vibe to use
+Registration writes a `[[mcp_servers]]` entry in the user TOML file with
+`command = "ouroboros"` and `args = ["mcp", "serve"]`. Start a new CLI
+session, check `/mcp` for `ouroboros`, and ask Vibe to use
 `ouroboros_session_status` for an existing session. The server inherits
 your Ouroboros configuration. Use an absolute executable path if PATH
 differs. Remove the registration with `vibe mcp remove ouroboros`.
