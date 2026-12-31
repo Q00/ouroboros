@@ -42,18 +42,16 @@ _TAIL_CHARS = 1_500
 _SOURCE_CHARS = 40_000
 _TOOLS = ("python3", "node", "npm", "deno", "go", "cargo", "java", "ruby", "php", "gcc", "make")
 
+# Unwrapped, as every provider adapter passes it on (``SEMANTIC_RESULT_SCHEMA``).
 _SCHEMA: dict[str, object] = {
-    "name": "authored_check",
-    "schema": {
-        "type": "object",
-        "properties": {
-            "script": {"type": "string"},
-            "observes": {"type": "string"},
-            "product_is_broken": {"type": "boolean"},
-        },
-        "required": ["script", "observes", "product_is_broken"],
-        "additionalProperties": False,
+    "type": "object",
+    "properties": {
+        "script": {"type": "string"},
+        "observes": {"type": "string"},
+        "product_is_broken": {"type": "boolean"},
     },
+    "required": ["script", "observes", "product_is_broken"],
+    "additionalProperties": False,
 }
 
 _SYSTEM = """You write one executable check that decides whether a finished product meets one acceptance criterion.
@@ -169,7 +167,7 @@ async def author_check(
         reply = await tracked_complete(llm, messages, config)
         if reply.is_err:
             log.warning("evaluation.authored_check.model_failed", error=str(reply.error))
-            return None
+            continue
         parsed = _parse(reply.value.content)
         if parsed is None:
             feedback = "That was not the JSON object asked for."

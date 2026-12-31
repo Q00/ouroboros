@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ouroboros.core.errors import ProviderError
 from ouroboros.core.types import Result
 from ouroboros.evaluation import EvaluationPipeline, PipelineConfig, SemanticConfig
 from ouroboros.evaluation.authored_check import MAX_ATTEMPTS, author_check
@@ -111,6 +112,24 @@ async def test_only_a_confirmed_failure_rejects(project: Path) -> None:
     # A first script cannot condemn the product before its output was read.
     claimed = await _check(_Author("!grep Hello *.txt", "grep hello *.txt"), project)
     assert claimed is not None and claimed.passed
+
+
+async def test_one_failed_model_call_does_not_leave_the_criterion_unverified(
+    project: Path,
+) -> None:
+    author = _Author("grep hello *.txt")
+    answer = author.complete
+    replies = [Result.err(ProviderError("overloaded"))]
+
+    async def complete(messages: Any, config: Any) -> Any:
+        # Providers receive the schema itself: Codex rejects a named wrapper.
+        assert config.response_format["json_schema"]["type"] == "object"
+        return replies.pop() if replies else await answer(messages, config)
+
+    author.complete = complete  # type: ignore[method-assign]
+    check = await _check(author, project)
+
+    assert check is not None and check.passed
 
 
 @pytest.mark.parametrize(
