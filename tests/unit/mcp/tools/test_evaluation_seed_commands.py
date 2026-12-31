@@ -166,6 +166,24 @@ async def test_criteria_that_share_a_command_run_it_once(tmp_path: Path) -> None
     assert evidence[1] == ()
 
 
+@pytest.mark.parametrize("between", ["touch result.txt", "rm -f result.txt"])
+async def test_a_command_in_between_does_not_change_an_earlier_result(
+    tmp_path: Path, between: str
+) -> None:
+    present = between.startswith("rm")
+    if present:
+        (tmp_path / "result.txt").touch()
+    needs = {"expected_artifacts": ("result.txt",)}
+
+    (first,), (middle,), (last,) = await seed_command_evidence(
+        (_spec("echo ok", **needs), _spec(between, **needs), _spec("echo ok", **needs)), tmp_path
+    )
+
+    assert not middle.executed
+    assert first.executed and last.executed
+    assert first.passed is last.passed is present
+
+
 async def test_turning_verify_commands_off_runs_nothing(tmp_path: Path) -> None:
     config = AsyncMock()
     config.execution.run_verify_commands = False

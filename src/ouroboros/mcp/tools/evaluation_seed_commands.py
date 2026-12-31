@@ -78,15 +78,18 @@ async def _observe(
 
 
 def _judge(
-    spec: AcceptanceCriterionSpec, observed: VerifyRun | str, root: str, hidden: Sequence[str]
+    spec: AcceptanceCriterionSpec,
+    observed: VerifyRun | str,
+    missing: tuple[str, ...],
+    hidden: Sequence[str],
 ) -> CheckResult:
-    """Hold one observed run against what this criterion declares."""
-    from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
+    """Hold one observed run against what this criterion declares.
 
+    ``missing`` names its artifacts that were absent when that run ended.
+    """
     if isinstance(observed, str):
         return _undecided(observed)
     unmatched = bool(spec.output_assertion) and spec.output_assertion not in observed.output
-    missing = _missing_expected_artifacts(spec.expected_artifacts, root)
     # A signal counts as a failure here: a shell can replace itself with its last
     # command, so the crash of the product itself ends the run that way.
     passed = observed.returncode == 0 and not unmatched and not missing
@@ -122,6 +125,7 @@ async def seed_command_evidence(
     ``hidden`` adds the values of criteria that are not evaluated here.
     """
     from ouroboros.orchestrator.verify_cwd import bind_verify_command_cwd
+    from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
     from ouroboros.orchestrator.verify_shell import resolve_verify_shell
 
     declared = [spec for spec in contracts if spec is not None and spec.verify_command]
@@ -137,7 +141,12 @@ async def seed_command_evidence(
     root = str(working_dir)
     hidden = (*hidden, *hidden_seed_values(declared))
     artifacts = tuple(dict.fromkeys(path for spec in declared for path in spec.expected_artifacts))
-    observed: dict[tuple[str | None, str], VerifyRun | str] = {}
+    # What each run showed, with the artifacts absent when it ended: a command that
+    # runs later can add or remove files, which says nothing about this one.
+    observed: dict[
+        tuple[str | None, str],
+        tuple[VerifyRun | str, dict[tuple[str, ...], tuple[str, ...]]],
+    ] = {}
     evidence: list[tuple[CheckResult, ...]] = []
     for spec in contracts:
         if spec is None or not spec.verify_command:
@@ -153,7 +162,7 @@ async def seed_command_evidence(
             continue
         key = (spec.verify_command, str(Path(directory).resolve()))
         if key not in observed:
-            observed[key] = (
+            run = (
                 await _observe(
                     spec,
                     root,
@@ -164,5 +173,13 @@ async def seed_command_evidence(
                 if route is not None
                 else "this machine has no POSIX shell"
             )
-        evidence.append((_judge(spec, observed[key], root, hidden),))
+            observed[key] = (
+                run,
+                {
+                    names: _missing_expected_artifacts(names, root)
+                    for names in {other.expected_artifacts for other in declared}
+                },
+            )
+        run, missing = observed[key]
+        evidence.append((_judge(spec, run, missing[spec.expected_artifacts], hidden),))
     return tuple(evidence)
