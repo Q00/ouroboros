@@ -291,11 +291,18 @@ _RUN_NOISE = (
     # Go: "--- FAIL: TestX (0.01s)", and "FAIL example.com/x 0.312s" set with tabs.
     (re.compile(r"(?m)^((?:FAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
     (re.compile(r"(?m)^( *--- (?:FAIL|PASS|SKIP): \S+) \(\d+\.\d{2}s\)$"), r"\1"),
-    # Jest, Vitest and Node, whole lines in the exact layout the runner prints.
-    (re.compile(r"(?m)^Time: {2,}\d+(?:\.\d+)? m?s(?:, estimated \d+(?:\.\d+)? m?s)?$"), ""),
-    (re.compile(r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}$"), ""),
+    # Jest, Vitest and Node, only next to the lines the runner prints around them:
+    # a program can report a measurement of its own under the same name.
+    (
+        re.compile(
+            r"(?m)^(Snapshots: +\d.*\n)Time: {2,}\d+(?:\.\d+)? m?s(?:, estimated \d+(?:\.\d+)? m?s)?$"
+        ),
+        r"\1",
+    ),
+    (re.compile(r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}(?=\n +Duration  )"), ""),
     (re.compile(r"(?m)^ +Duration  \d+(?:\.\d+)?m?s \(transform \d.*\)$"), ""),
-    (re.compile(r"(?m)^(?: +duration_ms:|[#ℹ] duration_ms) \d+(?:\.\d+)?$"), ""),
+    (re.compile(r"(?m)^( +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
+    (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
     # The time after a listed test. Without brackets only a passing one is certain.
     (re.compile(r"(?m)^( *[✓✔✕✖×√] .*?) \(\d+(?:\.\d+)? ?m?s\)$"), r"\1"),
     (re.compile(r"(?m)^( *[✓✔√] .*?) \d+(?:\.\d+)?m?s$"), r"\1"),

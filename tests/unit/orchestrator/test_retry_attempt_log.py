@@ -83,12 +83,19 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
             "--- FAIL: TestX (0.01s)\nFAIL\nFAIL\texample.com/x\t0.312s\nFAIL",
             "--- FAIL: TestX (0.20s)\nFAIL\nFAIL\texample.com/x\t0.518s\nFAIL",
         ),
-        ("  ✕ adds (5 ms)\nTime:        1.2 s", "  ✕ adds (7 ms)\nTime:        2.4 s"),
+        (
+            "  ✕ adds (5 ms)\nSnapshots:   0 total\nTime:        1.2 s",
+            "  ✕ adds (7 ms)\nSnapshots:   0 total\nTime:        2.4 s",
+        ),
+        ("# todo 0\n# duration_ms 41.2", "# todo 0\n# duration_ms 39.8"),
         (
             "   × adds\n   Start at  10:00:00\n   Duration  310ms (transform 20ms)",
             "   × adds\n   Start at  10:00:09\n   Duration  402ms (transform 31ms)",
         ),
-        ("not ok 1 - adds\n  duration_ms: 1.23", "not ok 1 - adds\n  duration_ms: 4.5"),
+        (
+            "not ok 1 - adds\n  ---\n  duration_ms: 1.23\n  type: 'test'",
+            "not ok 1 - adds\n  ---\n  duration_ms: 4.5\n  type: 'test'",
+        ),
         ("no file /tmp/tmp.aB1cD2eF3g/x.json", "no file /tmp/tmp.zZ9yY8xX7w/x.json"),
         ("no file /tmp/tmpab12cd34/x.json", "no file /tmp/tmpzz98yy76/x.json"),
         ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
@@ -123,6 +130,10 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ),
         ("Time: 9 s", "Time: 2 s"),
         ("duration_ms: 900", "duration_ms: 200"),
+        ("observed:\n  duration_ms: 900", "observed:\n  duration_ms: 200"),
+        ("# duration_ms 900", "# duration_ms 200"),
+        ("Time:        9 s", "Time:        2 s"),
+        ("   Start at  10:00:00", "   Start at  10:00:09"),
         ("✖ p95 900ms", "✖ p95 200ms"),
         ("bar =====", "bar ==="),
         ("no file /tmp_output_a", "no file /tmp_output_b"),
@@ -307,6 +318,32 @@ def test_a_prefix_after_any_line_break_leaks_nothing(line_break: str) -> None:
     for padding in (0, *range(1_900, 2_000, 5)):
         echo = f"E   expected{line_break}E   SECRET_42\n"
         assert "SECRET" not in worker_output_tail(echo + "x" * padding, spec)
+
+
+@pytest.mark.parametrize("prefix", ["", "E   ", "\x1b[31mE   "])
+@pytest.mark.parametrize(
+    "encode",
+    [
+        json.dumps,
+        lambda value: "".join(f"\\x{ord(char):02x}" for char in value),
+        lambda value: "".join(f"\\u{ord(char):04x}" for char in value),
+        lambda value: "".join(f"%{ord(char):02X}" for char in value),
+        lambda value: "".join(f"&#{ord(char)};" for char in value),
+    ],
+)
+def test_a_wrap_inside_an_encoded_character_leaks_nothing(encode: Any, prefix: str) -> None:
+    value = "expected_result\nSECRET_42"
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion=value
+    )
+    # The end of the value in the form it was printed in.
+    ending = encode("SECRET_42").strip('"')[-12:]
+
+    for width in range(12, 30):
+        echo = textwrap.indent(textwrap.fill(encode(value), width=width), prefix)
+        for padding in (0, *range(1_900, 2_000, 9)):
+            shown = worker_output_tail(f"{echo}\n" + "x" * padding, spec)
+            assert ending not in "".join(shown.replace(prefix, "").split())
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Iterable
 from enum import Enum
 import html
+import itertools
 import json
 import re
 import shlex
@@ -58,6 +60,18 @@ _LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
 _LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWF][^\S\n]+|[+>~-][^\S\n]?))+")
 # Everything ``str.splitlines`` ends a line at.
 _LINE_BREAK_RE = re.compile("\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
+# An encoded character that a wrapped line cuts in two, up to where it goes on:
+# past the break, styling, indentation and either one prefix or all of them.
+_SPLIT_ENCODING_RES = tuple(
+    re.compile(
+        r"(?i:(\\(?:x[0-9a-f]{0,2}|u[0-9a-f]{0,7}|[0-7]{0,3})|%[0-9a-f]{0,2}"
+        r"|&(?:#x[0-9a-f]*|#\d*|[a-z]*)))"
+        r"(?:\x1b\[[0-9;:]*m)*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])"
+        r"(?:\x1b\[[0-9;:]*m|\s)*"
+        r"(?:(?:[EIWF](?=\s|\x1b)|[+>~-])(?:\x1b\[[0-9;:]*m|\s)*)" + prefixes
+    )
+    for prefixes in ("?", "*")
+)
 # Private-use stand-ins for characters that open a line and may be a runner's
 # prefix or the text itself.
 _PREFIX_MARKS = {char: chr(0xE000 + index) for index, char in enumerate("EIWF+>~-")}
@@ -373,6 +387,49 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         for start, end in _exact_copies(text, (hidden,))
         if end > tail_start and not any(a < end and start < b for a, b in styling)
     )
+    readings = [(text, tail_start, exact)]
+    for pattern in _SPLIT_ENCODING_RES:
+        gaps = [(match.end(1), match.end()) for match in pattern.finditer(text)]
+        if gaps:
+            moved = _positions_without(gaps, [tail_start, *(at for span in exact for at in span)])
+            readings.append(
+                (
+                    replace_spans(text, gaps, ""),
+                    moved[0],
+                    list(zip(moved[1::2], moved[2::2], strict=True)),
+                )
+            )
+    found = {
+        _reach_in_reading(*reading, targets, preserve_punctuation=keep) for reading in readings
+    }
+    for reach in (HiddenValueReach.IN_TAIL, HiddenValueReach.MAY_START_EARLIER):
+        if reach in found:
+            return reach
+    return HiddenValueReach.CLEAR
+
+
+def _positions_without(gaps: list[tuple[int, int]], positions: list[int]) -> list[int]:
+    """Return where each position lies once the ordered ``gaps`` are deleted."""
+    ends = [end for _, end in gaps]
+    deleted = [0, *itertools.accumulate(end - start for start, end in gaps)]
+    moved = []
+    for position in positions:
+        index = bisect.bisect_right(ends, position)
+        # A position inside a gap moves to its start.
+        inside = position - gaps[index][0] if index < len(gaps) else 0
+        moved.append(position - deleted[index] - max(0, inside))
+    return moved
+
+
+def _reach_in_reading(
+    text: str,
+    tail_start: int,
+    exact: list[tuple[int, int]],
+    targets: set[str],
+    *,
+    preserve_punctuation: bool,
+) -> HiddenValueReach:
+    keep = preserve_punctuation
     whole = _normalized_contract_text(text, preserve_punctuation=keep, mark_line_prefixes=True)
     head = _normalized_length(text[:tail_start], preserve_punctuation=keep)
     tail = _normalized_length(text[tail_start:], preserve_punctuation=keep)
