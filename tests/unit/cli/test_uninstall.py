@@ -828,6 +828,209 @@ class TestUninstallCLI:
         assert project.exists() == (option == "--dry-run" or location != "skill")
         assert skill.exists() == (option == "--dry-run" or location != "project")
 
+    @staticmethod
+    def _link_directory(link: Path, target: Path) -> None:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    @pytest.mark.parametrize("route", ["data", "config", "absolute", "relative", "uri", "legacy"])
+    def test_keep_data_preserves_traversal_links(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, route: str
+    ) -> None:
+        project = tmp_path / "project" / ".ouroboros"
+        skill = tmp_path / ".codex" / "skills" / "ouroboros"
+        project.mkdir(parents=True)
+        skill.mkdir(parents=True)
+        owner, independent = (skill, project) if route == "uri" else (project, skill)
+        data = tmp_path / ".ouroboros"
+        hop = owner / "via link"
+        if route == "data":
+            saved = tmp_path / "saved"
+            saved.mkdir()
+            self._link_directory(hop, saved)
+            self._link_directory(data, hop)
+        else:
+            data.mkdir()
+        config = data / "opencode.json"
+        entries: dict[str, list] = {}
+        if route == "config":
+            self._link_directory(hop, data)
+            config = hop / config.name
+        elif route != "data":
+            # A second matching entry can depend on a different route, even
+            # when the canonical installation is already inside kept data.
+            install = data if route == "uri" else tmp_path / "runtime"
+            bridge = install / "plugins" / "ouroboros-bridge"
+            bridge.mkdir(parents=True)
+            (bridge / "ouroboros-bridge.ts").write_bytes(b"bridge")
+            monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(install))
+            self._link_directory(hop, install)
+            alias = hop / bridge.relative_to(install)
+            entries = {"plugins": [str(bridge), str(alias)]}
+            if route == "relative":
+                self._link_directory(tmp_path / "entry", hop)
+                alias = tmp_path / "entry" / bridge.relative_to(install)
+                entries["plugins"][1] = os.path.relpath(alias, config.parent)
+            elif route == "uri":
+                entries["plugins"][1] = {"package": alias.as_uri()}
+            elif route == "legacy":
+                entries = {"plugin": [str(alias / "ouroboros-bridge.ts")]}
+
+        original = json.dumps(entries).encode() + b"\r\n"
+        config.write_bytes(original)
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project.parent),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert ("Project config" in result.output) == (independent == project)
+        assert ("Codex rules and skills" in result.output) == (independent == skill)
+        assert independent.exists() == (option == "--dry-run")
+        assert config.read_bytes() == original
+        if entries:
+            assert (alias / "ouroboros-bridge.ts").read_bytes() == b"bridge"
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    @pytest.mark.parametrize("owner", ["project", "skill", "home", "editable", "alias", "blocked"])
+    def test_cleanup_plans_nested_bridge_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, owner: str
+    ) -> None:
+        data = tmp_path / ".ouroboros"
+        project = tmp_path / "project" / ".ouroboros"
+        skill = tmp_path / ".codex" / "skills" / "ouroboros"
+        parent = {"skill": skill, "home": data}.get(owner, project)
+        bridge = parent / "plugins" / "ouroboros-bridge"
+        bridge.mkdir(parents=True)
+        project.parent.mkdir(exist_ok=True)
+        config = (tmp_path if owner in {"home", "editable"} else data) / "opencode.json"
+        config.parent.mkdir(exist_ok=True)
+        original = json.dumps({"plugins": [str(bridge)]} if owner == "editable" else {}).encode()
+        config.write_bytes(original)
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        config_dir = parent
+        if owner == "alias":
+            config_dir = tmp_path / "alias"
+            self._link_directory(config_dir, parent)
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(config_dir))
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project.parent),
+            patch("ouroboros.cli.commands.uninstall.shutil.rmtree", wraps=shutil.rmtree) as remove,
+        ):
+            if owner == "blocked":
+                remove.side_effect = PermissionError("busy")
+            args = [option] if owner == "home" else ["--keep-data", option]
+            result = runner.invoke(app, args)
+
+        blocked = owner == "blocked" and option == "--yes"
+        assert result.exit_code == (1 if blocked else 0), result.output
+        assert ("partially removed" in result.output) == blocked
+        assert ("OpenCode bridge plugin" in result.output) == (owner == "editable")
+        assert ("OpenCode bridge plugin entry" in result.output) == (owner == "editable")
+        if option == "--dry-run":
+            remove.assert_not_called()
+            assert bridge.exists()
+        else:
+            remove.assert_called_once_with(parent)
+            assert parent.exists() == blocked
+        if owner == "editable" and option == "--yes":
+            assert json.loads(config.read_bytes()) == {"plugins": []}
+        else:
+            assert config.read_bytes() == original
+
+    def test_failed_bridge_edit_blocks_ancestor_but_not_independent_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = tmp_path / "project" / ".ouroboros"
+        skill = tmp_path / ".codex" / "skills" / "ouroboros"
+        skill.mkdir(parents=True)
+        bridge = project / "plugins" / "ouroboros-bridge"
+        bridge.mkdir(parents=True)
+        config = tmp_path / "opencode.json"
+        original = json.dumps({"plugins": [str(bridge)]}).encode()
+        config.write_bytes(original)
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(project))
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project.parent),
+            patch(
+                "ouroboros.cli.commands.uninstall._write_opencode_uninstall_config",
+                return_value=False,
+            ),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 1, result.output
+        assert "partially removed" in result.output
+        assert config.read_bytes() == original
+        assert bridge.exists()
+        assert not skill.exists()
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    @pytest.mark.parametrize("layout", ["external", "editable", "malformed", "codex"])
+    def test_cleanup_distinguishes_covered_and_independent_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, layout: str
+    ) -> None:
+        project = tmp_path / "project" / ".ouroboros"
+        project.mkdir(parents=True)
+        data = tmp_path / ".ouroboros"
+        data.mkdir()
+        config = data / "opencode.json"
+        if layout == "external":
+            # A link in the removed tree does not cover its external destination.
+            external = tmp_path / "external"
+            external.mkdir()
+            self._link_directory(project / "link", external)
+            monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(project / "link"))
+            bridge = external / "plugins" / "ouroboros-bridge"
+            bridge.mkdir(parents=True)
+            config.write_bytes(b"{}")
+        elif layout == "editable":
+            # The registration itself will be removed, so its alias can go too.
+            bridge = data / "plugins" / "ouroboros-bridge"
+            bridge.mkdir(parents=True)
+            self._link_directory(project / "alias", data)
+            config = tmp_path / "opencode.json"
+            alias = project / "alias" / bridge.relative_to(data)
+            config.write_bytes(json.dumps({"plugins": [str(alias)]}).encode())
+            monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(data))
+        elif layout == "malformed":
+            config.write_bytes(b"{")
+        else:
+            monkeypatch.setenv("CODEX_HOME", str(project))
+            (project / "skills" / "ouroboros").mkdir(parents=True)
+            (project / "rules").mkdir()
+            (project / "rules" / "ouroboros.md").write_bytes(b"rule")
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project.parent),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert "Project config" in result.output
+        assert "Codex rules and skills" not in result.output
+        assert project.exists() == (option == "--dry-run")
+        if layout == "external":
+            assert "OpenCode bridge plugin" in result.output
+            assert bridge.exists() == (option == "--dry-run")
+        elif layout == "editable":
+            assert bridge.is_dir()
+            assert bool(json.loads(config.read_bytes())["plugins"]) == (option == "--dry-run")
+        elif layout == "malformed":
+            assert config.read_bytes() == b"{"
+            assert "Manual cleanup" not in result.output
+
     def test_keep_data_removes_unreferenced_external_bridge(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

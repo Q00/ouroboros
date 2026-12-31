@@ -221,23 +221,23 @@ def is_bridge_plugin_entry(entry: object) -> bool:
     )
 
 
-def is_v2_bridge_plugin_entry(entry: object, config_dir: Path, config_parent: Path) -> bool:
-    """Match V2 directory references only when they resolve to our installed bridge."""
+def bridge_plugin_path(entry: object, config_parent: Path) -> Path | None:
+    """Decode a plugin reference without losing links in the registered path."""
     from urllib.parse import urlsplit
     from urllib.request import url2pathname
 
     if isinstance(entry, dict):
         entry = entry.get("package")
     if not isinstance(entry, str) or not entry:
-        return False
+        return None
     try:
         if entry.lower().startswith("file:"):
             uri = urlsplit(entry)
             if uri.query or uri.fragment:
-                return False
+                return None
             if uri.netloc not in ("", "localhost"):
                 if os.name != "nt":
-                    return False
+                    return None
                 actual = url2pathname(f"//{uri.netloc}{uri.path}")
             else:
                 actual = url2pathname(uri.path)
@@ -246,6 +246,18 @@ def is_v2_bridge_plugin_entry(entry: object, config_dir: Path, config_parent: Pa
         path = Path(actual)
         if not path.is_absolute():
             path = config_parent / path
-        return path.resolve() == config_dir.joinpath(*BRIDGE_PLUGIN_SUBDIR).resolve()
+        return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def is_v2_bridge_plugin_entry(entry: object, config_dir: Path, config_parent: Path) -> bool:
+    """Match V2 directory references only when they resolve to our installed bridge."""
+    path = bridge_plugin_path(entry, config_parent)
+    try:
+        return (
+            path is not None
+            and path.resolve() == config_dir.joinpath(*BRIDGE_PLUGIN_SUBDIR).resolve()
+        )
     except (OSError, RuntimeError, ValueError):
         return False
