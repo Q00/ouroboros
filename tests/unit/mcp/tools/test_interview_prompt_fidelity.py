@@ -81,6 +81,26 @@ def test_resume_reserves_the_latest_decision_pair_before_older_answers(
     assert "**Q3:** Format?\n**A3:** Markdown." in prompt
 
 
+def test_resume_fits_unequal_decision_and_observation_pairs_together() -> None:
+    state = InterviewState(interview_id="iv", initial_context="Draft only.")
+    state.record_answer("Background?", "x" * 300)
+    question = (
+        "May we publish the full report to everyone outside this organization without review?"
+    )
+    declare_provenance(state.record_answer(question, "No."), {"answer_provenance": "requester"})
+    declare_provenance(state.record_answer("Channel?", "Web."), {"answer_provenance": "assumption"})
+    state.record_answer("Format?", "Markdown.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q4:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    assert "Draft only." in history
+    assert f"**Q2:** {question}\n**A2:** [requester] No." in history
+    assert "**Q3:** Channel?\n**A3:** [assumption] Web." in history
+
+
 def test_resume_keeps_decision_pair_before_a_long_observation() -> None:
     state = InterviewState(interview_id="iv")
     state.record_answer("May we publish?", "No.")

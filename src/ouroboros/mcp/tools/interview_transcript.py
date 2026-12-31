@@ -53,17 +53,20 @@ def _prior_history(state: InterviewState, budget: int) -> str:
         if turn.provenance in {"user", "requester"}:
             decision = index
 
-    # A short answer like "No" needs its question even when older replies
-    # alone fill the budget. Reserve complete pairs for the two priority turns
-    # before trying to fit older history, leaving room for both source labels.
+    # A short decision like "No" needs its question. Give it and the latest
+    # observation their combined space before dropping any earlier replies.
     recent = len(replies) - 1
-    pair_budget = budget if decision == recent else (budget - 1) // 2
-    for priority in {recent, decision}:
-        if priority is None:
-            continue
-        if len(questions[priority]) + len(replies[priority]) <= pair_budget:
-            replies[priority] = questions[priority] + replies[priority]
-            questions[priority] = ""
+    priority = [recent]
+    if decision is not None and decision != recent:
+        priority.insert(0, decision)
+    pair_size = sum(len(questions[i]) + len(replies[i]) for i in priority) + len(priority) - 1
+    # Only divide the space when the full pairs won't fit, or when the
+    # initial brief is the sole user decision competing with an observation.
+    limit = budget if decision is not None and pair_size <= budget else (budget - 1) // 2
+    for i in priority:
+        if len(questions[i]) + len(replies[i]) <= limit:
+            replies[i] = questions[i] + replies[i]
+            questions[i] = ""
 
     compact = "\n".join(replies)
     if len(compact) <= budget:
@@ -73,19 +76,20 @@ def _prior_history(state: InterviewState, budget: int) -> str:
             if len(questions[index]) <= remaining - reserved:
                 replies[index] = questions[index] + replies[index]
                 remaining -= len(questions[index])
-        opening = _keep_ends(brief, remaining)
-        return "\n".join([opening, *replies] if opening else replies)
-
-    last = replies[recent]
-    if decision == recent:
-        # Give the brief any space left after the complete decision pair.
-        opening = _keep_ends(brief, budget - len(last) - 1)
+        compact = "\n".join(replies)
+    elif decision is not None and pair_size <= budget:
+        compact = "\n".join(replies[i] for i in priority)
     else:
+        if decision == recent:
+            return _keep_ends(replies[recent], budget)
         previous = replies[decision] if decision is not None else brief
         opening = _keep_ends(previous, budget // 2)
-    if not opening:
-        return _keep_ends(last, budget)
-    return opening + "\n" + _keep_ends(last, budget - len(opening) - 1)
+        if not opening:
+            return _keep_ends(replies[recent], budget)
+        return opening + "\n" + _keep_ends(replies[recent], budget - len(opening) - 1)
+
+    opening = _keep_ends(brief, budget - len(compact) - 1)
+    return opening + "\n" + compact if opening else compact
 
 
 def _latest_prompt_answer(state: InterviewState | None, answer: str | None) -> str | None:
