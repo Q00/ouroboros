@@ -2483,8 +2483,14 @@ class JobManager:
         ):
             runner_task.cancel()
             cancelled_tasks.append(runner_task)
-        # The owning job task persists the terminal event after runner cancel.
-        if task is not None and not task.done() and task is not asyncio.current_task():
+        # For linked sessions the owning task persists the terminal event
+        # after runner cancellation. Unlinked tasks were already queued above.
+        if (
+            snapshot.links.session_id is not None
+            and task is not None
+            and not task.done()
+            and task is not asyncio.current_task()
+        ):
             cancelled_tasks.append(task)
         if cancelled_tasks:
             await asyncio.wait(cancelled_tasks, timeout=5)

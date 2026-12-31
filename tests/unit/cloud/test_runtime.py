@@ -507,6 +507,20 @@ def test_patch_metadata_cannot_target_cloud_state_directory(metadata: bytes) -> 
         bundle_module._validate_patch_payload(metadata + b".ouroboros-cloud/state.json\n")
 
 
+def test_patch_journal_keeps_spaces_in_mode_only_and_rename_headers() -> None:
+    patch = (
+        b"diff --git a/src b/read me b/src b/read me\n"
+        b"old mode 100644\nnew mode 100755\n"
+        b"diff --git a/a/old b/one file b/b/new name\n"
+        b"similarity index 100%\nrename from a/old b/one file\nrename to b/new name\n"
+    )
+    assert bundle_module._patch_paths(patch) == [
+        "src b/read me",
+        "a/old b/one file",
+        "b/new name",
+    ]
+
+
 def test_patch_hunk_line_resembling_file_header_is_ignored() -> None:
     patch = b"""diff --git a/result.txt b/result.txt
 index df967b9..f2d5c8f 100644
@@ -546,8 +560,9 @@ def test_bundle_import_keeps_checkpoint_when_patch_application_fails(
     assert CloudStateStore(local).load().to_dict() == old_state
 
 
+@pytest.mark.parametrize("replay", [False, True], ids=["first-import", "replay"])
 def test_bundle_import_rolls_back_patch_when_target_write_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: bool
 ) -> None:
     cloud = tmp_path / "cloud"
     local = tmp_path / "local"
@@ -558,11 +573,17 @@ def test_bundle_import_rolls_back_patch_when_target_write_fails(
     CloudDriver(cloud).init("new")
     (cloud / "result.txt").write_text("cloud result\n", encoding="utf-8")
     bundle = export_bundle(cloud, tmp_path / "failure-after-patch.tar.gz")
-    old_state = CloudDriver(local).init("old").to_dict()
+    if replay:
+        import_bundle(bundle, local)
+    else:
+        CloudDriver(local).init("old")
+    old_state = CloudStateStore(local).load().to_dict()
+    before = (local / "result.txt").read_bytes()
     original_write = bundle_module._write_regular_file
 
     def fail_bootstrap(path: Path, payload: bytes, **kwargs: object) -> None:
-        if path.name == "bootstrap.sh":
+        if path.name == "bootstrap.sh" and "mode" not in kwargs:
+            assert (local / "result.txt").read_text(encoding="utf-8") == "cloud result\n"
             raise ValueError("injected target write failure")
         original_write(path, payload, **kwargs)
 
@@ -570,9 +591,9 @@ def test_bundle_import_rolls_back_patch_when_target_write_fails(
     with pytest.raises(ValueError, match="injected target write failure"):
         import_bundle(bundle, local)
 
-    assert (local / "result.txt").read_text(encoding="utf-8") == "base\n"
+    assert (local / "result.txt").read_bytes() == before
     assert CloudStateStore(local).load().to_dict() == old_state
-    assert not (local / "bootstrap.sh").exists()
+    assert (local / "bootstrap.sh").exists() == replay
 
 
 def test_bundle_import_rolls_back_patch_when_apply_raises_after_mutation(
@@ -604,12 +625,16 @@ def test_bundle_import_rolls_back_patch_when_apply_raises_after_mutation(
 
 @pytest.mark.parametrize("prefix_setting", ["diff.mnemonicPrefix", "diff.noprefix"])
 @pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "new-file"])
-def test_bundle_import_recovers_non_ascii_path_after_target_write_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix_setting: str, tracked: bool
+@pytest.mark.parametrize("filename", ["é.txt", "report draft.txt"])
+def test_bundle_import_recovers_path_after_target_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix_setting: str,
+    tracked: bool,
+    filename: str,
 ) -> None:
     cloud = tmp_path / "cloud"
     local = tmp_path / "local"
-    filename = "é.txt"
     _git_repo(cloud)
     _git(cloud, "config", prefix_setting, "true")
     _git(cloud, "config", "core.quotePath", "true")
@@ -621,16 +646,21 @@ def test_bundle_import_recovers_non_ascii_path_after_target_write_failure(
     _git(local, "config", "user.email", "cloud-test@example.invalid")
     _git(local, "config", "user.name", "Cloud Test")
 
-    CloudDriver(cloud).init("non-ascii")
+    CloudDriver(cloud).init("rollback")
     (cloud / filename).write_text("cloud\n", encoding="utf-8")
-    bundle = export_bundle(cloud, tmp_path / "failure-non-ascii.tar.gz")
+    bundle = export_bundle(cloud, tmp_path / "failure-path.tar.gz")
     files = bundle_module._read_and_validate_bundle(bundle)
-    assert b'"a/\\303\\251.txt"' in files[bundle_module._PATCH_NAME]
+    patch = files[bundle_module._PATCH_NAME]
+    if filename == "é.txt":
+        assert b'"a/\\303\\251.txt"' in patch
+    else:
+        assert b"diff --git a/report draft.txt b/report draft.txt" in patch
 
     original_write = bundle_module._write_regular_file
 
     def fail_bootstrap(path: Path, payload: bytes, **kwargs: object) -> None:
         if path.name == "bootstrap.sh":
+            assert (local / filename).read_text(encoding="utf-8") == "cloud\n"
             raise ValueError("injected target write failure")
         original_write(path, payload, **kwargs)
 
@@ -643,6 +673,7 @@ def test_bundle_import_recovers_non_ascii_path_after_target_write_failure(
     else:
         assert not (local / filename).exists()
     assert not (local / "Ã©.txt").exists()
+    assert bundle_module._patch_paths(patch) == [filename]
 
 
 @pytest.mark.parametrize("prefix_setting", ["diff.mnemonicPrefix", "diff.noprefix"])

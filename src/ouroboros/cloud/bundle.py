@@ -128,15 +128,13 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
                         _recover_import_journal(destination, target)
                     except BaseException as rollback_error:
                         exc.add_note(f"cloud import journal recovery failed: {rollback_error}")
-                elif patch:
-                    patch_needs_rollback = patch_already_applied or patch_applied
-                    if not patch_needs_rollback:
-                        patch_needs_rollback = _check_patch_applied(destination, patch)
-                    if patch_needs_rollback:
-                        try:
-                            _reverse_patch(destination, patch)
-                        except BaseException as rollback_error:
-                            exc.add_note(f"cloud patch rollback failed: {rollback_error}")
+                elif patch and patch_applied:
+                    # Reverse only our own write. A successful reverse check on
+                    # entry means the patch was already present before import.
+                    try:
+                        _reverse_patch(destination, patch)
+                    except BaseException as rollback_error:
+                        exc.add_note(f"cloud patch rollback failed: {rollback_error}")
                 try:
                     for path, payload in previous.items():
                         _restore_file(path, payload)
@@ -502,13 +500,7 @@ def _validate_patch_payload(patch: bytes) -> None:
             if line.rstrip().endswith(b"120000"):
                 raise ValueError("cloud patch cannot create or modify symbolic links")
             continue
-        metadata = _patch_path_metadata(line)
-        if metadata is None:
-            continue
-        for token in _patch_path_tokens(metadata):
-            path = _decode_patch_path(token)
-            if path.startswith(("a/", "b/")):
-                path = path[2:]
+        for path in _patch_header_paths(line):
             if path in {"/dev/null", "nul", "NUL"}:
                 continue
             windows_path = PureWindowsPath(path)
@@ -533,18 +525,18 @@ def _patch_paths(patch: bytes) -> list[str]:
     """Return every workspace path that a validated patch may touch."""
     _validate_patch_payload(patch)
     paths: list[str] = []
+    fallback: tuple[str, ...] = ()
     for line in _patch_header_lines(patch):
-        metadata = _patch_path_metadata(line)
-        if metadata is None:
-            continue
-        for token in _patch_path_tokens(metadata):
-            path = _decode_patch_path(token)
-            if path.startswith(("a/", "b/")):
-                path = path[2:]
-            if path in {"/dev/null", "nul", "NUL"} or path in paths:
-                continue
-            paths.append(path)
-    return paths
+        if line.startswith(b"diff --git "):
+            paths.extend(fallback)
+            fallback = _patch_header_paths(line)
+        elif names := _patch_header_paths(line):
+            # Single-path headers are authoritative. A rename can have
+            # multiple literal " b/" sequences in its two-path summary.
+            fallback = ()
+            paths.extend(names)
+    paths.extend(fallback)  # Binary and mode-only changes lack ---/+++.
+    return list(dict.fromkeys(p for p in paths if p not in {"/dev/null", "nul", "NUL"}))
 
 
 def _patch_header_lines(patch: bytes) -> tuple[bytes, ...]:
@@ -580,20 +572,46 @@ def _patch_header_lines(patch: bytes) -> tuple[bytes, ...]:
     return tuple(lines)
 
 
-def _patch_path_metadata(line: bytes) -> bytes | None:
-    """Return the path portion of a file-path header, if present."""
-    for prefix in (
-        b"diff --git ",
-        b"--- ",
-        b"+++ ",
-        b"rename from ",
-        b"rename to ",
-        b"copy from ",
-        b"copy to ",
+def _patch_header_paths(line: bytes) -> tuple[str, ...]:
+    """Read Git path fields without splitting filenames on ordinary spaces."""
+    if line.startswith(b"diff --git "):
+        tokens = _diff_path_pair(line.removeprefix(b"diff --git "))
+    elif line.startswith((b"--- ", b"+++ ")):
+        # Git terminates an unquoted filename containing spaces with a tab.
+        tokens = (line[4:].partition(b"\t")[0],)
+    else:
+        for prefix in (b"rename from ", b"rename to ", b"copy from ", b"copy to "):
+            if line.startswith(prefix):
+                # Extended headers already use workspace-relative names.
+                return (_decode_patch_path(line[len(prefix) :]),)
+        return ()
+    paths = tuple(_decode_patch_path(token) for token in tokens)
+    return tuple(path[2:] if path.startswith(("a/", "b/")) else path for path in paths)
+
+
+def _diff_path_pair(metadata: bytes) -> tuple[bytes, bytes]:
+    """Parse canonical a/ and b/ names, including binary and mode-only diffs."""
+    # The same unquoted name can itself contain ' b/'. Prefer the exact
+    # repeated name rather than guessing which space separates the fields.
+    middle = len(metadata) // 2
+    if (
+        metadata.startswith(b"a/")
+        and metadata[middle : middle + 3] == b" b/"
+        and metadata[2:middle] == metadata[middle + 3 :]
     ):
-        if line.startswith(prefix):
-            return line[len(prefix) :]
-    return None
+        return metadata[:middle], metadata[middle + 1 :]
+    # A literal double quote in a Git path is C-escaped. Either path can
+    # be quoted independently, e.g. when a rename changes a Unicode name.
+    boundary = metadata.find(b' "b/')
+    if boundary < 0:
+        if metadata.startswith(b'"'):
+            end = metadata.find(b'" b/')
+            boundary = end + 1 if end >= 0 else -1
+        else:
+            boundary = metadata.find(b" b/")
+    if boundary < 0:
+        raise ValueError("cloud patch contains an unsafe path header")
+    return metadata[:boundary], metadata[boundary + 1 :]
 
 
 def _write_import_journal(workspace: Path, target: Path, patch: bytes) -> None:
@@ -719,35 +737,6 @@ def _recovery_path(workspace: Path, relative: str) -> Path:
     if not inside_workspace:
         raise ValueError("cloud import recovery journal contains an unsafe path")
     return path
-
-
-def _patch_path_tokens(metadata: bytes) -> tuple[bytes, ...]:
-    """Split Git path metadata while retaining quoted path escapes."""
-    tokens: list[bytes] = []
-    index = 0
-    while index < len(metadata):
-        while index < len(metadata) and metadata[index] in b" \t":
-            index += 1
-        if index >= len(metadata):
-            break
-        start = index
-        if metadata[index] == ord('"'):
-            index += 1
-            escaped = False
-            while index < len(metadata):
-                char = metadata[index]
-                index += 1
-                if escaped:
-                    escaped = False
-                elif char == ord("\\"):
-                    escaped = True
-                elif char == ord('"'):
-                    break
-        else:
-            while index < len(metadata) and metadata[index] not in b" \t":
-                index += 1
-        tokens.append(metadata[start:index])
-    return tuple(tokens)
 
 
 def _decode_patch_path(token: bytes) -> str:
