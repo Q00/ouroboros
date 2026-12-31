@@ -136,6 +136,21 @@ def _build_code_investigation_request(
     return request
 
 
+def question_advisory_wanted(requested: object) -> bool:
+    """Whether this call's question carries the panel, on every dispatch path."""
+    return requested is True or get_question_advisory_mode() != "on_demand"
+
+
+def plugin_question_advisory_meta(wanted: bool) -> dict[str, Any]:
+    """Tell a plugin host whether its interview child was asked for the panel."""
+    if not wanted:
+        return {"question_advisory_delivery_mode": "on_demand"}
+    return {
+        "question_advisory_strategy": "plugin_child_question_first_advisory",
+        "question_advisory_recommended": True,
+    }
+
+
 def _attach_question_assist_requests(
     meta: dict[str, Any],
     *,
@@ -180,7 +195,7 @@ def _attach_question_assist_requests(
         question=question,
         last_question=last_question,
     )
-    if not requested and get_question_advisory_mode() == "on_demand":
+    if not question_advisory_wanted(requested):
         meta["question_advisory_delivery_mode"] = "on_demand"
         # The code-fact request starts no child session: the caller, such as the
         # Console, answers it itself.

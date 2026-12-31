@@ -79,6 +79,8 @@ from ouroboros.mcp.tools.interview_advisory import (
     _attach_question_assist_requests,
     _maybe_record_lateral_review_advisory,
     _milestone_for_score,
+    plugin_question_advisory_meta,
+    question_advisory_wanted,
 )
 from ouroboros.mcp.tools.interview_calibration import (
     _ask_next_question,
@@ -2184,7 +2186,9 @@ class InterviewHandler:
                         MCPToolError(str(save_result.error), tool_name="ouroboros_interview")
                     )
 
+        advisory = question_advisory_wanted(arguments.get("question_advisory"))
         payload = build_interview_subagent(
+            question_advisory=advisory,
             session_id=real_session_id or "new",
             action=action,
             initial_context=initial_context,
@@ -2208,8 +2212,7 @@ class InterviewHandler:
                 "action": action,
                 "status": DELEGATED_TO_SUBAGENT,
                 "dispatch_mode": "plugin",
-                "question_advisory_strategy": "plugin_child_question_first_advisory",
-                "question_advisory_recommended": True,
+                **plugin_question_advisory_meta(advisory),
                 **_interview_reasoning_meta(
                     state=plugin_state,
                     session_id=real_session_id,

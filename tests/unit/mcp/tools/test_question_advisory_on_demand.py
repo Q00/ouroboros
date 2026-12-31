@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,7 +10,7 @@ import pytest
 
 from ouroboros.bigbang.interview import InterviewRound, InterviewState
 from ouroboros.config import get_question_advisory_mode
-from ouroboros.config.untrusted_env import is_untrusted_env_denied_key
+from ouroboros.config.loader import _load_env_file
 from ouroboros.core.types import Result
 from ouroboros.gui.interview_assist import RecordingInterviewHandler
 from ouroboros.mcp.tools.authoring_handlers import InterviewHandler
@@ -103,8 +104,17 @@ async def test_the_console_still_receives_the_code_fact_request(tmp_path: Path) 
     assert request["question"] == "What format?"
 
 
-def test_a_project_env_file_cannot_turn_the_panel_on() -> None:
-    assert is_untrusted_env_denied_key("OUROBOROS_QUESTION_ADVISORY")
+def test_a_project_env_file_cannot_turn_the_panel_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OUROBOROS_QUESTION_ADVISORY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("OUROBOROS_QUESTION_ADVISORY=every_question\n", encoding="utf-8")
+
+    _load_env_file(env_file, trusted=False)
+
+    assert "OUROBOROS_QUESTION_ADVISORY" not in os.environ
+    assert get_question_advisory_mode() == "on_demand"
 
 
 @pytest.mark.parametrize(
