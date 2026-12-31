@@ -470,11 +470,42 @@ class _Removal:
 class _RemovalPlan:
     """Keep retained paths reachable and select each recursive removal once."""
 
-    def __init__(self) -> None:
+    def __init__(self, data: Path, project: Path, *, keep_data: bool) -> None:
         self.manual_cleanup: list[str] = []
         self._roots: set[Path] = set()
         self._required: set[tuple[int, int]] = set()
         self._candidates: dict[Path, _Removal] = {}
+        self.data_routes: tuple[Path, ...] = (data,)
+        self._shared_root: Path | None = None
+
+        # Classify the project before discovering any integration targets.
+        # When both names reach home data, only the home policy owns them.
+        if project.exists():
+            try:
+                if project.samefile(data):
+                    self._shared_root = data.resolve(strict=True)
+                    if project != data:
+                        self.data_routes = (data, project)
+                else:
+                    self.add(project)
+            except FileNotFoundError:
+                # A project can exist without a home data directory.
+                self.add(project)
+            except (OSError, RuntimeError, ValueError):
+                self.manual_cleanup.append(
+                    f"Project config ({project} — could not verify directory identity)"
+                )
+
+        if keep_data:
+            self.retain_data()
+        elif data.exists():
+            for route in self.data_routes:
+                self.add(route)
+
+    def retain_data(self) -> None:
+        """Keep the entire route through each name, including managed ancestors."""
+        for route in self.data_routes:
+            self.protect(route)
 
     @staticmethod
     def _entry_id(path: Path) -> tuple[int, int]:
@@ -556,6 +587,9 @@ class _RemovalPlan:
 
     def select(self) -> dict[Path, _Removal]:
         """Only a recursive removal covers entries below it."""
+        # A retained registration can also prevent removal of the shared tree.
+        if self._shared_root is not None and not self.can_remove(self._shared_root):
+            self.retain_data()
         entries: dict[Path, Path] = {}
         for path, removal in self._candidates.items():
             if self.can_remove(path, entry_only=True):
@@ -568,6 +602,19 @@ class _RemovalPlan:
             for entry, path in entries.items()
             if not trees.intersection(entry.parents)
         }
+
+    def home_tree(self, selected: dict[Path, _Removal]) -> Path | None:
+        """Identify the selected recursive operation that owns the data removal."""
+        for path, removal in selected.items():
+            if removal.operation != "rmtree":
+                continue
+            if path in self.data_routes:
+                return path
+            # A managed parent may already cover the shared directory. Its
+            # resolved location identifies coverage, never a new deletion target.
+            if self._shared_root is not None and self._shared_root.is_relative_to(removal.entry):
+                return path
+        return None
 
 
 # ── CLI Command ──────────────────────────────────────────────────
@@ -612,11 +659,11 @@ def uninstall(
     console.print("\n[bold red]Ouroboros Uninstall[/bold red]\n")
 
     targets: list[str] = []
-    plan = _RemovalPlan()
-    manual_cleanup = plan.manual_cleanup
     data_dir = Path.home() / ".ouroboros"
-    if keep_data:
-        plan.protect(data_dir)
+    cwd = Path.cwd()
+    ooo_dir = cwd / ".ouroboros"
+    plan = _RemovalPlan(data_dir, ooo_dir, keep_data=keep_data)
+    manual_cleanup = plan.manual_cleanup
 
     # OPENCODE_CONFIG and OPENCODE_CONFIG_DIR need not share an ancestor.
     config_dir = opencode_config_dir()
@@ -721,7 +768,6 @@ def uninstall(
         targets.append("Codex MCP config (~/.codex/config.toml — may be unreadable)")
 
     rules, skills = _codex_artifact_paths()
-    cwd = Path.cwd()
     claude_md = cwd / "CLAUDE.md"
     remove_claude_md = False
     try:
@@ -733,34 +779,12 @@ def uninstall(
     except OSError:
         pass
 
-    ooo_dir = cwd / ".ouroboros"
-    # Home data follows --keep-data even when reached through a project path.
-    remove_project = False
-    shared_data = False
-    if ooo_dir != data_dir and ooo_dir.exists():
-        try:
-            shared_data = ooo_dir.samefile(data_dir)
-            # A shared destination may have two distinct directory entries.
-            remove_project = not shared_data or (
-                not keep_data and not ooo_dir.parent.samefile(data_dir.parent)
-            )
-        except FileNotFoundError:
-            # A project can exist without a home data directory.
-            remove_project = True
-        except OSError:
-            manual_cleanup.append(
-                f"Project config ({ooo_dir} — could not verify directory identity)"
-            )
     for path in rules:
         plan.add(path, rule=True)
     for path in skills:
         plan.add(path)
-    if remove_project:
-        plan.add(ooo_dir)
     if remove_bridge_dir:
         plan.add(bridge_dir)
-    if not keep_data and data_dir.exists():
-        plan.add(data_dir)
     selected = plan.select()
 
     if any(path in selected and not selected[path].is_directory_link for path in rules + skills):
@@ -768,8 +792,9 @@ def uninstall(
     for skill in skills:
         if skill in selected and selected[skill].is_directory_link:
             targets.append(selected[skill].describe("Codex skill", str(skill)))
-    if ooo_dir in selected and remove_project:
-        targets.append(selected[ooo_dir].describe("Project config", str(ooo_dir)))
+    if ooo_dir in selected and ooo_dir != data_dir:
+        label = "Shared data" if ooo_dir in plan.data_routes else "Project config"
+        targets.append(selected[ooo_dir].describe(label, str(ooo_dir)))
 
     if bridge_dir in selected:
         targets.append(selected[bridge_dir].describe("OpenCode bridge plugin", str(bridge_dir)))
@@ -849,6 +874,16 @@ def uninstall(
         if any("CLAUDE.md" in t for t in targets):
             failed.append("CLAUDE.md block")
 
+    # A real skill or bridge directory can contain a traversal link. Decide
+    # the shared removal before deleting either those parents or the links.
+    home_tree = plan.home_tree(selected)
+    if home_tree is not None:
+        removal = selected.pop(home_tree)
+        if not _remove_data_dir(dry_run=False, data_dir=removal.entry):
+            failed.append("~/.ouroboros/")
+            plan.retain_data()
+            selected = plan.select()
+
     # Leave links in place until the real directories have been processed.
     paths = {path: item.entry for path, item in selected.items() if not item.is_directory_link}
     if bridge_dir in paths:
@@ -861,23 +896,12 @@ def uninstall(
     if (rules or skills) and not _remove_codex_artifacts(dry_run=False, paths=(rules, skills)):
         failed.append("~/.codex/ rules/skills")
 
-    if remove_project and not shared_data and ooo_dir in paths:
+    if ooo_dir not in plan.data_routes and ooo_dir in paths:
         if not _remove_project_dir(paths[ooo_dir].parent, dry_run=False):
             failed.append(f"{ooo_dir}/")
 
-    # A real project entry can be the home directory behind a home link.
-    home_tree = ooo_dir if shared_data and ooo_dir in paths else data_dir
-    shared_removal_failed = False
-    if not keep_data and home_tree in paths:
-        if not _remove_data_dir(dry_run=False, data_dir=paths[home_tree]):
-            failed.append("~/.ouroboros/")
-            shared_removal_failed = shared_data
-
     for path, item in selected.items():
         if not item.is_directory_link:
-            continue
-        if shared_removal_failed and path in (data_dir, ooo_dir):
-            # Preserve access to whatever remains of the shared directory.
             continue
         try:
             if item.operation == "rmdir":

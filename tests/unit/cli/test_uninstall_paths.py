@@ -75,6 +75,117 @@ def test_shared_directory_entries(tmp_path: Path, layout: str, keep: bool) -> No
             assert os.path.lexists(path) == keep
 
 
+@pytest.mark.parametrize("home_link", [False, True], ids=["project-link", "home-link"])
+@pytest.mark.parametrize("route", ["skill", "parent", "chain", "parents"])
+@pytest.mark.parametrize("mode", ["keep", "remove", "denied"])
+def test_shared_routes_survive_retention_and_failure(
+    tmp_path: Path, home_link: bool, route: str, mode: str
+) -> None:
+    home = Path.home() / ".ouroboros"
+    project = Path.cwd() / ".ouroboros"
+    alias, real = (home, project) if home_link else (project, home)
+    real.mkdir()
+    (real / "state").write_bytes(b"saved")
+    skill = Path.home() / ".codex/skills/ouroboros"
+    bridge = tmp_path / "opencode/plugins/ouroboros-bridge"
+    chain = [skill, bridge] if route in {"chain", "parents"} else [skill]
+    nested = route in {"parent", "parents"}
+    target = real
+    for directory in chain:
+        hop = directory / "route" if nested else directory
+        _link(hop, target)
+        target = hop
+    _link(alias, target)
+    # The rule is independent even when the skill's parent has to survive.
+    rule = Path.home() / ".codex/rules/ouroboros.md"
+    rule.parent.mkdir()
+    rule.write_bytes(b"independent")
+
+    runner = CliRunner()
+    flags = ["--keep-data"] if mode == "keep" else []
+    preview = runner.invoke(app, [*flags, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert home.samefile(project) and rule.is_file()
+    assert ("Data directory" in preview.output) == (mode != "keep")
+    assert ("Codex skill" in preview.output) == (not nested and mode != "keep")
+    assert ("OpenCode bridge plugin" in preview.output) == (bridge in chain and mode != "keep")
+
+    removed = []
+    rmtree = shutil.rmtree
+
+    def remove(path: Path) -> None:
+        removed.append(path)
+        if mode == "denied" and path == real:
+            raise PermissionError("busy")
+        rmtree(path)
+
+    with patch("ouroboros.cli.commands.uninstall.shutil.rmtree", side_effect=remove):
+        result = runner.invoke(app, [*flags, "--yes"])
+    assert result.exit_code == (1 if mode == "denied" else 0), result.output
+    assert not rule.exists()
+    if mode == "remove":
+        assert removed[0] == real
+        assert removed.count(real) == 1
+        assert not any(os.path.lexists(path) for path in [home, project, *chain])
+    else:
+        assert removed == ([] if mode == "keep" else [real])
+        assert home.samefile(project)
+        assert (alias / "state").read_bytes() == b"saved"
+
+
+@pytest.mark.parametrize("layout", ["nested", "from-home", "two-links"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_managed_tree_covering_shared_data(layout: str, denied: bool) -> None:
+    skill = Path.home() / ".codex/skills/ouroboros"
+    home = Path.home() / ".ouroboros"
+    cwd = {"nested": skill, "from-home": Path.home(), "two-links": Path.cwd()}[layout]
+    project = cwd / ".ouroboros"
+    target = project if layout == "nested" else skill
+    target.mkdir(parents=True)
+    _link(home, target)
+    if layout == "two-links":
+        _link(project, target)
+    assert home.samefile(project)
+    with (
+        patch.object(Path, "cwd", return_value=cwd),
+        patch("ouroboros.cli.commands.uninstall.shutil.rmtree", wraps=shutil.rmtree) as remove,
+    ):
+        if denied:
+            remove.side_effect = PermissionError("busy")
+        result = CliRunner().invoke(app, ["--yes"])
+    assert result.exit_code == (1 if denied else 0), result.output
+    remove.assert_called_once_with(skill)
+    if denied:
+        assert home.samefile(project)
+    else:
+        assert not any(os.path.lexists(path) for path in (home, project, skill))
+
+
+@pytest.mark.parametrize("invalid", [False, True], ids=["write-failure", "malformed"])
+def test_retained_config_keeps_shared_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bool
+) -> None:
+    home = Path.home() / ".ouroboros"
+    project = Path.cwd() / ".ouroboros"
+    skill = Path.home() / ".codex/skills/ouroboros"
+    bridge = home / "plugins/ouroboros-bridge"
+    bridge.mkdir(parents=True)
+    _link(skill, home)
+    _link(project, skill)
+    config = tmp_path / "opencode.json"
+    original = b"{" if invalid else json.dumps({"plugins": [str(bridge)]}).encode()
+    config.write_bytes(original)
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(home))
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+    with patch(
+        "ouroboros.cli.commands.uninstall._write_opencode_uninstall_config", return_value=False
+    ):
+        result = CliRunner().invoke(app, ["--yes"])
+    assert result.exit_code == 1, result.output
+    assert config.read_bytes() == original and bridge.is_dir()
+    assert home.samefile(project)
+
+
 @pytest.mark.parametrize("owner", ["home", "project", "skill", "bridge"])
 def test_independent_directory_link_removes_only_the_entry(tmp_path: Path, owner: str) -> None:
     link = {
