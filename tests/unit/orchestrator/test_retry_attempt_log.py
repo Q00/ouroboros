@@ -132,6 +132,8 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("duration_ms: 900", "duration_ms: 200"),
         ("observed:\n  duration_ms: 900", "observed:\n  duration_ms: 200"),
         ("# duration_ms 900", "# duration_ms 200"),
+        ("✖ p95 exceeds 100 ms (900 ms)", "✖ p95 exceeds 100 ms (200 ms)"),
+        ("✓ warm-up 900ms\n1 failed", "✓ warm-up 200ms\n1 failed"),
         ("Time:        9 s", "Time:        2 s"),
         ("   Start at  10:00:00", "   Start at  10:00:09"),
         ("✖ p95 900ms", "✖ p95 200ms"),
@@ -344,6 +346,36 @@ def test_a_wrap_inside_an_encoded_character_leaks_nothing(encode: Any, prefix: s
         for padding in (0, *range(1_900, 2_000, 9)):
             shown = worker_output_tail(f"{echo}\n" + "x" * padding, spec)
             assert ending not in "".join(shown.replace(prefix, "").split())
+
+
+@pytest.mark.parametrize("cut", ["\n", "\nE   ", "\x1b[31m", "\x1b[0m\r\n> "])
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("newline", ["%0A", "\\n", "\\x0a", "\\u000a", "\\U0000000a", "&#10;"])
+def test_an_encoded_character_cut_anywhere_leaks_nothing(
+    newline: str, wide: bool, cut: str
+) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected_result\nSECRET_42"
+    )
+    printed = "".join(chr(ord(char) + 0xFEE0) for char in newline) if wide else newline
+    places = [{at} for at in range(1, len(printed))] + [set(range(1, len(printed)))]
+
+    for at in places:
+        broken = "".join((cut if i in at else "") + char for i, char in enumerate(printed))
+        for padding in (0, *range(1_975, 1_995, 3)):
+            output = f"expected_result{broken}SECRET_42\n" + "x" * padding
+            assert "SECRET" not in worker_output_tail(output, spec)
+
+
+@pytest.mark.parametrize("prefix", ["", "E   ", "- E "])
+def test_a_letter_after_a_cut_character_stays_part_of_the_value(prefix: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="SECT E RET_42"
+    )
+    printed = f"SEC%5\n{prefix}4%20\n{prefix}E \x1b[0m%2\n{prefix}0RET_42\n"
+
+    for padding in (0, *range(1_975, 1_998)):
+        assert "RET_42" not in worker_output_tail(printed + "x" * padding, spec)
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

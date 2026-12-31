@@ -290,7 +290,12 @@ _RUN_NOISE = (
     ),
     # Go: "--- FAIL: TestX (0.01s)", and "FAIL example.com/x 0.312s" set with tabs.
     (re.compile(r"(?m)^((?:FAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
-    (re.compile(r"(?m)^( *--- (?:FAIL|PASS|SKIP): \S+) \(\d+\.\d{2}s\)$"), r"\1"),
+    (
+        re.compile(
+            r"(?m)^( *--- (?:FAIL|PASS|SKIP): (?:Test|Example|Fuzz|Benchmark)\S*) \(\d+\.\d{2}s\)$"
+        ),
+        r"\1",
+    ),
     # Jest, Vitest and Node, only next to the lines the runner prints around them:
     # a program can report a measurement of its own under the same name.
     (
@@ -303,9 +308,6 @@ _RUN_NOISE = (
     (re.compile(r"(?m)^ +Duration  \d+(?:\.\d+)?m?s \(transform \d.*\)$"), ""),
     (re.compile(r"(?m)^( +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
     (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
-    # The time after a listed test. Without brackets only a passing one is certain.
-    (re.compile(r"(?m)^( *[✓✔✕✖×√] .*?) \(\d+(?:\.\d+)? ?m?s\)$"), r"\1"),
-    (re.compile(r"(?m)^( *[✓✔√] .*?) \d+(?:\.\d+)?m?s$"), r"\1"),
     # Object addresses and the random directory a temp helper creates.
     (
         re.compile(
@@ -335,6 +337,15 @@ _RUN_NOISE = (
     # Headings padded to the terminal width.
     (re.compile(r"(?m)^([=_-])\1{2,} (.+?) \1{2,}$"), r"\2"),
 )
+# The time after a listed test, in the output of a runner that prints such lists.
+# Without that runner's summary the line can be a program's own measurement.
+_LISTED_TEST_TIME_RE = re.compile(
+    r"(?m)^( *[✓✔✕✖×√] .*?) (?:\(\d+(?:\.\d+)? ?m?s\)|\d+(?:\.\d+)?m?s)$"
+)
+_LISTING_RUNNER_RE = re.compile(
+    r"(?m)^(?:Snapshots: +\d.*\nTime: {2,}\d|[#ℹ] todo \d+\n[#ℹ] duration_ms \d"
+    r"| +Duration  \d+(?:\.\d+)?m?s \(transform \d)"
+)
 _MAX_LOG_ENTRY_CHARS = 600
 
 
@@ -351,6 +362,8 @@ def _same_output(first: str, second: str) -> bool:
 
 
 def _without_run_noise(text: str) -> str:
+    if _LISTING_RUNNER_RE.search(text):
+        text = _LISTED_TEST_TIME_RE.sub(r"\1", text)
     for pattern, replacement in _RUN_NOISE:
         text = pattern.sub(replacement, text)
     return text

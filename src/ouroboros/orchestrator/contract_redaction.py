@@ -60,18 +60,28 @@ _LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
 _LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWF][^\S\n]+|[+>~-][^\S\n]?))+")
 # Everything ``str.splitlines`` ends a line at.
 _LINE_BREAK_RE = re.compile("\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
-# An encoded character that a wrapped line cuts in two, up to where it goes on:
-# past the break, styling, indentation and either one prefix or all of them.
+_STYLE = r"(?:\x1b\[[0-9;:]*m)"
+_CUT_ENCODING = (
+    # A character that needs more digits, or its end.
+    r"(\\(?:x[0-9a-fA-F]?|u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|[0-7]{0,2})|%[0-9a-fA-F]?"
+    r"|&(?:#[xX][0-9a-fA-F]{0,8}|#\d{0,8}|[a-zA-Z]{0,31})"
+    # The first bytes of a character that takes several, or half a surrogate pair.
+    r"|%[c-fC-F89abAB][0-9a-fA-F]|\\x[c-fC-F89abAB][0-9a-fA-F]|\\[23][0-7]{2}"
+    r"|\\u[dD][89abAB][0-9a-fA-F]{2})"
+)
+# An encoded character that styling or a wrapped line cuts in two, up to where it
+# goes on: past a break, styling, indentation and the prefixes of the line. A runner
+# opens every line alike, so each number of prefixes is one reading of the text.
 _SPLIT_ENCODING_RES = tuple(
     re.compile(
-        r"(?i:(\\(?:x[0-9a-f]{0,2}|u[0-9a-f]{0,7}|[0-7]{0,3})|%[0-9a-f]{0,2}"
-        r"|&(?:#x[0-9a-f]*|#\d*|[a-z]*)))"
-        r"(?:\x1b\[[0-9;:]*m)*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])"
-        r"(?:\x1b\[[0-9;:]*m|\s)*"
-        r"(?:(?:[EIWF](?=\s|\x1b)|[+>~-])(?:\x1b\[[0-9;:]*m|\s)*)" + prefixes
+        rf"{_CUT_ENCODING}(?:{_STYLE}*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
+        rf"(?:(?:[EIWF](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|{_STYLE}+)"
     )
-    for prefixes in ("?", "*")
+    for prefixes in ("{0}", "{0,1}", "{0,2}", "*")
 )
+# One character is cut at most between any two of its own, ten in the longest form
+# with a fixed length. More rounds than this are no reading of a printed value.
+_MAX_SPLIT_ROUNDS = 16
 # Private-use stand-ins for characters that open a line and may be a runner's
 # prefix or the text itself.
 _PREFIX_MARKS = {char: chr(0xE000 + index) for index, char in enumerate("EIWF+>~-")}
@@ -388,17 +398,18 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         if end > tail_start and not any(a < end and start < b for a, b in styling)
     )
     readings = [(text, tail_start, exact)]
+    plain = _single_forms(text)
     for pattern in _SPLIT_ENCODING_RES:
-        gaps = [(match.end(1), match.end()) for match in pattern.finditer(text)]
-        if gaps:
-            moved = _positions_without(gaps, [tail_start, *(at for span in exact for at in span)])
-            readings.append(
-                (
-                    replace_spans(text, gaps, ""),
-                    moved[0],
-                    list(zip(moved[1::2], moved[2::2], strict=True)),
-                )
-            )
+        joined, places = plain, [tail_start, *(at for span in exact for at in span)]
+        for _ in range(_MAX_SPLIT_ROUNDS):
+            gaps = [(match.end(1), match.end()) for match in pattern.finditer(joined)]
+            if not gaps:
+                break
+            joined, places = replace_spans(joined, gaps, ""), _positions_without(gaps, places)
+        else:
+            return HiddenValueReach.IN_TAIL
+        if len(joined) < len(text):
+            readings.append((joined, places[0], list(zip(places[1::2], places[2::2], strict=True))))
     found = {
         _reach_in_reading(*reading, targets, preserve_punctuation=keep) for reading in readings
     }
@@ -406,6 +417,16 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         if reach in found:
             return reach
     return HiddenValueReach.CLEAR
+
+
+def _single_forms(text: str) -> str:
+    """Replace full-width and similar characters one for one, so positions stay."""
+    forms = {
+        ord(char): form
+        for char in set(text)
+        if not char.isascii() and len(form := unicodedata.normalize("NFKC", char)) == 1
+    }
+    return text.translate(forms)
 
 
 def _positions_without(gaps: list[tuple[int, int]], positions: list[int]) -> list[int]:
