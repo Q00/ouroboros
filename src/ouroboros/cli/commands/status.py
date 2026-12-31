@@ -817,13 +817,25 @@ def _credential_provider_for_backend(backend: str) -> str | None:
 
 
 def _codex_auth_file_exists() -> bool:
-    auth_base = os.environ.get("CODEX_HOME")
-    if not auth_base:
-        home = os.environ.get("HOME")
-        if not home:
+    codex_home = os.environ.get("CODEX_HOME")
+    home = os.environ.get("HOME")
+    auth_dir = Path(codex_home) if codex_home else Path(home or "~") / ".codex"
+    uses_home = auth_dir.is_relative_to("~")
+    try:
+        if uses_home and os.name == "posix" and not home:
+            # POSIX expanduser treats HOME="" as /, unlike an unset HOME.
+            import pwd
+
+            account_home = pwd.getpwuid(os.getuid()).pw_dir
+            auth_dir = Path(account_home) / auth_dir.relative_to("~")
+        else:
+            auth_dir = auth_dir.expanduser()
+        # An empty account home or USERPROFILE must not select the working directory.
+        if uses_home and not auth_dir.is_absolute():
             return False
-        auth_base = str(Path(home).expanduser() / ".codex")
-    return (Path(auth_base).expanduser() / "auth.json").is_file()
+        return (auth_dir / "auth.json").is_file()
+    except (ImportError, KeyError, OSError, RuntimeError):
+        return False
 
 
 def _provider_env_key_present(provider: str) -> bool:
