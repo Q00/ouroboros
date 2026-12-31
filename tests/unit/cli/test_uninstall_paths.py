@@ -161,6 +161,164 @@ def test_managed_tree_covering_shared_data(layout: str, denied: bool) -> None:
         assert not any(os.path.lexists(path) for path in (home, project, skill))
 
 
+@pytest.mark.parametrize("owner", ["skill", "bridge"])
+@pytest.mark.parametrize("route", ["common", "one-sided", "nested"])
+@pytest.mark.parametrize("mode", ["keep", "remove", "data-failure", "parent-failure"])
+def test_partial_removal_with_a_route_inside_the_cover(
+    tmp_path: Path, owner: str, route: str, mode: str
+) -> None:
+    home = Path.home() / ".ouroboros"
+    project = Path.cwd() / ".ouroboros"
+    cover = (
+        Path.home() / ".codex/skills/ouroboros"
+        if owner == "skill"
+        else tmp_path / "opencode/plugins/ouroboros-bridge"
+    )
+    saved = cover / "saved"
+    saved.mkdir(parents=True)
+    marker = saved / "state"
+    marker.write_bytes(b"survivor")
+    first = saved / "first"
+    first.touch()
+    hop = cover / "hop"
+    _link(hop, saved)
+    if route == "nested":
+        _link(cover / "sub/entry", hop)
+        _link(home, cover / "sub/entry")
+    else:
+        _link(home, saved if route == "one-sided" else hop)
+    _link(project, hop)
+    rule = Path.home() / ".codex/rules/ouroboros.md"
+    rule.parent.mkdir(parents=True)
+    rule.touch()
+
+    # Force the unsafe traversal order independently of readdir order or UID.
+    attempts = []
+    rmtree = shutil.rmtree
+
+    def remove(path: Path) -> None:
+        attempts.append(path)
+        if mode == "data-failure":
+            if path == cover and os.path.lexists(hop):
+                if hop.is_junction():
+                    hop.rmdir()
+                else:
+                    hop.unlink()
+            first.unlink(missing_ok=True)
+            raise PermissionError("cannot delete state")
+        if mode == "parent-failure" and path == cover:
+            raise PermissionError("cannot delete parent")
+        rmtree(path)
+
+    flags = ["--keep-data"] if mode == "keep" else []
+    runner = CliRunner()
+    with patch("ouroboros.cli.commands.uninstall.shutil.rmtree", side_effect=remove):
+        preview = runner.invoke(app, [*flags, "--dry-run"])
+        assert preview.exit_code == 0, preview.output
+        assert not attempts and home.samefile(project) and rule.exists() and first.exists()
+        result = runner.invoke(app, [*flags, "--yes"])
+
+    assert result.exit_code == int(mode.endswith("failure")), result.output
+    assert ("partially removed" in result.output) == mode.endswith("failure")
+    assert not rule.exists()
+    if mode in {"keep", "data-failure"}:
+        assert attempts == ([] if mode == "keep" else [saved])
+        assert home.samefile(saved) and project.samefile(saved)
+        assert marker.read_bytes() == b"survivor"
+        assert first.exists() == (mode == "keep")
+    else:
+        assert attempts == [saved, cover]
+        assert not saved.exists()
+        assert cover.exists() == (mode == "parent-failure")
+        assert not os.path.lexists(home) and not os.path.lexists(project)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_failure_skips_targets_inside_the_attempted_tree(
+    monkeypatch: pytest.MonkeyPatch, split: bool
+) -> None:
+    skill = Path.home() / ".codex/skills/ouroboros"
+    saved = skill / "saved"
+    saved.mkdir(parents=True)
+    bridge = skill / "plugins/ouroboros-bridge"
+    bridge.mkdir(parents=True)
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(skill))
+    home = Path.home() / ".ouroboros"
+    project = Path.cwd() / ".ouroboros"
+    if split:
+        _link(skill / "hop", saved)
+    _link(home, skill / "hop" if split else saved)
+    _link(project, saved)
+    attempts = []
+    rmtree = shutil.rmtree
+
+    def remove(path: Path) -> None:
+        attempts.append(path)
+        if path == bridge:
+            rmtree(path)
+            return
+        raise PermissionError("busy")
+
+    with patch("ouroboros.cli.commands.uninstall.shutil.rmtree", side_effect=remove):
+        result = CliRunner().invoke(app, ["--yes"])
+    assert result.exit_code == 1, result.output
+    # The bridge is independent only if the failed operation was confined to saved.
+    assert attempts == ([saved, bridge] if split else [skill])
+    assert bridge.exists() == (not split)
+    assert home.samefile(saved) and project.samefile(saved)
+
+
+@pytest.mark.parametrize("internal_hop", [False, True])
+def test_shared_destination_outside_a_managed_cover_is_never_deleted(
+    tmp_path: Path, internal_hop: bool
+) -> None:
+    external = tmp_path / "external"
+    external.mkdir()
+    marker = external / "state"
+    marker.write_bytes(b"unmanaged")
+    skill = Path.home() / ".codex/skills/ouroboros"
+    skill.mkdir(parents=True)
+    hop = (external if internal_hop else skill) / "hop"
+    _link(hop, external)
+    home = Path.home() / ".ouroboros"
+    project = Path.cwd() / ".ouroboros"
+    _link(home, hop)
+    _link(project, hop)
+    with patch("ouroboros.cli.commands.uninstall.shutil.rmtree", wraps=shutil.rmtree) as remove:
+        result = CliRunner().invoke(app, ["--yes"])
+    assert result.exit_code == 0, result.output
+    remove.assert_called_once_with(skill)
+    assert marker.read_bytes() == b"unmanaged"
+    assert os.path.lexists(hop) == internal_hop
+    assert not any(os.path.lexists(path) for path in (home, project, skill))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_shared_data_containing_its_own_access_link_is_reported(nested: bool) -> None:
+    skill = Path.home() / ".codex/skills/ouroboros"
+    saved = skill / "saved" if nested else skill
+    saved.mkdir(parents=True)
+    hop = saved / "hop"
+    _link(hop, saved)
+    home = Path.home() / ".ouroboros"
+    project = Path.cwd() / ".ouroboros"
+    _link(home, hop)
+    _link(project, hop)
+    rule = Path.home() / ".codex/rules/ouroboros.md"
+    rule.parent.mkdir()
+    rule.touch()
+    runner = CliRunner()
+    with patch("ouroboros.cli.commands.uninstall.shutil.rmtree") as remove:
+        preview = runner.invoke(app, ["--dry-run"])
+        assert preview.exit_code == 0 and "Manual cleanup" in preview.output
+        assert rule.exists()
+        result = runner.invoke(app, ["--yes"])
+    assert result.exit_code == 1 and "partially removed" in result.output
+    remove.assert_not_called()
+    assert home.samefile(saved) and project.samefile(saved)
+    assert not rule.exists()
+
+
 @pytest.mark.parametrize("invalid", [False, True], ids=["write-failure", "malformed"])
 def test_retained_config_keeps_shared_routes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bool

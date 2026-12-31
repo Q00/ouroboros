@@ -477,6 +477,7 @@ class _RemovalPlan:
         self._candidates: dict[Path, _Removal] = {}
         self.data_routes: tuple[Path, ...] = (data,)
         self._shared_root: Path | None = None
+        self._shared_dependencies: set[tuple[int, int]] = set()
 
         # Classify the project before discovering any integration targets.
         # When both names reach home data, only the home policy owns them.
@@ -496,6 +497,15 @@ class _RemovalPlan:
                     f"Project config ({project} — could not verify directory identity)"
                 )
 
+        if self._shared_root is not None:
+            # Capture both routes while every intermediate entry still exists.
+            try:
+                for route in self.data_routes:
+                    self._record_dependencies(route, self._shared_dependencies)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print_warning("Could not verify shared data routes — skipping uninstall.")
+                raise typer.Exit(1) from exc
+
         if keep_data:
             self.retain_data()
         elif data.exists():
@@ -504,8 +514,12 @@ class _RemovalPlan:
 
     def retain_data(self) -> None:
         """Keep the entire route through each name, including managed ancestors."""
-        for route in self.data_routes:
-            self.protect(route)
+        if self._shared_root is None:
+            self.protect(self.data_routes[0])
+            return
+        self._roots.update(self.data_routes)
+        self._roots.add(self._shared_root)
+        self._required.update(self._shared_dependencies)
 
     @staticmethod
     def _entry_id(path: Path) -> tuple[int, int]:
@@ -527,6 +541,9 @@ class _RemovalPlan:
         except FileNotFoundError:
             return  # A stale registration has no live destination.
         self._roots.update((path, destination))
+        self._record_dependencies(path, self._required)
+
+    def _record_dependencies(self, path: Path, required: set[tuple[int, int]]) -> None:
         pending = [path]
         while pending:
             current = pending.pop()
@@ -536,9 +553,9 @@ class _RemovalPlan:
                     parent = step.parent.resolve(strict=True)
                 elif step.is_symlink() or step.is_junction():
                     entry = self._entry_id(step)
-                    if entry in self._required:
+                    if entry in required:
                         continue
-                    self._required.add(entry)
+                    required.add(entry)
                     parent = step.parent.resolve(strict=True)
                     # Follow one hop at a time. resolve() alone hides intermediate links.
                     pending.append(parent / step.readlink())
@@ -546,7 +563,7 @@ class _RemovalPlan:
                     continue
                 # These ancestors must survive, but their siblings and other
                 # children are still eligible for cleanup.
-                self._required.update(self._entry_id(p) for p in (parent, *parent.parents))
+                required.update(self._entry_id(p) for p in (parent, *parent.parents))
 
     def _overlaps(self, path: Path) -> bool:
         return any(path.is_relative_to(root) or root.is_relative_to(path) for root in self._roots)
@@ -586,12 +603,31 @@ class _RemovalPlan:
             self.manual_cleanup.append(f"{path} — could not verify location")
 
     def select(self) -> dict[Path, _Removal]:
-        """Only a recursive removal covers entries below it."""
+        """Select the same authorized entries for preview and confirmation."""
         # A retained registration can also prevent removal of the shared tree.
         if self._shared_root is not None and not self.can_remove(self._shared_root):
             self.retain_data()
+        selected = self._select_entries()
+        if (
+            self._shared_root is not None
+            and self._home_tree(selected) is not None
+            and self._entry_id(self._shared_root) in self._shared_dependencies
+        ):
+            # There is no safe split if the data itself contains a required
+            # hop. This does not apply to links to an unmanaged external tree.
+            self.manual_cleanup.append(
+                f"Shared data ({self._shared_root} contains its own access route)"
+            )
+            self.retain_data()
+            return self._select_entries()
+        return selected
+
+    def _select_entries(self, *, exclude: Path | None = None) -> dict[Path, _Removal]:
+        """Only a recursive removal covers entries below it."""
         entries: dict[Path, Path] = {}
         for path, removal in self._candidates.items():
+            if exclude is not None and removal.entry.is_relative_to(exclude):
+                continue
             if self.can_remove(path, entry_only=True):
                 entries.setdefault(removal.entry, path)
         trees = {
@@ -603,7 +639,7 @@ class _RemovalPlan:
             if not trees.intersection(entry.parents)
         }
 
-    def home_tree(self, selected: dict[Path, _Removal]) -> Path | None:
+    def _home_tree(self, selected: dict[Path, _Removal]) -> Path | None:
         """Identify the selected recursive operation that owns the data removal."""
         for path, removal in selected.items():
             if removal.operation != "rmtree":
@@ -615,6 +651,35 @@ class _RemovalPlan:
             if self._shared_root is not None and self._shared_root.is_relative_to(removal.entry):
                 return path
         return None
+
+    def remove_home(self, selected: dict[Path, _Removal]) -> bool:
+        """Consume the data operation once and leave only safe work for the caller."""
+        owner = self._home_tree(selected)
+        if owner is None:
+            return True
+
+        cover = selected[owner].entry
+        target = cover
+        # Only split an authorized tree when removing it could cut off a
+        # surviving data directory. An external link grants no such authority.
+        if (
+            self._shared_root is not None
+            and cover in self._shared_root.parents
+            and self._entry_id(cover) in self._shared_dependencies
+        ):
+            target = self._shared_root
+        else:
+            del selected[owner]
+
+        # A failed rmtree may already have removed entries. Decide the fallback
+        # now, excluding the attempted subtree even if it contained other targets.
+        self.retain_data()
+        independent = self._select_entries(exclude=target)
+        if _remove_data_dir(dry_run=False, data_dir=target):
+            return True
+        selected.clear()
+        selected.update(independent)
+        return False
 
 
 # ── CLI Command ──────────────────────────────────────────────────
@@ -874,15 +939,8 @@ def uninstall(
         if any("CLAUDE.md" in t for t in targets):
             failed.append("CLAUDE.md block")
 
-    # A real skill or bridge directory can contain a traversal link. Decide
-    # the shared removal before deleting either those parents or the links.
-    home_tree = plan.home_tree(selected)
-    if home_tree is not None:
-        removal = selected.pop(home_tree)
-        if not _remove_data_dir(dry_run=False, data_dir=removal.entry):
-            failed.append("~/.ouroboros/")
-            plan.retain_data()
-            selected = plan.select()
+    if not plan.remove_home(selected):
+        failed.append("~/.ouroboros/")
 
     # Leave links in place until the real directories have been processed.
     paths = {path: item.entry for path, item in selected.items() if not item.is_directory_link}
