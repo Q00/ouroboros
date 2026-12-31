@@ -1074,6 +1074,37 @@ class TestConfigValidate:
             result = runner.invoke(app, ["validate"])
         assert result.exit_code == 0
 
+    @pytest.mark.parametrize(
+        ("backend", "field"),
+        [("codex", "codex_cli_path"), ("claude", "cli_path"), ("gemini", "gemini_cli_path")],
+    )
+    def test_validate_expands_home_in_cli_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, field: str
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        # Keep the working directory separate so stripping "~/" fails this test.
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        monkeypatch.chdir(work_dir)
+        config = tmp_path / ".ouroboros" / "config.yaml"
+        config.parent.mkdir()
+        binary = tmp_path / "private-bin" / backend
+        binary.parent.mkdir()
+        binary.touch()
+
+        def validate(path: str) -> Result:
+            data = {"orchestrator": {"runtime_backend": backend, field: path}}
+            config.write_text(yaml.safe_dump(data), encoding="utf-8")
+            return runner.invoke(app, ["validate"])
+
+        assert validate(str(binary)).exit_code == 0
+        assert validate(f"~/private-bin/{backend}").exit_code == 0
+        missing = validate("~/private-bin/missing")
+        assert missing.exit_code == 1
+        assert f"orchestrator.{field} does not exist" in missing.output
+        assert "private-bin" not in missing.output
+
     def test_missing_cli_path_exits_nonzero(self, tmp_path: Path) -> None:
         """validate should exit 1 when CLI path doesn't exist."""
         config = {
