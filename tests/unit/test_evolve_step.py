@@ -594,6 +594,7 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
     claim_prepared = asyncio.Event()
     claim_cancelled = asyncio.Event()
     release_claim_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
     enqueue_started = asyncio.Event()
 
     class ControlledEvolveHandler:
@@ -608,6 +609,7 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
             except asyncio.CancelledError:
                 claim_cancelled.set()
                 await release_claim_cleanup.wait()
+                cleanup_finished.set()
                 raise
 
     async def block_before_acceptance(**_kwargs):  # type: ignore[no-untyped-def]
@@ -637,6 +639,7 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
         with pytest.raises(asyncio.CancelledError):
             await pending
 
+        assert cleanup_finished.is_set()
         assert manager._started_job_ids == set()
         assert manager._tasks == {}
         assert manager._runner_tasks == {}
