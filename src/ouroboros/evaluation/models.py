@@ -514,6 +514,9 @@ class EvaluationContext:
     # The product's other criteria, evaluated separately. A judge that sees only
     # ``current_ac`` reads behavior another criterion requires as a violation.
     other_criteria: tuple[str, ...] = ()
+    # Verification values of the whole Seed (``hidden_seed_values``) that the
+    # evidence of a written check must not repeat.
+    hidden_values: tuple[str, ...] = ()
 
 
 def render_other_criteria(context: EvaluationContext) -> str:

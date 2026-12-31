@@ -13,7 +13,7 @@ import pytest
 from ouroboros.core.errors import ProviderError
 from ouroboros.core.types import Result
 from ouroboros.evaluation import EvaluationPipeline, PipelineConfig, SemanticConfig
-from ouroboros.evaluation.authored_check import MAX_ATTEMPTS, author_check
+from ouroboros.evaluation.authored_check import MAX_ATTEMPTS, _Run, author_check
 from ouroboros.evaluation.consensus import build_consensus_prompt
 from ouroboros.evaluation.models import (
     AcceptanceState,
@@ -25,7 +25,7 @@ from ouroboros.evaluation.models import (
 from ouroboros.evaluation.semantic import build_evaluation_prompt
 from ouroboros.runtime.exec_sandbox import sandbox_unavailable_reason
 
-pytestmark = pytest.mark.skipif(
+needs_sandbox = pytest.mark.skipif(
     sandbox_unavailable_reason() is not None, reason="checks run only inside the sandbox"
 )
 
@@ -35,6 +35,7 @@ CONTEXT = EvaluationContext(
     current_ac="greets",
     artifact="done",
     other_criteria=("never shouts",),
+    hidden_values=("hello",),
 )
 APPROVING = SemanticResult(
     score=0.95,
@@ -78,6 +79,7 @@ async def _check(author: _Author, project: Path) -> CheckResult | None:
     return await author_check(author, "judge", CONTEXT, project)
 
 
+@needs_sandbox
 async def test_a_passing_check_is_evidence_and_leaves_the_project_alone(project: Path) -> None:
     check = await _check(_Author("grep hello greeting.txt && echo x > greeting.txt"), project)
 
@@ -85,6 +87,7 @@ async def test_a_passing_check_is_evidence_and_leaves_the_project_alone(project:
     assert (project / "greeting.txt").read_text() == "hello\n"
 
 
+@needs_sandbox
 async def test_a_check_that_passes_without_the_product_is_refused(project: Path) -> None:
     author = _Author("true", "grep hello greeting.txt")
     check = await _check(author, project)
@@ -94,6 +97,7 @@ async def test_a_check_that_passes_without_the_product_is_refused(project: Path)
     assert await _check(_Author("true"), project) is None
 
 
+@needs_sandbox
 async def test_a_faulty_check_is_repaired_instead_of_failing_the_product(project: Path) -> None:
     author = _Author("grep Hello greeting.txt || { echo no match; exit 1; }", "grep hello *.txt")
     check = await _check(author, project)
@@ -102,6 +106,39 @@ async def test_a_faulty_check_is_repaired_instead_of_failing_the_product(project
     assert "no match" in author.seen[1]
 
 
+@needs_sandbox
+async def test_only_the_same_script_failing_again_confirms_a_defect(project: Path) -> None:
+    # Another script that fails is a first failure, whatever its author claims.
+    other = _Author("grep bye *.txt", "!grep ciao *.txt", "grep hello *.txt")
+    check = await _check(other, project)
+    assert check is not None and check.passed
+
+    # An empty script stands for the one that failed.
+    check = await _check(_Author("grep bye *.txt", "!"), project)
+    assert check is not None and check.executed and not check.passed
+
+    # A result that changes between runs decides nothing.
+    runs = AsyncMock(side_effect=[_Run(1, "no"), _Run(0, "yes"), _Run(1, "no"), _Run(1, "no")])
+    with patch("ouroboros.evaluation.authored_check._run", runs):
+        assert await _check(_Author("flaky", "!", "flaky"), project) is None
+
+
+@needs_sandbox
+async def test_a_control_that_never_finishes_proves_nothing(project: Path) -> None:
+    runs = AsyncMock(side_effect=[_Run(0, ""), _Run(None, "timeout")] * MAX_ATTEMPTS)
+    with patch("ouroboros.evaluation.authored_check._run", runs):
+        assert await _check(_Author("wait"), project) is None
+
+
+@needs_sandbox
+async def test_the_evidence_repeats_no_hidden_value_of_the_seed(project: Path) -> None:
+    check = await _check(_Author("cat greeting.txt; grep -q hello greeting.txt"), project)
+
+    assert check is not None and check.passed
+    assert "hello" not in repr(check)
+
+
+@needs_sandbox
 async def test_only_a_confirmed_failure_rejects(project: Path) -> None:
     confirmed = await _check(_Author("grep bye *.txt", "!grep bye *.txt"), project)
     doubtful = _Author("grep bye *.txt")
@@ -114,6 +151,7 @@ async def test_only_a_confirmed_failure_rejects(project: Path) -> None:
     assert claimed is not None and claimed.passed
 
 
+@needs_sandbox
 async def test_one_failed_model_call_does_not_leave_the_criterion_unverified(
     project: Path,
 ) -> None:
@@ -132,6 +170,7 @@ async def test_one_failed_model_call_does_not_leave_the_criterion_unverified(
     assert check is not None and check.passed
 
 
+@needs_sandbox
 @pytest.mark.parametrize(
     ("scripts", "state"),
     [
@@ -155,6 +194,7 @@ async def test_the_pipeline_decides_instead_of_reporting_unverified(
     assert result.acceptance_state is state
 
 
+@needs_sandbox
 async def test_executed_evidence_needs_no_written_check(project: Path) -> None:
     author = _Author("false")
     pipeline = EvaluationPipeline(

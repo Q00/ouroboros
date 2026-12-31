@@ -35,6 +35,7 @@ from ouroboros.evaluation.models import (
     derive_acceptance_state,
     review_scope,
 )
+from ouroboros.evaluation.seed_redaction import hidden_seed_values
 from ouroboros.mcp.errors import MCPAuthError, MCPServerError, MCPTimeoutError, MCPToolError
 from ouroboros.mcp.job_manager import JobLinks, JobManager
 from ouroboros.mcp.telemetry_boundary import (
@@ -856,7 +857,8 @@ class EvaluateHandler:
                         working_dir=str(working_dir),
                         error=str(exc),
                     )
-            seed_checks = await seed_command_evidence(contracts, working_dir)
+            hidden = hidden_seed_values(seed.acceptance_criteria if seed is not None else ())
+            seed_checks = await seed_command_evidence(contracts, working_dir, hidden=hidden)
             recorded_checks = tuple(
                 recorded + declared
                 for recorded, declared in zip(recorded_checks, seed_checks, strict=True)
@@ -867,7 +869,8 @@ class EvaluateHandler:
                 semantic=SemanticConfig(
                     model=get_llm_model_for_role("semantic_evaluation", backend=backend)
                 ),
-                project_dir=working_dir,
+                # Without a criterion there is nothing a written check could decide.
+                project_dir=working_dir if acceptance_criteria else None,
             )
             pipeline = EvaluationPipeline(llm_adapter, config)
 
@@ -893,6 +896,7 @@ class EvaluateHandler:
                     contracts=contracts,
                     emit_terminal_telemetry=emit_terminal_telemetry,
                     recorded_checks=recorded_checks,
+                    hidden_values=hidden,
                     shares_stage1=mechanical_config.has_commands,
                 )
 
@@ -909,6 +913,7 @@ class EvaluateHandler:
                 artifact_bundle=artifact_bundle,
                 executor_backend=executor_backend,
                 recorded_checks=recorded_checks[0] if acceptance_criteria else (),
+                hidden_values=hidden,
             )
             result = await pipeline.evaluate(context)
 
@@ -1060,6 +1065,7 @@ class EvaluateHandler:
         emit_terminal_telemetry: bool = True,
         recorded_checks: tuple[tuple[CheckResult, ...], ...] = (),
         shares_stage1: bool = True,
+        hidden_values: tuple[str, ...] = (),
     ) -> Result[MCPToolResult, MCPServerError]:
         """Evaluate each AC individually and return an aggregated checklist (#366).
 
@@ -1110,6 +1116,7 @@ class EvaluateHandler:
                 artifact_bundle=artifact_bundle,
                 executor_backend=executor_backend,
                 recorded_checks=recorded[index],
+                hidden_values=hidden_values,
                 other_criteria=(*acceptance_criteria[:index], *acceptance_criteria[index + 1 :]),
             )
             return await pipeline.evaluate(  # type: ignore[attr-defined]
@@ -1138,6 +1145,7 @@ class EvaluateHandler:
             artifact_bundle=artifact_bundle,
             executor_backend=executor_backend,
             recorded_checks=recorded[0],
+            hidden_values=hidden_values,
             other_criteria=acceptance_criteria[1:],
         )
         # With no project command there is nothing to run once and share, so

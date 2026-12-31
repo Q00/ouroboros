@@ -18,11 +18,9 @@ from ouroboros.config.models import ExecutionConfig
 from ouroboros.core.errors import ConfigError
 from ouroboros.core.seed import AcceptanceCriterionSpec
 from ouroboros.evaluation.models import CheckResult, CheckType
+from ouroboros.evaluation.seed_redaction import hidden_seed_values, readable_tail
 from ouroboros.orchestrator.verify_command_runner import VerifyRun, run_with_shell
 
-_OUTPUT_TAIL_CHARS = 500
-# Beyond this the output is not shown; the verdict still counts.
-_MAX_REDACTED_CHARS = 200_000
 # What a POSIX shell returns when it found no command to run or could not run it.
 _NOT_RUNNABLE = {126, 127}
 
@@ -35,27 +33,6 @@ def _undecided(reason: str) -> CheckResult:
         passed=True,
         message=f"Seed verification command decided nothing: {reason}",
     )
-
-
-def _readable_tail(output: str, hidden: Sequence[str]) -> str:
-    """The end of the output without any hidden value of the Seed, removed before the cut."""
-    from ouroboros.orchestrator.contract_redaction import (
-        contains_transformed_hidden_contract_value,
-        contains_unsupported_terminal_control,
-        redact_hidden_contract_values,
-    )
-    from ouroboros.orchestrator.decomposition_policy import redact_and_truncate_text
-
-    if (
-        len(output) > _MAX_REDACTED_CHARS
-        or contains_unsupported_terminal_control(output)
-        or contains_transformed_hidden_contract_value(output, hidden)
-    ):
-        return ""
-    readable = redact_and_truncate_text(
-        redact_hidden_contract_values(output, hidden), max_chars=len(output) + 1_000
-    )
-    return readable[-_OUTPUT_TAIL_CHARS:]
 
 
 async def _observe(
@@ -125,16 +102,22 @@ def _judge(
         # worker, and a worker must not see the values it is graded against.
         details={
             "return_code": observed.returncode,
-            "stdout_tail": _readable_tail(observed.output, hidden),
+            "stdout_tail": readable_tail(observed.output, hidden),
         },
         executed=True,
     )
 
 
 async def seed_command_evidence(
-    contracts: Sequence[AcceptanceCriterionSpec | None], working_dir: Path
+    contracts: Sequence[AcceptanceCriterionSpec | None],
+    working_dir: Path,
+    *,
+    hidden: Sequence[str] = (),
 ) -> tuple[tuple[CheckResult, ...], ...]:
-    """Run each declared command once, in order; aligned with ``contracts``."""
+    """Run each declared command once, in order; aligned with ``contracts``.
+
+    ``hidden`` adds the values of criteria that are not evaluated here.
+    """
     from ouroboros.orchestrator.verify_cwd import resolve_verify_command_cwd
     from ouroboros.orchestrator.verify_shell import resolve_verify_shell
 
@@ -149,12 +132,7 @@ async def seed_command_evidence(
         return tuple(() for _ in contracts)
     route = resolve_verify_shell()
     root = str(working_dir)
-    hidden = tuple(
-        value
-        for spec in declared
-        for value in (spec.verify_command, spec.output_assertion)
-        if value
-    )
+    hidden = (*hidden, *hidden_seed_values(declared))
     artifacts = tuple(dict.fromkeys(path for spec in declared for path in spec.expected_artifacts))
     observed: dict[tuple[str | None, str], VerifyRun | str] = {}
     evidence: list[tuple[CheckResult, ...]] = []
@@ -162,7 +140,12 @@ async def seed_command_evidence(
         if spec is None or not spec.verify_command:
             evidence.append(())
             continue
-        key = (spec.verify_command, resolve_verify_command_cwd(root, spec)[0])
+        directory, unusable = resolve_verify_command_cwd(root, spec)
+        if unusable is not None:
+            # The directory returned with an error is the root, not this one's.
+            evidence.append((_undecided("its directory cannot be used"),))
+            continue
+        key = (spec.verify_command, str(Path(directory).resolve()))
         if key not in observed:
             observed[key] = (
                 await _observe(

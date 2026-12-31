@@ -96,6 +96,40 @@ async def test_one_run_answers_every_criterion_and_shows_none_of_their_values(
     assert not any(value in repr(checks) for value in ("total-42", "count-19", "lost-7"))
 
 
+@pytest.mark.parametrize("missing_first", [False, True])
+async def test_a_missing_directory_never_borrows_the_roots_result(
+    tmp_path: Path, missing_first: bool
+) -> None:
+    specs = [_spec("echo good"), _spec("echo good", verify_cwd="absent")]
+    if missing_first:
+        specs.reverse()
+
+    executed = [check.executed for (check,) in await seed_command_evidence(specs, tmp_path)]
+
+    assert executed == ([False, True] if missing_first else [True, False])
+
+
+async def test_overlapping_hidden_values_leave_no_part_behind(tmp_path: Path) -> None:
+    specs = [
+        _spec("cat out.txt", output_assertion="status READY"),
+        _spec("cat out.txt", output_assertion="READY SECRET-42"),
+    ]
+    (tmp_path / "out.txt").write_text("status READY SECRET-42", encoding="utf-8")
+
+    checks = await seed_command_evidence(specs, tmp_path)
+
+    assert all(check.passed for (check,) in checks)
+    assert "SECRET" not in repr(checks)
+
+
+async def test_values_of_criteria_not_evaluated_here_stay_hidden(tmp_path: Path) -> None:
+    ((check,),) = await seed_command_evidence(
+        (_spec("echo SECRET-42"),), tmp_path, hidden=("SECRET-42",)
+    )
+
+    assert check.passed and "SECRET-42" not in repr(check)
+
+
 async def test_criteria_that_share_a_command_run_it_once(tmp_path: Path) -> None:
     log = tmp_path / "log"
     root = tmp_path / "project"
