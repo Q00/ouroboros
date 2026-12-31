@@ -44,7 +44,7 @@ _ESCAPED_TERMINAL_CONTROL_RE = re.compile(
     r")"
 )
 _ESCAPED_WHITESPACE_RE = re.compile(
-    r"(?ix)\\(?:n|r|t|x0[9ad]|u000[9ad]|U0000000[9ad]|0(?:11|12|15))"
+    r"(?ix)\\(?:n|r|t|f|v|x0[9ad]|u000[9ad]|U0000000[9ad]|0(?:11|12|15))"
 )
 _ESCAPED_UNICODE_RE = re.compile(
     r"\\(?:x(?P<byte>[0-9a-fA-F]{2})|u(?P<short>[0-9a-fA-F]{4})|U(?P<long>[0-9a-fA-F]{8}))"
@@ -72,10 +72,11 @@ _CUT_ENCODING = (
 # An encoded character that styling or a wrapped line cuts in two, up to where it
 # goes on: past a break, styling, indentation and the prefixes of the line. A runner
 # opens every line alike, so each number of prefixes is one reading of the text.
+# Decoding a break or styling that was escaped more than once leaves backslashes.
 _SPLIT_ENCODING_RES = tuple(
     re.compile(
-        rf"{_CUT_ENCODING}(?:{_STYLE}*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
-        rf"(?:(?:[EIWF](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|{_STYLE}+)"
+        rf"{_CUT_ENCODING}(?:(?:{_STYLE}|\\)*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
+        rf"(?:(?:[EIWF](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|(?:\\*{_STYLE})+)"
     )
     for prefixes in ("{0}", "{0,1}", "{0,2}", "*")
 )
@@ -194,7 +195,8 @@ def _decode_escaped_byte_runs(text: str) -> str | None:
 def _decode_escaped_whitespace(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         token = match.group(0).lower()
-        if token in {r"\n", r"\x0a", r"\u000a", r"\u0000000a", r"\012"}:
+        # A form feed and a vertical tab end a line too.
+        if token in {r"\n", r"\f", r"\v", r"\x0a", r"\u000a", r"\u0000000a", r"\012"}:
             return "\n"
         if token in {r"\r", r"\x0d", r"\u000d", r"\u0000000d", r"\015"}:
             return "\r"
@@ -398,18 +400,14 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         if end > tail_start and not any(a < end and start < b for a, b in styling)
     )
     readings = [(text, tail_start, exact)]
-    plain = _single_forms(text)
     for pattern in _SPLIT_ENCODING_RES:
-        joined, places = plain, [tail_start, *(at for span in exact for at in span)]
-        for _ in range(_MAX_SPLIT_ROUNDS):
-            gaps = [(match.end(1), match.end()) for match in pattern.finditer(joined)]
-            if not gaps:
-                break
-            joined, places = replace_spans(joined, gaps, ""), _positions_without(gaps, places)
-        else:
+        rejoined = _rejoined(text, tail_start, exact, pattern)
+        if rejoined is None:
             return HiddenValueReach.IN_TAIL
-        if len(joined) < len(text):
-            readings.append((joined, places[0], list(zip(places[1::2], places[2::2], strict=True))))
+        if rejoined[0] is text:
+            # No encoded character is cut, however many prefixes a line has.
+            break
+        readings.append(rejoined)
     found = {
         _reach_in_reading(*reading, targets, preserve_punctuation=keep) for reading in readings
     }
@@ -417,6 +415,55 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         if reach in found:
             return reach
     return HiddenValueReach.CLEAR
+
+
+def _rejoined(
+    text: str, tail_start: int, exact: list[tuple[int, int]], pattern: re.Pattern[str]
+) -> tuple[str, int, list[tuple[int, int]]] | None:
+    """Join cut encoded characters and decode, in turns, until neither changes the text.
+
+    What cuts a character can be encoded itself, and joining one can reveal the next.
+    Returns ``text`` itself when nothing is cut and ``None`` when no end is found.
+    """
+    current, cut = _single_forms(text), False
+    for _ in range(_MAX_SPLIT_ROUNDS):
+        previous = current
+        if gaps := [(match.end(1), match.end()) for match in pattern.finditer(current)]:
+            cut = True
+            tail_start, *places = _positions_without(
+                gaps, [tail_start, *(at for span in exact for at in span)]
+            )
+            exact = list(zip(places[::2], places[1::2], strict=True))
+            current = replace_spans(current, gaps, "")
+        decoded = _decode_contract_encodings(current)
+        if decoded is None:
+            return None
+        if decoded != current:
+            head = _decode_contract_encodings(current[:tail_start])
+            tail = _decode_contract_encodings(current[tail_start:])
+            if head is None or tail is None:
+                return None
+            tail_start = max(0, min(len(head), len(decoded) - len(tail)))
+            exact = _spans_after_decoding(current, exact, len(decoded))
+            current = decoded
+        if current == previous:
+            return (current, tail_start, exact) if cut else (text, tail_start, exact)
+    return None
+
+
+def _spans_after_decoding(
+    text: str, spans: list[tuple[int, int]], decoded_length: int
+) -> list[tuple[int, int]]:
+    """Map ordered spans; none when an encoded character crosses one of their ends."""
+    bounds = [0, *(at for span in spans for at in span), len(text)]
+    lengths = []
+    for start, end in itertools.pairwise(bounds):
+        piece = _decode_contract_encodings(text[start:end])
+        if piece is None:
+            return []
+        lengths.append(len(piece))
+    *places, total = itertools.accumulate(lengths)
+    return list(zip(places[::2], places[1::2], strict=True)) if total == decoded_length else []
 
 
 def _single_forms(text: str) -> str:

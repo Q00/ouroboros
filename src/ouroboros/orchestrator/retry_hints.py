@@ -277,7 +277,9 @@ def _has_terminal_hermes_configuration_error(result: ACExecutionResult) -> bool:
 
 # Text a check runner prints differently on every run of the same failure. Only
 # recognised forms are listed: a bare time, path or hex number can be the very
-# value under test, and removing it would hide a worker's progress.
+# value under test, and removing it would hide a worker's progress. That includes the
+# time after a listed test and generated names in a temp directory: a repeat that
+# differs only there costs the remaining attempts, never a fix in progress.
 _RUN_NOISE = (
     # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
     (
@@ -308,7 +310,7 @@ _RUN_NOISE = (
     (re.compile(r"(?m)^ +Duration  \d+(?:\.\d+)?m?s \(transform \d.*\)$"), ""),
     (re.compile(r"(?m)^( +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
     (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
-    # Object addresses and the random directory a temp helper creates.
+    # Object addresses.
     (
         re.compile(
             r"(<(?:[\w.]+ object|(?:function|generator object|coroutine object) [\w.<>]+))"
@@ -316,15 +318,7 @@ _RUN_NOISE = (
         ),
         r"\1",
     ),
-    # Only beneath a temp root, and only a name that looks generated.
-    (
-        re.compile(
-            r"(?<![\w.~/-])((?:/private)?(?:/var)?/tmp|(?:/private)?/var/folders/\w+/\w+/T)/"
-            r"(?:tmp(?=[a-z]*\d)[a-z0-9]{8}"
-            r"|tmp\.(?=\w*\d)(?=\w*[a-z])(?=\w*[A-Z])[A-Za-z0-9]{8,})(?=[/\s'\":]|$)"
-        ),
-        r"\1",
-    ),
+    # The numbered directory of a pytest run.
     (re.compile(r"(/pytest-of-[^/\s]+)/pytest-\d+(?=/)"), r"\1"),
     # A log line's leading timestamp. Without a level after it, it can be a value.
     (
@@ -336,15 +330,6 @@ _RUN_NOISE = (
     ),
     # Headings padded to the terminal width.
     (re.compile(r"(?m)^([=_-])\1{2,} (.+?) \1{2,}$"), r"\2"),
-)
-# The time after a listed test, in the output of a runner that prints such lists.
-# Without that runner's summary the line can be a program's own measurement.
-_LISTED_TEST_TIME_RE = re.compile(
-    r"(?m)^( *[✓✔✕✖×√] .*?) (?:\(\d+(?:\.\d+)? ?m?s\)|\d+(?:\.\d+)?m?s)$"
-)
-_LISTING_RUNNER_RE = re.compile(
-    r"(?m)^(?:Snapshots: +\d.*\nTime: {2,}\d|[#ℹ] todo \d+\n[#ℹ] duration_ms \d"
-    r"| +Duration  \d+(?:\.\d+)?m?s \(transform \d)"
 )
 _MAX_LOG_ENTRY_CHARS = 600
 
@@ -362,8 +347,6 @@ def _same_output(first: str, second: str) -> bool:
 
 
 def _without_run_noise(text: str) -> str:
-    if _LISTING_RUNNER_RE.search(text):
-        text = _LISTED_TEST_TIME_RE.sub(r"\1", text)
     for pattern, replacement in _RUN_NOISE:
         text = pattern.sub(replacement, text)
     return text

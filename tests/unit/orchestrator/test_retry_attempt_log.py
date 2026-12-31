@@ -84,8 +84,8 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
             "--- FAIL: TestX (0.20s)\nFAIL\nFAIL\texample.com/x\t0.518s\nFAIL",
         ),
         (
-            "  ✕ adds (5 ms)\nSnapshots:   0 total\nTime:        1.2 s",
-            "  ✕ adds (7 ms)\nSnapshots:   0 total\nTime:        2.4 s",
+            "  ✕ adds\nSnapshots:   0 total\nTime:        1.2 s",
+            "  ✕ adds\nSnapshots:   0 total\nTime:        2.4 s",
         ),
         ("# todo 0\n# duration_ms 41.2", "# todo 0\n# duration_ms 39.8"),
         (
@@ -96,8 +96,6 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
             "not ok 1 - adds\n  ---\n  duration_ms: 1.23\n  type: 'test'",
             "not ok 1 - adds\n  ---\n  duration_ms: 4.5\n  type: 'test'",
         ),
-        ("no file /tmp/tmp.aB1cD2eF3g/x.json", "no file /tmp/tmp.zZ9yY8xX7w/x.json"),
-        ("no file /tmp/tmpab12cd34/x.json", "no file /tmp/tmpzz98yy76/x.json"),
         ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
         ("2027-01-01T10:00:00Z ERROR boom", "2027-01-01T10:04:31Z ERROR boom"),
     ],
@@ -145,6 +143,11 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("FAILED suites/pytest-7/test.py", "FAILED suites/pytest-8/test.py"),
         ("diff /project/tmp/tmp.expected", "diff /project/tmp/tmp.received"),
         ("diff /tmp/tmp.expected", "diff /tmp/tmp.received"),
+        ("no /tmp/tmpcase900x/file", "no /tmp/tmpcase200x/file"),
+        (
+            "✖ p95 exceeds 100 ms (900 ms)\n# todo 0\n# duration_ms 41.2",
+            "✖ p95 exceeds 100 ms (200 ms)\n# todo 0\n# duration_ms 41.2",
+        ),
         ("diff /project/tmp/tmpab12cd34", "diff /project/tmp/tmpzz98yy76"),
         ("FAILED test_a\n" + "x" * 1986, "FAILED test_b\n" + "x" * 1986),
         ("FAILED test_a\n" + "pad\n" * 600, "FAILED test_b\n" + "pad\n" * 496 + "yy"),
@@ -311,7 +314,9 @@ def test_a_wrapped_and_prefixed_value_leaks_nothing(prefix: str, width: int) -> 
         assert "SECRET" not in worker_output_tail(f"{echo}\n" + "x" * padding, spec)
 
 
-@pytest.mark.parametrize("line_break", ["\r", "\r\n", "\\r", "\v", "\f", "\x85", "\u2028"])
+@pytest.mark.parametrize(
+    "line_break", ["\r", "\r\n", "\\r", "\\f", "\\v", "\v", "\f", "\x85", "\u2028"]
+)
 def test_a_prefix_after_any_line_break_leaks_nothing(line_break: str) -> None:
     spec = AcceptanceCriterionSpec(
         description="ac", verify_command="check.py", output_assertion="expected SECRET_42"
@@ -376,6 +381,20 @@ def test_a_letter_after_a_cut_character_stays_part_of_the_value(prefix: str) -> 
 
     for padding in (0, *range(1_975, 1_998)):
         assert "RET_42" not in worker_output_tail(printed + "x" * padding, spec)
+
+
+@pytest.mark.parametrize("cut", ["\nE   ", "\x1b[31m", "\x1b[0m\n- E "])
+@pytest.mark.parametrize("layers", [1, 2, 3])
+def test_a_cut_that_is_encoded_itself_leaks_nothing(layers: int, cut: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected SECRET_42"
+    )
+    printed = f"expected%2{cut}0SECRET_42"
+    for _ in range(layers):
+        printed = json.dumps(printed)
+
+    for padding in (0, *range(1_975, 1_995)):
+        assert "SECRET" not in worker_output_tail(f"{printed}\n" + "0" * padding, spec)
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:
