@@ -189,3 +189,57 @@ def test_saved_cli_fallback_and_catalog(tmp_path, monkeypatch):
     config = OuroborosConfig.model_validate({"orchestrator": {"vibe_cli_path": sys.executable}})
     monkeypatch.setattr(loader, "load_config", lambda: config)
     assert loader.get_vibe_cli_path() == sys.executable
+
+
+async def test_cli_packaged_skill(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from ouroboros.orchestrator.adapter import AgentMessage
+
+    dispatch = AsyncMock(return_value=(AgentMessage(type="result", content="handled"),))
+    runtime = VibeCliRuntime(cli_path=sys.executable, cwd=tmp_path, skill_dispatcher=dispatch)
+    messages = [m async for m in runtime.execute_task("ooo run seed.yaml")]
+    dispatch.assert_awaited_once()
+    request = dispatch.await_args.args[0]
+    assert request.mcp_tool == "ouroboros_start_execute_seed"
+    assert request.mcp_args["seed_path"] == "seed.yaml"
+    assert messages[-1].content == "handled"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable fixture")
+async def test_cli_resume_handle_and_system_prompt(tmp_path):
+    exe = tmp_path / "vibe"
+    exe.write_text(f"""#!{sys.executable}
+import sys
+prompt = sys.stdin.read()
+if "follow-up" in prompt:
+    assert "--resume=demo" in sys.argv
+    assert not any(arg.startswith("--model=") for arg in sys.argv)
+else:
+    assert "workspace instructions" in prompt and "initial task" in prompt
+    assert "--model=fixture" in sys.argv
+print('{{"type":"message","role":"assistant","sessionId":"demo","content":[{{"type":"text","text":"ok"}}]}}')
+""")
+    exe.chmod(0o700)
+    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path, model="fixture")
+    first = [
+        m
+        async for m in runtime.execute_task("initial task", system_prompt="workspace instructions")
+    ]
+    assert not first[-1].is_error
+    handle = first[-1].resume_handle
+    assert handle is not None
+    second = [m async for m in runtime.execute_task("follow-up", resume_handle=handle)]
+    assert not second[-1].is_error
+    assert second[-1].data["session_id"] == "demo"
+
+
+def test_cli_workflow_dry_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(
+        app,
+        ["run", "workflow", str(FIXTURE), "--runtime", "vibe", "--orchestrator", "--dry-run"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Dry run mode" in result.stdout
+    assert not list(tmp_path.iterdir())

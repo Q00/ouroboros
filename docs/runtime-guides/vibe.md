@@ -9,8 +9,8 @@ with `uv run` while working in the Ouroboros repository.
 ## Desktop · local Code session
 
 1. Install [Vibe Desktop](https://docs.mistral.ai/vibe/code/desktop), sign in,
-   choose **Code** and start a local session in your repository. Desktop has
-   its own engine. You can use this path without installing Vibe CLI or
+   choose **Code** and start a local session in your repository. Desktop shares
+   the core agent engine with CLI. You can use this path without installing Vibe CLI or
    configuring a separate completion provider.
 2. In the selected conversation open **+ → Terminal** as described in
    [Follow and inspect work](https://docs.mistral.ai/vibe/code/desktop/follow-work).
@@ -95,3 +95,29 @@ Start a new CLI session, check `/mcp`, and ask Vibe to use
 `ouroboros_session_status` for an existing session. The server inherits
 your Ouroboros configuration. Use an absolute executable path if PATH
 differs. Remove the registration with `vibe mcp remove ouroboros`.
+
+## Capability and regression map
+
+Checked 2027-01-01 KST against Mistral's [Desktop session model](https://docs.mistral.ai/vibe/code/desktop),
+[local terminal](https://docs.mistral.ai/vibe/code/desktop/follow-work),
+[programmatic CLI](https://docs.mistral.ai/vibe/code/cli/work-with-cli)
+and the installed CLI 3.2.10 help. Compare the
+[runtime matrix](../runtime-capability-matrix.md), especially Codex CLI
+(the shared worker lifecycle) and Grok Build (execution-only selection).
+Test names below are in `tests/unit/test_vibe.py` unless indicated.
+
+| Reference behavior | Desktop local Code | CLI worker | Regression evidence |
+| --- | --- | --- | --- |
+| Codex Seed input and preview | Validate the Seed and project root, print only worker fields. The user controls submission. | Accept the workflow runtime selector and preview without launching a child. | `test_desktop_local_seed`, `test_desktop_rejects_invalid_or_wrong_workspace`, `test_cli_workflow_dry_run` |
+| Grok-style runtime setup and health | No executable selection. Desktop runs the command in the chosen local terminal and does not embed the CLI. | Save runtime and preserve independent completion settings. Resolve executable override, saved path and PATH. | `test_setup`, `test_health_follows_executable_precedence`, `test_saved_cli_fallback_and_catalog`, Vibe cases in `tests/unit/test_runtime_setup_credentials_boundary.py` |
+| Codex system instructions, model and tool policy | The user selects the conversation and reviews actions in the app. Terminal output cannot set app policies. | Compose instructions on stdin. Translate approval and advisory tool flags. Use configured aliases without live model discovery. | `test_cli_policies_and_model`, `test_cli_resume_handle_and_system_prompt` |
+| Codex streamed answers, tool evidence and errors | Inspect changes in the conversation. The terminal handoff returns no agent event stream. | Convert completed messages and paired tool events. Require an answer and successful exit. | `test_cli_subprocess`, `test_shell_evidence`, `test_no_assistant_answer_is_failure` |
+| Codex targeted resume and skill dispatch | Reopen the conversation in Desktop. No worker handle or skill router is attached to printed text. | Capture session ID and resume by handle. Route packaged skills before spawning Vibe. | `test_cli_resume_handle_and_system_prompt`, `test_cli_packaged_skill` |
+
+The Desktop command in `cli/commands/run.py` ends before execution, so it
+cannot populate the orchestrator's acceptance tree, event store, checkpoints
+or dashboard. The CLI adapter in `orchestrator/vibe_cli_runtime.py` feeds
+the shared runner. Evaluation, exit conditions and dashboard updates are
+runner responsibilities. The adapter tests do not demonstrate a complete
+evaluated workflow. Neither path supplies a standalone completion API for
+interviews. The optional MCP registration above applies to CLI chat only.
