@@ -119,3 +119,19 @@ async def test_codex_early_failure_preserves_child_status(tmp_path):
     assert result.data["returncode"] == 3
     assert result.data["error_type"] == "CodexCliError"
     assert result.content == "bad option"
+
+
+@pytest.mark.parametrize("backend", ["goose", "megacode"])
+async def test_sibling_workers_propagate_interrupted_stdin(tmp_path, backend):
+    exe = tmp_path / backend
+    exe.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("{backend} fixture")
+else:
+    assert sys.stdin.buffer.read(1) == b"x"
+""")
+    exe.chmod(0o700)
+    runtime = create_agent_runtime(backend=backend, cli_path=exe, cwd=tmp_path)
+    with pytest.raises((BrokenPipeError, ConnectionResetError)):
+        await runtime.execute_task_to_result(LARGE_PROMPT)

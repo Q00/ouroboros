@@ -3778,11 +3778,12 @@ class CodexCliRuntime:
                 try:
                     stdin.write(composed_prompt.encode("utf-8"))
                     await stdin.drain()
+                    stdin.close()
                 except (BrokenPipeError, ConnectionResetError) as exc:
+                    if not track_attempt:
+                        raise
                     if self._runtime_backend == "codex":
                         codex_input_error = type(exc).__name__
-                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                    stdin.close()
             if process.stdout is not None:
                 async for line in self._iter_stream_lines(
                     process.stdout,
