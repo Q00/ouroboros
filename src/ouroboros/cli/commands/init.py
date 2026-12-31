@@ -1164,7 +1164,7 @@ def start(
             help=(
                 "Agent runtime backend for the workflow execution step after seed generation "
                 "(claude, codex, opencode, hermes, gemini, copilot, goose, kiro, "
-                "pi, gjc, antigravity, grok, or zcode)."
+                "pi, gjc, antigravity, vibe, grok, or zcode)."
             ),
             case_sensitive=False,
         ),

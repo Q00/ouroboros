@@ -115,6 +115,7 @@ class TestCreateAgentRuntime:
             "omp",
             "gjc",
             "antigravity",
+            "vibe",
             "grok",
         ],
     )

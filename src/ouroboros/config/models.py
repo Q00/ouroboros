@@ -528,6 +528,8 @@ VALID_RUNTIME_BACKENDS = frozenset(
         "gjc_cli",
         "antigravity",
         "agy",
+        "vibe",
+        "vibe_cli",
         "grok",
         "grok_cli",
         "grok_build",
@@ -656,6 +658,10 @@ class OrchestratorConfig(BaseModel, frozen=True):
             - Absolute path: /path/to/agy
             - ~ expansion: ~/.local/bin/agy
             - None: Resolve from PATH at runtime (or OUROBOROS_ANTIGRAVITY_CLI_PATH)
+        vibe_cli_path: Path to the Mistral Vibe CLI binary (``vibe``). Supports:
+            - Absolute path: /path/to/vibe
+            - ~ expansion: ~/.local/bin/vibe
+            - None: Resolve from PATH at runtime (or OUROBOROS_VIBE_CLI_PATH)
         grok_cli_path: Path to the Grok Build CLI binary (``grok``). Supports:
             - Absolute path: /path/to/grok
             - ~ expansion: ~/.local/bin/grok
@@ -709,6 +715,7 @@ class OrchestratorConfig(BaseModel, frozen=True):
         "omp",
         "gjc",
         "antigravity",
+        "vibe",
         "grok",
         "zcode",
         "megacode",
@@ -756,6 +763,7 @@ class OrchestratorConfig(BaseModel, frozen=True):
     omp_cli_path: str | None = None
     gjc_cli_path: str | None = None
     antigravity_cli_path: str | None = None
+    vibe_cli_path: str | None = None
     grok_cli_path: str | None = None
     ourocode_cli_path: str | None = None
     zcode_cli_path: str | None = None
@@ -792,6 +800,7 @@ class OrchestratorConfig(BaseModel, frozen=True):
         "omp_cli_path",
         "gjc_cli_path",
         "antigravity_cli_path",
+        "vibe_cli_path",
         "grok_cli_path",
         "ourocode_cli_path",
         "zcode_cli_path",

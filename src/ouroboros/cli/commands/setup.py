@@ -66,9 +66,12 @@ from ouroboros.cli.commands.ooo_bridges import (
 )
 from ouroboros.cli.commands.setup_atomic_restore import restore_hermes, restore_hermes_receipt
 from ouroboros.cli.commands.setup_completion import print_setup_completion
+from ouroboros.cli.commands.setup_runtime_only import setup_antigravity as _setup_antigravity
+from ouroboros.cli.commands.setup_runtime_only import setup_grok as _setup_grok
 from ouroboros.cli.commands.setup_runtime_only import (
     setup_runtime_only_backend as _setup_runtime_only_backend,
 )
+from ouroboros.cli.commands.setup_runtime_only import setup_vibe as _setup_vibe
 from ouroboros.cli.formatters import console
 from ouroboros.cli.formatters.panels import (
     print_error,
@@ -428,32 +431,19 @@ def _detect_runtimes() -> dict[str, str | None]:
         "gjc"
     )
 
-    # Antigravity (agy): explicit-path config first, then PATH.
-    try:
-        from ouroboros.config import get_antigravity_cli_path
+    from ouroboros import config
 
-        antigravity_path = get_antigravity_cli_path()
-    except Exception:
-        antigravity_path = None
-    runtimes["antigravity"] = antigravity_path or shutil.which("agy")
-
-    # Grok Build (grok): explicit-path config first, then PATH.
-    try:
-        from ouroboros.config import get_grok_cli_path
-
-        grok_path = get_grok_cli_path()
-    except Exception:
-        grok_path = None
-    runtimes["grok"] = grok_path or shutil.which("grok")
-
-    # Zcode: app-bundle/config path first, then a PATH wrapper/binary.
-    try:
-        from ouroboros.config import get_zcode_cli_path
-
-        zcode_path = get_zcode_cli_path()
-    except Exception:
-        zcode_path = None
-    runtimes["zcode"] = zcode_path or shutil.which("zcode")
+    for backend, binary, resolve in (
+        ("antigravity", "agy", config.get_antigravity_cli_path),
+        ("vibe", "vibe", config.get_vibe_cli_path),
+        ("grok", "grok", config.get_grok_cli_path),
+        ("zcode", "zcode", config.get_zcode_cli_path),
+    ):
+        try:
+            configured = resolve()
+        except Exception:
+            configured = None
+        runtimes[backend] = configured or shutil.which(binary)
 
     return runtimes
 
@@ -3845,28 +3835,6 @@ def _setup_host() -> bool:
     return setup_host(sys.modules[__name__])
 
 
-def _setup_antigravity(
-    antigravity_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
-) -> None:
-    """Configure Ouroboros for the Antigravity CLI (``agy``) runtime."""
-    _setup_runtime_only_backend(
-        "antigravity",
-        antigravity_path,
-        "antigravity_cli_path",
-        llm_backend=llm_backend,
-        non_interactive=non_interactive,
-    )
-
-
-def _setup_grok(
-    grok_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
-) -> None:
-    """Configure Ouroboros for the Grok Build CLI (``grok``) runtime."""
-    _setup_runtime_only_backend(
-        "grok", grok_path, "grok_cli_path", llm_backend=llm_backend, non_interactive=non_interactive
-    )
-
-
 def _setup_zcode(zcode_path: str) -> None:
     """Configure Ouroboros for the Zcode CLI runtime."""
     _setup_runtime_only_backend("zcode", zcode_path, "zcode_cli_path")
@@ -4701,7 +4669,7 @@ def setup(
         typer.Option(
             "--runtime",
             "-r",
-            help="Runtime backend to configure (claude, claude-sdk, claude-cli, codex, opencode, hermes, gemini, goose, kiro, copilot, pi, omp, gjc, antigravity, grok, zcode, megacode, host).",
+            help="Runtime backend to configure (claude, claude-sdk, claude-cli, codex, opencode, hermes, gemini, goose, kiro, copilot, pi, omp, gjc, antigravity, vibe, grok, zcode, megacode, host).",
         ),
     ] = None,
     non_interactive: Annotated[
@@ -4727,7 +4695,9 @@ def setup(
     ] = "auto",
     llm_backend: Annotated[
         str | None,
-        typer.Option("--llm-backend", help="Grok/Antigravity completion provider or deferred."),
+        typer.Option(
+            "--llm-backend", help="Vibe/Grok/Antigravity completion provider or deferred."
+        ),
     ] = None,
     preserve_existing_llm: Annotated[
         bool,
@@ -4855,8 +4825,10 @@ def setup(
         "grok",
         "grok_cli",
         "grok_build",
+        "vibe",
+        "vibe_cli",
     ):
-        raise typer.BadParameter("--llm-backend requires Grok or Antigravity setup.")
+        raise typer.BadParameter("--llm-backend requires Vibe, Grok or Antigravity setup.")
 
     # Validate selection
     if selected in ("claude", "claude_code"):
@@ -5012,6 +4984,14 @@ def setup(
         _setup_antigravity(
             antigravity_path, llm_backend=llm_backend, non_interactive=non_interactive
         )
+    elif selected in ("vibe", "vibe_cli"):
+        vibe_path = available.get("vibe")
+        if not vibe_path:
+            print_error(
+                "Install mistral-vibe or set OUROBOROS_VIBE_CLI_PATH to the vibe executable."
+            )
+            raise typer.Exit(1)
+        _setup_vibe(vibe_path, llm_backend=llm_backend, non_interactive=non_interactive)
     elif selected in ("grok", "grok_cli", "grok_build"):
         grok_path = available.get("grok")
         if not grok_path:

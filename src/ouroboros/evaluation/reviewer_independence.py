@@ -65,6 +65,7 @@ _BACKEND_VENDOR: dict[str, str] = {
     "copilot": "openai",
     "gemini": "google",
     "antigravity": "google",
+    "vibe": "mistral",
     "grok": "xai",
     "opencode": "opencode",
     "hermes": "hermes",

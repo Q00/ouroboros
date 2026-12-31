@@ -45,6 +45,9 @@ def test_runtime_only_tools(isolated_home: Path, monkeypatch) -> None:
     cards = _cards(monkeypatch, {})
     assert cards["goose"]["integration"]["state"] == "runtime"
     assert cards["goose"]["installed"] is False
+    vibe = _cards(monkeypatch, {"vibe": "/home/user/.local/bin/vibe"})["vibe"]
+    assert vibe["installed"] is True
+    assert vibe["integration"]["state"] == "runtime"
     antigravity = _cards(monkeypatch, {"antigravity": "/home/user/.local/bin/agy"})["antigravity"]
     assert antigravity["installed"] is True
     assert antigravity["integration"]["state"] == "runtime"

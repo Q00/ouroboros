@@ -173,7 +173,7 @@ Controls how Ouroboros launches and communicates with the agent runtime backend.
 
 ```yaml
 orchestrator:
-  runtime_backend: claude       # "claude" | "claude_mcp" | "codex" | "opencode" | "hermes" | "gemini" | "kiro" | "copilot" | "pi" | "omp" | "gjc" | "antigravity" | "grok" | "zcode"
+  runtime_backend: claude       # "claude" | "claude_mcp" | "codex" | "opencode" | "hermes" | "gemini" | "kiro" | "copilot" | "pi" | "omp" | "gjc" | "antigravity" | "vibe" | "grok" | "zcode"
   permission_mode: acceptEdits  # "default" | "acceptEdits" | "bypassPermissions"
   opencode_permission_mode: bypassPermissions
   max_parallel_workers: 3       # Maximum concurrent AC workers
@@ -191,7 +191,7 @@ orchestrator:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `runtime_backend` | `"claude_mcp"` \| `"claude"` \| `"codex"` \| `"opencode"` \| `"hermes"` \| `"gemini"` \| `"kiro"` \| `"copilot"` \| `"pi"` \| `"omp"` \| `"gjc"` \| `"antigravity"` \| `"grok"` \| `"zcode"` | `"claude"` | The agent runtime backend used for workflow execution. `claude` is the default Agent SDK runtime in an MCP 1.x environment. `claude_mcp` is the explicit out-of-process CLI worker used by the isolated MCP 2 server. Overridable via `OUROBOROS_AGENT_RUNTIME`. See [runtime capability matrix](runtime-capability-matrix.md). |
+| `runtime_backend` | `"claude_mcp"` \| `"claude"` \| `"codex"` \| `"opencode"` \| `"hermes"` \| `"gemini"` \| `"kiro"` \| `"copilot"` \| `"pi"` \| `"omp"` \| `"gjc"` \| `"antigravity"` \| `"vibe"` \| `"grok"` \| `"zcode"` | `"claude"` | The agent runtime backend used for workflow execution. `claude` is the default Agent SDK runtime in an MCP 1.x environment. `claude_mcp` is the explicit out-of-process CLI worker used by the isolated MCP 2 server. Overridable via `OUROBOROS_AGENT_RUNTIME`. See [runtime capability matrix](runtime-capability-matrix.md). |
 | `permission_mode` | `"default"` \| `"acceptEdits"` \| `"bypassPermissions"` | `"acceptEdits"` | Stored permission preference. Runner-driven seed execution forces the native `bypassPermissions` equivalent for both fresh and resumed dispatches wherever the backend exposes an approval surface; persisted handles cannot downgrade it. Pi and GJC expose no separate approval flag and run headlessly without an approval dialogue. |
 | `opencode_permission_mode` | `"default"` \| `"acceptEdits"` \| `"bypassPermissions"` | `"bypassPermissions"` | Permission mode when using the OpenCode runtime. Overridable via `OUROBOROS_OPENCODE_PERMISSION_MODE`. |
 | `opencode_mode` | `"plugin"` \| `"subprocess"` \| `null` | `null` | OpenCode integration mode, written by `ouroboros setup --opencode-mode`. With the OpenCode runtime, only `plugin` dispatches work to the OpenCode plugin as a child session; `subprocess` and `null` (installs that predate the setting) run in-process. No environment override. See [runtime capability matrix](runtime-capability-matrix.md). |
@@ -211,6 +211,7 @@ orchestrator:
 | `goose_cli_path` | `string \| null` | `null` | Absolute path to the Goose CLI binary (`~` is expanded). When `null`, or when the value is not an executable, `goose` is resolved from `PATH`. Overridable via `OUROBOROS_GOOSE_CLI_PATH`. |
 | `gjc_cli_path` | `string \| null` | `null` | Absolute path to the GJC CLI binary (`~` is expanded). When `null`, `gjc` is resolved from `PATH` at runtime. Overridable via `OUROBOROS_GJC_CLI_PATH`. |
 | `antigravity_cli_path` | `string \| null` | `null` | Absolute path to the Antigravity CLI binary `agy` (`~` is expanded). When unset or not executable, resolve `agy` from `PATH`, then `~/.local/bin/agy`. Overridable via `OUROBOROS_ANTIGRAVITY_CLI_PATH`. |
+| `vibe_cli_path` | `string \| null` | `null` | Path to Vibe CLI. An executable `OUROBOROS_VIBE_CLI_PATH` takes precedence. Falls back to `vibe` on PATH. |
 | `grok_cli_path` | `string \| null` | `null` | Absolute path to the Grok Build CLI binary `grok` (`~` is expanded). When `null`, or when the value is not an executable, `grok` is resolved from `PATH`. Overridable via `OUROBOROS_GROK_CLI_PATH`. |
 | `zcode_cli_path` | `string \| null` | `null` | Path to the Zcode app-bundle `zcode.cjs` script, a standalone script, or a directly executable `zcode` wrapper. Official app bundles use their bundled Electron/Node runtime. Resolution falls back to the macOS app bundle, then `PATH`. Overridable via `OUROBOROS_ZCODE_CLI_PATH`. |
 | `megacode_cli_path` | `string \| null` | `null` | Path to the megacode harness CLI (`harness`, `~` is expanded). Used by the `megacode` runtime and LLM backend; when `null`, resolved from `PATH` at runtime. Overridable via `OUROBOROS_MEGACODE_CLI_PATH`. See [the megacode runtime guide](runtime-guides/megacode.md). |

@@ -221,6 +221,7 @@ def test_complete_runtime_factory_catalog_is_process_local() -> None:
         "omp",
         "gjc",
         "antigravity",
+        "vibe",
         "grok",
         "megacode",
         "host",

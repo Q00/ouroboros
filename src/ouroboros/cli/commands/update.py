@@ -65,6 +65,7 @@ _RUNTIME_CLI_IDENTITIES: dict[str, tuple[str, str, str]] = {
     "omp": ("OUROBOROS_OMP_CLI_PATH", "omp_cli_path", "omp"),
     "gjc": ("OUROBOROS_GJC_CLI_PATH", "gjc_cli_path", "gjc"),
     "antigravity": ("OUROBOROS_ANTIGRAVITY_CLI_PATH", "antigravity_cli_path", "agy"),
+    "vibe": ("OUROBOROS_VIBE_CLI_PATH", "vibe_cli_path", "vibe"),
     "grok": ("OUROBOROS_GROK_CLI_PATH", "grok_cli_path", "grok"),
     "zcode": ("OUROBOROS_ZCODE_CLI_PATH", "zcode_cli_path", "zcode"),
     "megacode": ("OUROBOROS_MEGACODE_CLI_PATH", "megacode_cli_path", "harness"),

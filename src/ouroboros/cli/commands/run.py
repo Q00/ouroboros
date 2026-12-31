@@ -1180,6 +1180,48 @@ async def _prepare_check_package_boundary(
 
 
 @app.command()
+def vibe_desktop(
+    seed_file: Annotated[
+        Path, typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True)
+    ],
+) -> None:
+    """Prepare a Seed for the current Vibe Desktop local Code conversation."""
+    import json
+
+    from ouroboros.core.seed import Seed
+
+    raw = _load_seed_from_yaml(seed_file)
+    try:
+        seed = Seed.from_dict(raw)
+    except ValueError as exc:
+        raise typer.BadParameter("Invalid Seed. Check with run workflow --dry-run.") from exc
+    workspace = Path.cwd().resolve()
+    target = _resolve_cli_project_dir(
+        seed, seed_file.resolve(), seed_data=raw, fallback_dir=workspace
+    )
+    if target.resolve() != workspace:
+        raise typer.BadParameter(
+            f"Open the Seed project ({target}) in Vibe Desktop and run from its root."
+        )
+
+    # Only expose the worker-facing contract. Raw YAML may include private
+    # evaluation metadata and terminal control characters.
+    task = {
+        "workspace": str(workspace),
+        "seed_id": seed.metadata.seed_id,
+        "goal": seed.goal,
+        "constraints": seed.constraints,
+        "acceptance_criteria": list(ac_texts(seed.acceptance_criteria)),
+    }
+    typer.echo(
+        "Execute this Ouroboros Seed in the selected Vibe Code local workspace. "
+        "Stop if the workspace differs. Respect all constraints and address every criterion. "
+        "Review the diff and report each criterion with its test command, outcome and any blockers.\n"
+        + json.dumps(task, indent=2, ensure_ascii=False)
+    )
+
+
+@app.command()
 def workflow(
     seed_file: Annotated[
         Path,
@@ -1255,7 +1297,7 @@ def workflow(
                 "Agent runtime backend for orchestrator mode (claude, claude-sdk, "
                 "claude-cli, codex, "
                 "opencode, hermes, gemini, copilot, goose, kiro, pi, gjc, "
-                "antigravity, grok, or zcode)."
+                "antigravity, vibe, grok, or zcode)."
             ),
             case_sensitive=False,
         ),

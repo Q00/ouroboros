@@ -110,6 +110,7 @@ _CLI_PATH_ENV_BY_BACKEND = {
     "kiro": "OUROBOROS_KIRO_CLI_PATH",
     "opencode": "OUROBOROS_OPENCODE_CLI_PATH",
     "antigravity": "OUROBOROS_ANTIGRAVITY_CLI_PATH",
+    "vibe": "OUROBOROS_VIBE_CLI_PATH",
     "grok": "OUROBOROS_GROK_CLI_PATH",
     "ourocode": "OUROBOROS_OUROCODE_CLI_PATH",
     "dsh": "OUROBOROS_DSH_CLI_PATH",
@@ -875,7 +876,7 @@ def backend(
             )
         console.print(
             "\n[dim]Switch with: ouroboros config backend "
-            "<claude|codex|hermes|gemini|gjc|goose|pi|omp|antigravity|grok|zcode>[/dim]\n"
+            "<claude|codex|hermes|gemini|gjc|goose|pi|omp|antigravity|vibe|grok|zcode>[/dim]\n"
         )
         return
 
@@ -930,6 +931,10 @@ def backend(
         from ouroboros.config import get_antigravity_cli_path
 
         cli_path = get_antigravity_cli_path()
+    elif new_backend == "vibe":
+        from ouroboros.config import get_vibe_cli_path
+
+        cli_path = get_vibe_cli_path()
     elif new_backend == "grok":
         from ouroboros.config import get_grok_cli_path
 
@@ -998,6 +1003,7 @@ def backend(
         _setup_hermes,
         _setup_omp,
         _setup_pi,
+        _setup_vibe,
         _setup_zcode,
     )
 
@@ -1036,6 +1042,8 @@ def backend(
                 setup_failed = True
         elif new_backend == "antigravity":
             _setup_antigravity(cli_path)
+        elif new_backend == "vibe":
+            _setup_vibe(cli_path)
         elif new_backend == "grok":
             _setup_grok(cli_path)
         elif new_backend == "zcode":

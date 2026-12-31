@@ -662,6 +662,18 @@ _CAPABILITIES: tuple[BackendCapability, ...] = (
         skill_execution_capabilities=_GENERIC_SKILL_EXECUTION_CAPABILITIES,
     ),
     BackendCapability(
+        name="vibe",
+        aliases=("vibe_cli",),
+        supports_runtime=True,
+        supports_llm=False,
+        supports_interview_driver=False,
+        switchable_runtime=True,
+        cli_name="vibe",
+        cli_config_key="vibe_cli_path",
+        supports_tool_envelope=False,
+        skill_execution_capabilities=_GENERIC_SKILL_EXECUTION_CAPABILITIES,
+    ),
+    BackendCapability(
         # Grok Build (xAI) — the ``grok`` binary. Runtime-only: ``grok -p
         # --output-format streaming-json`` drives the agentic orchestrator
         # runtime. Auth is subscription OAuth (``grok login`` with SuperGrok /

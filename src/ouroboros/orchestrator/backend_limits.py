@@ -109,6 +109,7 @@ _BACKEND_ALIASES = {
     "copilot_cli": "copilot",
     "opencode_cli": "opencode",
     "antigravity_cli": "antigravity",
+    "vibe_cli": "vibe",
     "grok_cli": "grok",
 }
 

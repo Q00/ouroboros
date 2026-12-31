@@ -153,6 +153,15 @@ CLIENTS: tuple[ClientSpec, ...] = (
         role="runtime",
     ),
     ClientSpec(
+        id="vibe",
+        label="Vibe Code CLI",
+        vendor="Mistral",
+        blurb="Runs Ouroboros workflows through the local vibe CLI.",
+        docs="vibe.md",
+        wiring="Runtime only",
+        role="runtime",
+    ),
+    ClientSpec(
         id="grok",
         label="Grok Build",
         vendor="xAI",
@@ -402,6 +411,7 @@ _DETECTORS: dict[str, Callable[[], Integration]] = {
     "gjc": _detect_gjc,
     "zcode": _detect_zcode,
     "antigravity": _antigravity_runtime,
+    "vibe": _runtime_only,
     "grok": _runtime_only,
 }
 

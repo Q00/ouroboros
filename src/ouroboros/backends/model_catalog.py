@@ -69,6 +69,7 @@ _DEFAULT_FIRST_MODEL_BACKENDS = frozenset(
         "omp",
         "gjc",
         "antigravity",
+        "vibe",
         "grok",
         "zcode",
         "gemini",
@@ -400,6 +401,7 @@ _CLI_PATH_GETTERS: dict[str, str] = {
     "omp": "resolve_omp_cli_path",
     "gjc": "get_gjc_cli_path",
     "antigravity": "get_antigravity_cli_path",
+    "vibe": "get_vibe_cli_path",
     "grok": "get_grok_cli_path",
     "ourocode": "get_ourocode_cli_path",
     # Zcode is runtime-only and Claude-incapable (runs Z.ai GLM-5). Its CLI

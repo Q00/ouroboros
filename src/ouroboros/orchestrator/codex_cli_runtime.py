@@ -291,6 +291,8 @@ class CodexCliRuntime:
     _tempfile_prefix = "ouroboros-codex-"
     _skills_package_uri = "packaged://ouroboros.codex/skills"
     _process_shutdown_timeout_seconds = 5.0
+    _requires_answer = False
+    _accepts_tool_args = False
     _max_resume_retries = 3
     _max_ouroboros_depth = DEFAULT_MAX_OUROBOROS_DEPTH
     _startup_output_timeout_seconds = 60.0
@@ -337,6 +339,7 @@ class CodexCliRuntime:
             "copilot",
             "gemini",
             "goose",
+            "vibe",
             "grok",
         }
         self._snapshot_cli_executable_identity(enabled=snapshots_cli_execution_identity)
@@ -3666,20 +3669,13 @@ class CodexCliRuntime:
                 "prompt": composed_prompt,
                 "runtime_handle": current_handle,
             }
-            # Only hand the effort knob to a runtime whose ``_build_command``
-            # declares it. Codex (native) accepts it; advised CLI subclasses that
-            # share this base but expose no effort flag (e.g. Goose) do not override
-            # the signature, so forwarding ``None`` would raise an unexpected-kwarg
-            # TypeError. The orchestrator only sets a non-None level for runtimes
-            # that enforce it, so a None level is correctly dropped here.
+            # Pass optional arguments only to adapters that support them.
             if reasoning_effort is not None:
                 build_kwargs["reasoning_effort"] = reasoning_effort
-            # Same guard as reasoning_effort: only advised CLI subclasses override
-            # ``_build_command`` and may not accept a ``model`` kwarg, so a None
-            # override (the orchestrator's default for runtimes that do not enforce
-            # it) is dropped here rather than forwarded. Codex-native enforces it.
             if model is not None:
                 build_kwargs["model"] = model
+            if self._accepts_tool_args:
+                build_kwargs["tools"] = tools
             command = self._build_command(**build_kwargs)
             stream_item_scope.admitted_drift_epoch = self._drift.epoch
             # A resume retired inside the build was never attempted; do not
@@ -4036,6 +4032,9 @@ class CodexCliRuntime:
                 "subtype": "success" if returncode == 0 else "error",
                 "returncode": returncode,
             }
+            if self._requires_answer and returncode == 0 and not last_content.strip():
+                result_data.update(subtype="error", error_type="MissingAssistantResponse")
+                final_message = f"{self._display_name} exited without an assistant answer."
             if model_observation is not None:
                 result_data["model_observation"] = dict(model_observation)
             if current_handle is not None and current_handle.native_session_id:

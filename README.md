@@ -128,6 +128,7 @@ agent host. The full command list is in
 [Goose](./docs/runtime-guides/goose.md) ·
 [GJC](./docs/runtime-guides/gjc.md) ·
 [Antigravity CLI](./docs/runtime-guides/antigravity.md) ·
+[Mistral Vibe Desktop and CLI](./docs/runtime-guides/vibe.md) ·
 [Grok Build CLI](./docs/runtime-guides/grok.md) ·
 [Grok Bot host](./docs/runtime-guides/grok-bot.md) ·
 [DeepSeek Harness](./docs/guides/deepseek-harness.md)

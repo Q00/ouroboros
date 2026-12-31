@@ -648,6 +648,7 @@ _CLI_PATH_ENV_BY_BACKEND = {
     "hermes": "OUROBOROS_HERMES_CLI_PATH",
     "kiro": "OUROBOROS_KIRO_CLI_PATH",
     "opencode": "OUROBOROS_OPENCODE_CLI_PATH",
+    "vibe": "OUROBOROS_VIBE_CLI_PATH",
 }
 
 
@@ -721,6 +722,8 @@ def _candidate_cli_paths(backend: str, data: dict) -> list[str]:
     if configured_cli and configured_cli not in candidates:
         candidates.append(configured_cli)
 
+    if backend == "vibe" and "vibe" not in candidates:
+        candidates.append("vibe")
     if not candidates and backend != "claude" and capability is not None and capability.cli_name:
         candidates.append(capability.cli_name)
     return candidates

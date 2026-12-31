@@ -12,6 +12,7 @@ from ouroboros.config.models import fresh_config_data
 @pytest.mark.parametrize(
     "runtime,key",
     [
+        ("vibe", "vibe_cli_path"),
         ("grok", "grok_cli_path"),
         ("antigravity", "antigravity_cli_path"),
         ("zcode", "zcode_cli_path"),
@@ -29,7 +30,9 @@ def test_runtime_setup_with_existing_completion_credentials(tmp_path, runtime, k
     assert config["orchestrator"]["runtime_backend"] == runtime
     assert config["orchestrator"][key] == "/synthetic/runtime"
     expected = (
-        "deferred" if runtime in ("grok", "antigravity") else fresh_config_data()["llm"]["backend"]
+        "deferred"
+        if runtime in ("vibe", "grok", "antigravity")
+        else fresh_config_data()["llm"]["backend"]
     )
     assert config["llm"]["backend"] == expected
     assert credentials.read_bytes() == before
@@ -38,6 +41,7 @@ def test_runtime_setup_with_existing_completion_credentials(tmp_path, runtime, k
 @pytest.mark.parametrize(
     "runtime,key",
     [
+        ("vibe", "vibe_cli_path"),
         ("grok", "grok_cli_path"),
         ("antigravity", "antigravity_cli_path"),
         ("zcode", "zcode_cli_path"),
@@ -57,6 +61,7 @@ def test_runtime_setup_preserves_saved_completion(tmp_path, runtime, key, provid
 @pytest.mark.parametrize(
     "runtime,key",
     [
+        ("vibe", "vibe_cli_path"),
         ("grok", "grok_cli_path"),
         ("antigravity", "antigravity_cli_path"),
         ("zcode", "zcode_cli_path"),
@@ -80,6 +85,7 @@ def test_runtime_setup_rejects_credentials_directory(tmp_path, runtime, key):
 @pytest.mark.parametrize(
     "runtime,key",
     [
+        ("vibe", "vibe_cli_path"),
         ("grok", "grok_cli_path"),
         ("antigravity", "antigravity_cli_path"),
         ("zcode", "zcode_cli_path"),
@@ -92,7 +98,9 @@ def test_runtime_setup_creates_fresh_config_and_credentials(tmp_path, runtime, k
     assert config["orchestrator"]["runtime_backend"] == runtime
     assert config["orchestrator"][key] == "/synthetic/runtime"
     expected = (
-        "deferred" if runtime in ("grok", "antigravity") else fresh_config_data()["llm"]["backend"]
+        "deferred"
+        if runtime in ("vibe", "grok", "antigravity")
+        else fresh_config_data()["llm"]["backend"]
     )
     assert config["llm"]["backend"] == expected
     assert (tmp_path / "credentials.yaml").is_file()
@@ -101,6 +109,7 @@ def test_runtime_setup_creates_fresh_config_and_credentials(tmp_path, runtime, k
 @pytest.mark.parametrize(
     "runtime,key",
     [
+        ("vibe", "vibe_cli_path"),
         ("grok", "grok_cli_path"),
         ("antigravity", "antigravity_cli_path"),
         ("zcode", "zcode_cli_path"),

@@ -26,7 +26,7 @@ ouroboros run workflow --runtime codex seed.yaml
 
 You can also override the configured backend with the `OUROBOROS_AGENT_RUNTIME` environment variable.
 
-> **Extensibility:** Ouroboros uses a pluggable `AgentRuntime` protocol. Claude Code, Codex CLI, OpenCode, Hermes, Gemini CLI, Kiro CLI, GitHub Copilot CLI, Pi CLI, OMP (Oh My Pi, `omp`), GJC, Antigravity (`agy`), Grok Build (`grok`), and Zcode (`zcode`) are natively shipped backends. Antigravity and Grok are runtime-only; Zcode and OMP also support explicit LLM-completion selection with `llm.backend: zcode` / `llm.backend: omp`. Additional runtimes can be registered by implementing the protocol and extending `runtime_factory.py`. See [Architecture - How to add a new runtime adapter](architecture.md#how-to-add-a-new-runtime-adapter).
+> **Extensibility:** Ouroboros uses a pluggable `AgentRuntime` protocol. Claude Code, Codex CLI, OpenCode, Hermes, Gemini CLI, Kiro CLI, GitHub Copilot CLI, Pi CLI, OMP (Oh My Pi, `omp`), GJC, Antigravity (`agy`), Grok Build (`grok`), and Zcode (`zcode`) are natively shipped backends. Mistral Vibe CLI (`vibe`), Antigravity and Grok are runtime-only; Zcode and OMP also support explicit LLM-completion selection with `llm.backend: zcode` / `llm.backend: omp`. Additional runtimes can be registered by implementing the protocol and extending `runtime_factory.py`. See [Architecture - How to add a new runtime adapter](architecture.md#how-to-add-a-new-runtime-adapter).
 
 ## Capability Matrix
 
@@ -34,6 +34,8 @@ You can also override the configured backend with the `OUROBOROS_AGENT_RUNTIME` 
 > predate the newer runtime surfaces added more recently. Their per-capability
 > contract lives in the per-runtime guide rather than as a column here:
 > Antigravity (`agy`) → [runtime-guides/antigravity.md](runtime-guides/antigravity.md);
+> Mistral Vibe Desktop and CLI → [runtime-guides/vibe.md](runtime-guides/vibe.md)
+>
 > Grok (`grok`) → [runtime-guides/grok.md](runtime-guides/grok.md);
 > Zcode (`zcode`) → [runtime-guides/zcode.md](runtime-guides/zcode.md);
 > Megacode harness (`harness`) → [runtime-guides/megacode.md](runtime-guides/megacode.md).
