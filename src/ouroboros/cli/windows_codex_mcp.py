@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tomllib
 
-from rich.markup import escape
+from ouroboros.cli.formatters import console
 
 HTTP_MCP_SECTION = """# Ouroboros native-Windows HTTP MCP (explicit opt-in; no persistence).
 [mcp_servers.ouroboros]
@@ -41,6 +41,13 @@ def _launcher_is_usable(launcher: tuple[str, list[str]]) -> bool:
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
+
+
+def _powershell_literal(value: str) -> str:
+    # PowerShell also recognizes typographic apostrophes as string delimiters.
+    for quote in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        value = value.replace(quote, quote * 2)
+    return "'" + value + "'"
 
 
 def resolve_windows_codex_mcp_mode(
@@ -106,12 +113,13 @@ def resolve_windows_codex_mcp_mode(
         "--port",
         "8765",
     ]
-    rendered = subprocess.list2cmdline([command, *http_args])
+    # A quoted executable path is a string expression until invoked with &.
+    rendered = "& " + " ".join(_powershell_literal(arg) for arg in [command, *http_args])
     return WindowsCodexMcpDecision(
         handled=True,
         success=True,
         rendered_section=HTTP_MCP_SECTION,
-        message=f"Start the MCP server before opening Codex Desktop: {rendered}",
+        message=f"Start the MCP server in PowerShell before opening Codex Desktop: {rendered}",
     )
 
 
@@ -131,6 +139,9 @@ def apply_windows_codex_mcp_mode(
     )
     if decision.error:
         print_error(decision.error)  # type: ignore[operator]
-    if decision.message:
-        print_info(escape(decision.message))  # type: ignore[operator]
+    if decision.message and mode == "http":
+        # Panel borders and hard wraps would become part of the copied command.
+        console.print(decision.message, markup=False, emoji=False, highlight=False, soft_wrap=True)
+    elif decision.message:
+        print_info(decision.message)  # type: ignore[operator]
     return decision.handled, decision.success, decision.rendered_section
