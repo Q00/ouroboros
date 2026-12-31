@@ -555,10 +555,11 @@ class TestUninstallCLI:
     """Integration tests for the uninstall command."""
 
     @pytest.fixture(autouse=True)
-    def _isolate_opencode(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _isolate_integrations(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # Explicit paths and OpenCode's own path discovery bypass the mocked home.
         monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
         monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "opencode"))
+        monkeypatch.delenv("CODEX_HOME", raising=False)
 
     def test_nothing_to_remove(self, tmp_path: Path) -> None:
         with (
@@ -660,6 +661,174 @@ class TestUninstallCLI:
         assert config.read_bytes() == b"{}\n"
         servers = json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]
         assert ("ouroboros" in servers) == (option == "--dry-run")
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    @pytest.mark.parametrize("location", ["shared", "config", "bridge", "external", "parent"])
+    def test_keep_data_protects_opencode_targets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, location: str
+    ) -> None:
+        data = tmp_path / ".ouroboros"
+        data.mkdir()
+        external = tmp_path / ".ouroboros-other"
+        config_dir = data if location in {"shared", "bridge"} else external
+        if location == "parent":
+            config_dir = data / ".." / external.name
+        plugin = config_dir / "plugins" / "ouroboros-bridge"
+        plugin.mkdir(parents=True)
+        marker = plugin / "fixture.ts"
+        marker.write_bytes(b"bridge\n")
+        monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(config_dir))
+        config = config_dir / "opencode.json"
+        if location in {"config", "bridge"}:
+            config = (data if location == "config" else external) / "custom" / "opencode.json"
+            config.parent.mkdir(parents=True)
+            monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        original = (
+            json.dumps(
+                {"mcp": {"ouroboros": {}, "other": {}}, "plugins": [str(plugin), "other"]}
+            ).encode()
+            + b"\r\n"
+        )
+        config.write_bytes(original)
+        # An unrelated target must still be cleaned when OpenCode is protected.
+        mcp = tmp_path / ".claude" / "mcp.json"
+        mcp.parent.mkdir()
+        mcp.write_bytes(b'{"mcpServers":{"ouroboros":{}}}')
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        dry_run = option == "--dry-run"
+        edit_config = location in {"bridge", "external", "parent"}
+        assert ("OpenCode MCP config" in result.output) == edit_config
+        assert ("OpenCode bridge plugin entry" in result.output) == (location == "bridge")
+        assert ("OpenCode bridge plugin" in result.output) == edit_config
+        if dry_run or not edit_config:
+            assert config.read_bytes() == original
+        else:
+            assert json.loads(config.read_bytes()) == {"mcp": {"other": {}}, "plugins": ["other"]}
+        # A retained registration must not be left pointing to a deleted plugin.
+        if dry_run or location not in {"external", "parent"}:
+            assert marker.read_bytes() == b"bridge\n"
+        else:
+            assert not plugin.exists()
+        assert ("ouroboros" in json.loads(mcp.read_bytes())["mcpServers"]) == dry_run
+
+    def test_keep_data_removes_unreferenced_external_bridge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = tmp_path / ".ouroboros" / "opencode.json"
+        config.parent.mkdir()
+        original = b'{"mcp":{"ouroboros":{}}}'
+        config.write_bytes(original)
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        bridge = tmp_path / "opencode" / "plugins" / "ouroboros-bridge"
+        bridge.mkdir(parents=True)
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert not bridge.exists()
+        assert config.read_bytes() == original
+
+    @pytest.mark.parametrize("option", ["--dry-run", "--yes"])
+    def test_keep_data_protects_nested_cleanup_targets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+    ) -> None:
+        data = tmp_path / ".ouroboros"
+        project = data / "project"
+        codex = data / "codex"
+        monkeypatch.setenv("CODEX_HOME", str(codex))
+        files = {
+            codex / "config.toml": (
+                b'[mcp_servers.ouroboros]\ncommand = "uvx"\nargs = ["ouroboros", "mcp", "serve"]\n'
+            ),
+            codex / "rules" / "ouroboros.md": b"rule",
+            codex / "skills" / "ouroboros" / "SKILL.md": b"skill",
+            project / "CLAUDE.md": b"<!-- ooo:START -->managed<!-- ooo:END -->",
+            project / ".ouroboros" / "state": b"saved",
+        }
+        for path, contents in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+        external = tmp_path / "opencode" / "opencode.json"
+        external.parent.mkdir()
+        external.write_bytes(b'{"mcp":{"ouroboros":{}}}')
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project),
+        ):
+            result = runner.invoke(app, ["--keep-data", option])
+
+        assert result.exit_code == 0, result.output
+        assert "Codex" not in result.output
+        assert "CLAUDE.md" not in result.output
+        assert "Project config" not in result.output
+        assert {path: path.read_bytes() for path in files} == files
+        assert ("ouroboros" in json.loads(external.read_bytes())["mcp"]) == (option == "--dry-run")
+
+    @pytest.mark.skipif(os.name == "nt", reason="Symlinks require Windows developer mode")
+    def test_keep_data_protects_aliased_targets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        data = tmp_path / "dotfiles"
+        data.mkdir()
+        (tmp_path / ".ouroboros").symlink_to(data, target_is_directory=True)
+        config = data / "settings.json"
+        original = b'{"mcp":{"ouroboros":{}}}'
+        config.write_bytes(original)
+        monkeypatch.setenv("OPENCODE_CONFIG", str(config))
+        claude = tmp_path / ".claude"
+        claude.mkdir()
+        mcp = data / "mcp.json"
+        mcp.write_bytes(b'{"mcpServers":{"ouroboros":{}}}')
+        (claude / "mcp.json").symlink_to(mcp)
+        project = tmp_path / "project"
+        (project / ".ouroboros").mkdir(parents=True)
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=project),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert not (project / ".ouroboros").exists()
+        assert config.read_bytes() == original
+        assert mcp.read_bytes() == b'{"mcpServers":{"ouroboros":{}}}'
+
+    @pytest.mark.skipif(os.name == "nt", reason="Symlinks require Windows developer mode")
+    def test_keep_data_preserves_rule_link_under_aliased_directory(self, tmp_path: Path) -> None:
+        rules = tmp_path / ".ouroboros" / "rules"
+        rules.mkdir(parents=True)
+        codex = tmp_path / ".codex"
+        codex.mkdir()
+        (codex / "rules").symlink_to(rules, target_is_directory=True)
+        external = tmp_path / "external.md"
+        external.write_bytes(b"rule")
+        link = rules / "ouroboros.md"
+        link.symlink_to(external)
+
+        with (
+            patch("pathlib.Path.home", return_value=tmp_path),
+            patch("pathlib.Path.cwd", return_value=tmp_path),
+        ):
+            result = runner.invoke(app, ["--keep-data", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert link.is_symlink()
+        assert link.readlink() == external
+        assert external.read_bytes() == b"rule"
+        assert "Codex rules" not in result.output
 
     def test_keep_data_recognizes_an_alias_of_home(self, tmp_path: Path) -> None:
         (tmp_path / "child").mkdir()
