@@ -23,6 +23,7 @@ from ouroboros.orchestrator.codex_cli_runtime import (
     _CodexToolCall,
 )
 from ouroboros.orchestrator.runtime_drift import DRIFT_EPOCH_UNKNOWN
+from ouroboros.router import Resolved
 from ouroboros.runtime.child_env import DEFAULT_OUROBOROS_STRIP_KEYS, build_child_env
 
 _TOOLS = {
@@ -92,34 +93,6 @@ class VibeCliRuntime(CodexCliRuntime):
                 return candidate
             candidate = found
         return str(Path(candidate).absolute())
-
-    def _extract_recoverable_dispatch_error(
-        self, dispatched_messages: tuple[AgentMessage, ...] | None
-    ) -> AgentMessage | None:
-        error = super()._extract_recoverable_dispatch_error(dispatched_messages)
-        if error is None or not dispatched_messages:
-            return error
-
-        if dispatched_messages[0].tool_name == "ouroboros_interview":
-            # A failed interview that was saved can be retried. Sending its
-            # prompt to the worker would hide the error and lose the session.
-            # A retry may carry the id only in the tool input.
-            tool_input = dispatched_messages[0].data.get("tool_input")
-            retry_id = tool_input.get("session_id") if isinstance(tool_input, Mapping) else None
-            for session_id in (error.data.get("session_id"), retry_id):
-                if isinstance(session_id, str) and session_id.strip():
-                    return None
-
-        # Only the provider that actually declined scoring or extraction marks this error.
-        meta = error.data.get("meta")
-        if (
-            dispatched_messages[0].tool_name == "ouroboros_generate_seed"
-            and error.data.get("error_type") == "MCPToolError"
-            and isinstance(meta, Mapping)
-            and meta.get("provider") == "deferred"
-        ):
-            return None
-        return error
 
     async def _close_process_stdin(self, process: Any) -> None:
         # drain() can return with bytes queued below the high-water mark.
@@ -238,12 +211,35 @@ class VibeCliRuntime(CodexCliRuntime):
         return tuple(self._local_message(m) for m in messages)
 
     def _settled_skill_result(
-        self, tool: str, messages: tuple[AgentMessage, ...]
+        self, request: Resolved, messages: tuple[AgentMessage, ...]
     ) -> tuple[AgentMessage, ...] | None:
-        # A dispatcher may emit only a result. The resolved command still
-        # identifies the interview without relying on a tool-call preamble.
-        if tool != "ouroboros_interview" or self._llm_backend != "deferred":
+        # A dispatcher may omit the tool call. Only the router identifies the command.
+        if request.mcp_tool == "ouroboros_generate_seed":
+            error = self._extract_recoverable_dispatch_error(messages)
+            if error and error.data.get("error_type") == "MCPToolError":
+                meta = error.data.get("meta")
+                if isinstance(meta, Mapping) and meta.get("provider") == "deferred":
+                    return messages
             return None
+        if request.mcp_tool != "ouroboros_interview":
+            return None
+        if self._llm_backend != "deferred":
+            error = self._extract_recoverable_dispatch_error(messages)
+            if error is None:
+                return None
+            # A saved interview can be retried. Rebuild the retry arguments from
+            # the returned handle when the dispatcher omitted the tool input.
+            for source in (
+                error.data,
+                error.data.get("mcp_args"),
+                messages[0].data.get("tool_input"),
+                self._build_tool_arguments(request, error.resume_handle),
+            ):
+                session_id = source.get("session_id") if isinstance(source, Mapping) else None
+                if isinstance(session_id, str) and session_id.strip():
+                    return messages
+            return None
+
         final = messages[-1]
         if final.is_final and self._is_unscored_close(final):
             final = replace(

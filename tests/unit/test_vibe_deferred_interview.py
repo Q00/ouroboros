@@ -287,8 +287,9 @@ async def test_local_turn_after_exit_without_native_id(vibe):
 
 @pytest.mark.parametrize("backend", ["gemini", "codex"])
 @pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("result_only", [False, True])
 async def test_saved_question_failure_and_retry_stay_local(
-    vibe_worker, tmp_path, monkeypatch, backend, prior
+    vibe_worker, tmp_path, monkeypatch, backend, prior, result_only
 ):
     from tests.unit.mcp.tools.test_interview_persists_session_on_failure import _FakeInterviewEngine
 
@@ -296,6 +297,13 @@ async def test_saved_question_failure_and_retry_stay_local(
     runtime = create_agent_runtime(
         backend="vibe", cwd=tmp_path, cli_path=cli, llm_backend=backend, permission_mode="default"
     )
+    if result_only:
+        dispatch = runtime._skill_dispatcher
+
+        async def final_only(request, handle):
+            return (await dispatch(request, handle))[-1:]
+
+        runtime._skill_dispatcher = final_only
     handler = InterviewHandler(
         interview_engine=_FakeInterviewEngine(state_dir=tmp_path),
         agent_runtime_backend=None,
@@ -308,16 +316,19 @@ async def test_saved_question_failure_and_retry_stay_local(
     before = await old.observe() if old else None
     spawn.reset_mock()
 
-    _, first = [
+    *_, first = [
         m async for m in runtime.execute_task("ooo interview Build a CLI", resume_handle=old)
     ]
     assert first.is_error and first.data["recoverable"]
     session = first.data["session_id"]
     assert (tmp_path / f"interview_{session}.json").exists()
     restored = RuntimeHandle.from_dict(first.resume_handle.to_session_state_dict())
-    call, retry = [m async for m in runtime.execute_task("ooo interview", resume_handle=restored)]
-    assert call.data["tool_input"]["session_id"] == session
-    assert "initial_context" not in call.data["tool_input"]
+    *calls, retry = [m async for m in runtime.execute_task("ooo interview", resume_handle=restored)]
+    if result_only:
+        assert not calls
+    else:
+        assert calls[0].data["tool_input"]["session_id"] == session
+        assert "initial_context" not in calls[0].data["tool_input"]
     assert retry.is_error and "Question generation timed out" in retry.content
     assert retry.resume_handle.metadata[INTERVIEW_SESSION_METADATA_KEY] == session
     assert project_runtime_message(retry).runtime_signal == "session_failed"

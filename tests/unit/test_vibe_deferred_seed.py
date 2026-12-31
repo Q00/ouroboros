@@ -104,19 +104,26 @@ async def ready_interview(offline, tmp_path):
     return state.interview_id
 
 
-@pytest.mark.parametrize("direct", [False, True], ids=["factory", "direct"])
+@pytest.mark.parametrize("mode", ["factory", "direct", "result_only"])
 @pytest.mark.parametrize("stage", ["ambiguity", "seed_generation"])
-async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, direct, stage):
+async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, mode, stage):
     if stage == "ambiguity":
         engine = InterviewEngine()
         state = (await engine.load_state(ready_interview)).unwrap()
         unscored = state.model_copy(update={"ambiguity_score": None, "ambiguity_breakdown": None})
         (await engine.save_state(unscored)).unwrap()
     spawn, stdin = offline
-    if direct:
+    if mode == "direct":
         runtime = VibeCliRuntime(cwd=tmp_path, cli_path=tmp_path / "vibe")
     else:
         runtime = create_agent_runtime(cwd=tmp_path)
+    if mode == "result_only":
+        dispatch = runtime._skill_dispatcher
+
+        async def final_only(request, handle):
+            return (await dispatch(request, handle))[-1:]
+
+        runtime._skill_dispatcher = final_only
     assert runtime.runtime_backend == "vibe_cli" and runtime.llm_backend == "deferred"
     result = await runtime.execute_task_to_result(f"ooo seed {ready_interview}")
     assert result.is_err, (result.value.final_message, stdin.write.call_args)
