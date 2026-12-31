@@ -23,6 +23,7 @@ from ouroboros.orchestrator.retry_hints import (
     AttemptLog,
     build_ac_retry_prompt,
     build_assertion_safe_retry_hint,
+    output_fingerprint,
     worker_output_tail,
 )
 from ouroboros.orchestrator.verifier import VerifierVerdict
@@ -39,6 +40,7 @@ def _rejected(
     output_tail: str,
     reason: str = "verify_command exited 1",
     worker_output_tail: str | None = None,
+    output_fingerprint: str | None = None,
 ) -> ACExecutionResult:
     """A result as the verify gate returns it: one failure class for every rejection."""
     return ACExecutionResult(
@@ -55,6 +57,7 @@ def _rejected(
             reason=reason,
             output_tail=output_tail,
             worker_output_tail=worker_output_tail,
+            output_fingerprint=output_fingerprint,
         ),
     )
 
@@ -62,7 +65,8 @@ def _rejected(
 def _log(*outputs: str) -> AttemptLog:
     log = AttemptLog()
     for output in outputs:
-        log.record(0, _rejected(output), SPEC)
+        rejected = _rejected(output[-2000:], output_fingerprint=output_fingerprint(output))
+        log.record(0, rejected, SPEC)
     return log
 
 
@@ -81,7 +85,7 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
     [
         (_pytest_tail("0.31s"), _pytest_tail("12.04s")),
         (_pytest_tail("59.90s"), _pytest_tail("61.20s (0:01:01)")),
-        ("x" * 1990 + "\n" + _pytest_tail("9.99s"), "x" * 1989 + "\n" + _pytest_tail("10.01s")),
+        ("x" * 1990 + "\n" + _pytest_tail("9.99s"), "x" * 1990 + "\n" + _pytest_tail("10.01s")),
         (
             "--- FAIL: TestX (0.01s)\nFAIL\nFAIL\texample.com/x\t0.312s\nFAIL",
             "--- FAIL: TestX (0.20s)\nFAIL\nFAIL\texample.com/x\t0.518s\nFAIL",
@@ -106,7 +110,7 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
     ],
 )
 def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> None:
-    assert _log(first[-2000:], second[-2000:]).is_stuck(0)
+    assert _log(first, second).is_stuck(0)
 
 
 @pytest.mark.parametrize(
@@ -192,7 +196,7 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
     ],
 )
 def test_a_value_under_test_is_not_noise(first: str, second: str) -> None:
-    assert not _log(first[-2000:], second[-2000:]).is_stuck(0)
+    assert not _log(first, second).is_stuck(0)
 
 
 @pytest.mark.parametrize(
@@ -555,6 +559,49 @@ def test_letters_of_several_bytes_and_nested_quotes_leak_nothing(change: Any, la
             assert "SECRET" not in shown
 
 
+@pytest.mark.parametrize("padding", [0, 1_989])
+@pytest.mark.parametrize(
+    ("value", "printed"),
+    [
+        ("expected & E result SECRET_42", "expected &\nE result%2\nE   0SECRET_42"),
+        ("a E & b SECRET_42", "a%2\nE   0E &\n> b%2\n- - 0SECRET_42"),
+        ("run \\\ntest SECRET_42", "run \\\ntest\\\n> x20SECRET_42"),
+        ("100% ab c SECRET_42", "100%\nab%\n> 20c\\x\nE E 20SECRET_42"),
+    ],
+)
+def test_each_cut_has_a_reading_of_its_own(value: str, printed: str, padding: int) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion=value
+    )
+    assert "SECRET" not in worker_output_tail(f"{printed}\n" + "x" * padding, spec)
+
+
+def test_ordinary_line_ends_do_not_hide_the_output() -> None:
+    output = "".join(
+        f"coverage {n}%\nE   assert {n} == 42\ncurl \\\n  --url a &&\n  echo done\n"
+        for n in range(99)
+    )
+    assert "assert 98 == 42" in worker_output_tail(output, SPEC)
+
+    folders = ("backend", "features", "accounts", "deploy", "cache", "src")
+    table = "".join(f"{folder}/{n}.py  12  3  75%\n" for n in range(30) for folder in folders)
+    assert "src/29.py" in worker_output_tail(table, SPEC)
+
+
+def test_a_change_before_the_cut_is_not_a_repeat() -> None:
+    detail = "detail line\n" * 170
+    login, logout = f"FAILED test_login\n{detail}", f"FAILED test_logout\n{detail}"
+    assert login[-2000:] == logout[-2000:]
+    assert not _log(login, logout).is_stuck(0)
+    assert _log(login, login).is_stuck(0)
+
+    # Restored from a checkpoint, only the cut end is left, which decides nothing.
+    restored = AttemptLog()
+    for output in (login, login):
+        restored.record(0, _rejected(output[-2000:]), SPEC)
+    assert not restored.is_stuck(0)
+
+
 def test_every_reading_of_line_prefixes_is_searched() -> None:
     """Compare the single pass with trying each combination of kept characters."""
     rng = random.Random(7)
@@ -601,7 +648,11 @@ def test_a_failure_named_before_a_long_removed_command_is_compared() -> None:
 
     def failed(name: str) -> ACExecutionResult:
         output = f"FAILED {name}\n{spec.verify_command}\n"
-        return _rejected(output[-2_000:], worker_output_tail=worker_output_tail(output, spec))
+        return _rejected(
+            output[-2_000:],
+            worker_output_tail=worker_output_tail(output, spec),
+            output_fingerprint=output_fingerprint(output),
+        )
 
     for second, stuck in (("test_logout", False), ("test_login", True)):
         log = AttemptLog()

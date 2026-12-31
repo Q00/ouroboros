@@ -9825,9 +9825,10 @@ Respond with either ATOMIC or the structured JSON object only.
         combined = run.output
         tail = combined[-_VERIFY_OUTPUT_TAIL_CHARS:]
         worker_tail = retry_hints.worker_output_tail(combined, spec)
+        fingerprint = retry_hints.output_fingerprint(combined)
         mutated = workspace_mutation_outcome(tail)
         if mutated is not None:
-            return replace(mutated, worker_output_tail=worker_tail)
+            return replace(mutated, worker_output_tail=worker_tail, output_fingerprint=fingerprint)
         returncode = run.returncode
         if returncode != 0 and await self._verify_base_signal.fails_on_base(
             command,
@@ -9847,6 +9848,7 @@ Respond with either ATOMIC or the structured JSON object only.
                 cause="exit_nonzero",
                 replay_required=replay_required,
                 worker_output_tail=worker_tail,
+                output_fingerprint=fingerprint,
             )
         if spec.output_assertion and spec.output_assertion not in combined:
             return _VerifyGateOutcome(
@@ -9857,6 +9859,7 @@ Respond with either ATOMIC or the structured JSON object only.
                 cause="output_assertion_unmatched",
                 replay_required=replay_required,
                 worker_output_tail=worker_tail,
+                output_fingerprint=fingerprint,
             )
         return _VerifyGateOutcome(
             passed=True,

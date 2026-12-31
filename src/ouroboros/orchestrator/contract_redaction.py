@@ -73,19 +73,31 @@ _CUT_ENCODING = (
     r"|%[c-fC-F89abAB][0-9a-fA-F]|\\[xX][c-fC-F89abAB][0-9a-fA-F]|\\[23][0-7]{2}"
     r"|\\u[dD][89abAB][0-9a-fA-F]{2})"
 )
-# An encoded character that styling or a wrapped line cuts in two, up to where it
-# goes on: past a break, styling, indentation and the prefixes of the line. A runner
-# opens every line alike, so each number of prefixes is one reading of the text.
-# A backslash alone before a cut starts a character or continues a shell line, which
-# makes two more.
-_SPLIT_ENCODING_RES = tuple(
-    re.compile(
-        rf"{lone}{_CUT_ENCODING}(?:{_STYLE}*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
-        rf"(?:(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|{_STYLE}+)"
-    )
-    for lone in ("", rf"(?!\\+(?:{_STYLE}|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]))")
-    for prefixes in ("{0}", "{0,1}", "{0,2}", "*")
+_LINE_BREAK = r"(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])"
+# What stands between the parts of an encoded character that was cut: styling, or a
+# break with the indentation of the next line, and then possibly line prefixes.
+_CUT_RE = re.compile(
+    rf"{_CUT_ENCODING}(?:{_STYLE}*(?P<break>{_LINE_BREAK})(?:{_STYLE}|\s)*|{_STYLE}+)"
 )
+_CUT_PREFIX_RE = re.compile(rf"(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*")
+_CUT_AGAIN_RE = re.compile(rf"{_CUT_ENCODING}(?:{_STYLE}|{_LINE_BREAK})")
+_WHOLE_ENCODING_RE = re.compile(
+    # ``\u`` in capitals is ``\U`` with four digits, which no text can be decoded with.
+    r"\\(?:[xX][0-9a-fA-F]{2}|[uU][0-9a-fA-F]{4}|[0-7]{1,3}|[nNrRtTfFvV])"
+    r"|&#(?:\d+|[xX][0-9a-fA-F]+);?"
+    # A percent sign ends many lines. The byte after it has to be a character, open
+    # one that goes on, or continue one: ``100%`` before ``backend/`` is neither.
+    r"|%[0-7][0-9a-fA-F]|%(?:[cC][2-9a-fA-F]|[dDeE][0-9a-fA-F]|[fF][0-4])(?=[%&\\\x1b\s]|$)"
+    r"|(?<=%[0-9a-fA-F]{2})%[89abAB][0-9a-fA-F]"
+)
+# As much of the next line as shows whether an encoded character goes on there.
+_MAX_ENCODING_CHARS = 40
+# Replaces a break that a reading keeps, so that it is not offered again.
+_KEPT_BREAK = "\ue008"
+# Each cut has several readings of its own. Output is withheld beyond this many
+# combinations, or this many characters in all of them.
+_MAX_CUT_READINGS = 64
+_MAX_CUT_READING_CHARS = 2_000_000
 # What quoting puts a backslash before, in either letter case.
 _QUOTED_CHARS = {char: char for char in "\\\"'/"} | {
     letter: char
@@ -104,7 +116,7 @@ _MARKED_CHARS = {mark: char.casefold() for char, mark in _PREFIX_MARKS.items()}
 _MARK_PREFIXES = str.maketrans(
     _PREFIX_MARKS | {char.lower(): mark for char, mark in _PREFIX_MARKS.items()}
 )
-_DROP_MARKS = dict.fromkeys(map(ord, _MARKED_CHARS))
+_DROP_MARKS = dict.fromkeys(map(ord, (*_MARKED_CHARS, _KEPT_BREAK)))
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
     r"\\x(?![0-9a-f]{2})"
@@ -459,14 +471,10 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     readings = [(text, tail_start, exact)]
     # A copy may be quoted any number of times, so each depth is a text of its own.
     for _ in range(_MAX_QUOTING_DEPTH):
-        for pattern in _SPLIT_ENCODING_RES:
-            rejoined = _rejoined(text, tail_start, exact, pattern)
-            if rejoined is None:
-                return HiddenValueReach.IN_TAIL
-            if rejoined[0] is text:
-                # No encoded character is cut, however many prefixes a line has.
-                break
-            readings.append(rejoined)
+        rejoined = _rejoined(text, tail_start, exact)
+        if rejoined is None:
+            return HiddenValueReach.IN_TAIL
+        readings += rejoined
         if not (quoted := [match.span() for match in _QUOTED_CHAR_RE.finditer(text)]):
             break
         unquoted = _QUOTED_CHAR_RE.sub(lambda match: _QUOTED_CHARS[match.group(1)], text)
@@ -486,20 +494,36 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
     return HiddenValueReach.CLEAR
 
 
-def _rejoined(
-    text: str, tail_start: int, exact: list[tuple[int, int]], pattern: re.Pattern[str]
-) -> tuple[str, int, list[tuple[int, int]]] | None:
-    """Join cut encoded characters and decode, in turns, until neither changes the text.
+_Reading = tuple[str, int, list[tuple[int, int]]]
 
-    What cuts a character can be encoded itself, and joining one can reveal the next.
-    Returns ``text`` itself when nothing is cut and ``None`` when no end is found.
+
+def _rejoined(text: str, tail_start: int, exact: list[tuple[int, int]]) -> list[_Reading] | None:
+    """Return every reading of ``text`` that joins some of its cut encoded characters.
+
+    Joining and decoding take turns until neither changes the reading: what cuts a
+    character can be encoded itself, and joining one can reveal the next. ``None``
+    when there are too many readings or one has no end.
     """
-    current, cut = _single_forms(text), False
-    for _ in range(_MAX_SPLIT_ROUNDS):
-        previous = current
-        if gaps := [(match.end(1), match.end()) for match in pattern.finditer(current)]:
-            cut = True
-            current, tail_start, exact = _without(gaps, current, tail_start, exact)
+    limit = min(_MAX_CUT_READINGS, max(1, _MAX_CUT_READING_CHARS // max(1, len(text))))
+    done: list[_Reading] = []
+    pending = [(_single_forms(text), tail_start, exact, False, 0)]
+    while pending:
+        current, tail_start, exact, cut, rounds = pending.pop()
+        if rounds >= _MAX_SPLIT_ROUNDS:
+            return None
+        if cuts := _cuts(current):
+            combinations = 1
+            for gaps in cuts:
+                combinations *= len(gaps)
+                if len(done) + len(pending) + combinations > limit:
+                    return None
+            for chosen in itertools.product(*cuts):
+                # Keeping a break replaces it one for one, so no position moves.
+                kept = [(at, at + 1) for at in chosen if isinstance(at, int)]
+                gaps = [gap for gap in chosen if not isinstance(gap, int)]
+                marked = replace_spans(current, kept, _KEPT_BREAK)
+                pending.append((*_without(gaps, marked, tail_start, exact), True, rounds + 1))
+            continue
         # Breaks and styling first: a character without a closing mark, such as
         # ``&#10``, would otherwise be decoded before the rest of it is joined.
         for decode in (_decode_escaped_breaks, _decode_contract_encodings):
@@ -513,11 +537,61 @@ def _rejoined(
                 return None
             tail_start = max(0, min(len(head), len(decoded) - len(tail)))
             exact = _spans_after_decoding(current, exact, len(decoded), decode)
-            current = decoded
+            pending.append((decoded, tail_start, exact, cut, rounds + 1))
             break
-        if current == previous:
-            return (current, tail_start, exact) if cut else (text, tail_start, exact)
-    return None
+        else:
+            if cut:
+                done.append((current.replace(_KEPT_BREAK, "\n"), tail_start, exact))
+    return done
+
+
+def _cuts(text: str) -> list[list[tuple[int, int] | int]]:
+    """Return, for each cut encoded character, what may be done there.
+
+    A wrapped line opens with prefixes or with text that looks like them, so there
+    can be several gaps to delete. It may also not be wrapped at all: the last choice
+    is the place of a break to keep.
+    """
+    cuts: list[list[tuple[int, int] | int]] = []
+    for match in _CUT_RE.finditer(text):
+        start, end = match.end(1), match.end()
+        if match.group("break") is None:
+            cuts.append([(start, end)])
+            continue
+        before = text[max(0, match.start() - 3) : match.start()]
+        choices: list[tuple[int, int] | int] = []
+        while True:
+            if _goes_on(before, match.group(1), text[end : end + _MAX_ENCODING_CHARS]):
+                choices.append((start, end))
+            if (prefix := _CUT_PREFIX_RE.match(text, end)) is None:
+                break
+            end = prefix.end()
+        if choices:
+            cuts.append([*choices, match.start("break")])
+    return cuts
+
+
+def _goes_on(before: str, begun: str, rest: str) -> bool:
+    """Return whether ``rest`` can continue the encoded character ``begun``.
+
+    ``before`` is what precedes it, as long as one encoded byte.
+    """
+    if rest.startswith(("%", "&", "\\")):
+        # Another byte of the same character, or an encoded part of it.
+        return True
+    joined = begun + rest
+    again = _CUT_AGAIN_RE.match(joined)
+    cut_again = again is not None and again.end(1) > len(begun)
+    if not begun.startswith("&") or joined.startswith("&#"):
+        whole = _WHOLE_ENCODING_RE.match(before + joined, len(before))
+        return cut_again or (whole is not None and whole.end() > len(before) + len(begun))
+    if again is not None and cut_again:
+        name = again.group(1)[1:].casefold()
+        return any(known.startswith(name) for known in _entities_in_any_case())
+    named = _NAMED_ENTITY_RE.match(joined)
+    return (
+        named is not None and named.end() > len(begun) and _decode_named_entity(named) != named[0]
+    )
 
 
 def _decode_escaped_breaks(text: str) -> str:

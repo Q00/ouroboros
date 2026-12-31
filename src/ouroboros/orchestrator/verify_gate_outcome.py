@@ -132,6 +132,9 @@ class _VerifyGateOutcome:
     # removed from it before it was cut to a tail. Not persisted, so an outcome
     # restored from a checkpoint has None.
     worker_output_tail: str | None = field(default=None, compare=False)
+    # ``retry_hints.output_fingerprint`` of the whole output, for the retry decision
+    # only: equal tails do not show that the output before them was equal.
+    output_fingerprint: str | None = field(default=None, compare=False, repr=False)
 
 
 def _serialize_verify_gate_outcome(outcome: object) -> dict[str, object] | None:

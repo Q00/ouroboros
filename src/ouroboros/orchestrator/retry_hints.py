@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -349,9 +350,10 @@ _RUN_NOISE = (
 _MAX_LOG_ENTRY_CHARS = 600
 
 
-def _same_output(first: str, second: str) -> bool:
-    """Return whether two outputs show one failure, apart from run noise."""
-    return _without_run_noise(first) == _without_run_noise(second)
+def output_fingerprint(output: str) -> str:
+    """Identify a check's whole output, apart from run noise."""
+    text = _without_run_noise(output)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _without_run_noise(text: str) -> str:
@@ -365,9 +367,8 @@ class _FailedAttempt:
     failure_class: str | None
     # What the harness check or the verifier observed, or None when the class names it.
     observed: tuple[object, ...] | None
-    output: str
-    # What a worker may read of it. Removed values leave room for earlier lines.
-    readable: str
+    # Identifies the check's whole output. None when only its cut end is known.
+    fingerprint: str | None
     summary: str
 
 
@@ -392,7 +393,7 @@ class AttemptLog:
         failure_class = failure_class_for_result(result)
         outcome: Any = result.verify_gate_outcome
         observed = None
-        raw_output = ""
+        fingerprint: str | None = ""
         # A package-owned class already names its counterexample.
         if outcome is not None and not outcome.passed and package_repair(result) is None:
             output = _worker_output(outcome, criterion)
@@ -401,7 +402,9 @@ class AttemptLog:
                 outcome.missing_artifacts,
                 outcome.workspace_mutated,
             )
-            raw_output = outcome.output_tail
+            fingerprint = outcome.output_fingerprint
+            if fingerprint is None and len(outcome.output_tail) < _VERIFY_OUTPUT_TAIL_CHARS:
+                fingerprint = output_fingerprint(outcome.output_tail)
             reason = _sanitize_fragment(outcome.reason or "", criterion)
         else:
             if package_repair(result) is None:
@@ -418,8 +421,7 @@ class AttemptLog:
             _FailedAttempt(
                 failure_class,
                 observed,
-                raw_output,
-                output if raw_output else "",
+                fingerprint,
                 f"{reason}\n{excerpt}".strip(),
             )
         )
@@ -428,8 +430,8 @@ class AttemptLog:
         """Return whether the last two attempts failed the same way.
 
         Every rejection by the verify gate has one class, so the class alone
-        cannot tell ten failing tests from one. When the check's own output is
-        known for either attempt, it has to repeat as well.
+        cannot tell ten failing tests from one. The check's own output has to
+        repeat as well, and an output that is not known in full never does.
         """
         attempts = self._attempts.get(ac_index, [])
         if len(attempts) < 2:
@@ -439,8 +441,8 @@ class AttemptLog:
             latest.failure_class is not None
             and latest.failure_class == previous.failure_class
             and latest.observed == previous.observed
-            and _same_output(previous.output, latest.output)
-            and _same_output(previous.readable, latest.readable)
+            and latest.fingerprint is not None
+            and latest.fingerprint == previous.fingerprint
         )
 
     def render_earlier(self, ac_index: int) -> str:
