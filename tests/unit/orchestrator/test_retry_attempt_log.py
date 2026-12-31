@@ -157,6 +157,11 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "   Start at  10:00:00\n   Duration  200ms (logout 2ms)",
         ),
         ("got:\n=== login ===", "got:\nlogin"),
+        # Whole outputs of 2,000 characters: the time grew by one, the count lost one.
+        (
+            "12 mismatches\n" + "x" * 1965 + "\n1 failed in 9.90s\n\n\n",
+            "2 mismatches\n" + "x" * 1965 + "\n1 failed in 10.90s\n\n\n",
+        ),
         ("2026-01-01T00:00:00Z,900 ERROR timeout", "2026-01-01T00:00:00Z,200 ERROR timeout"),
         ("2026-01-01 00:00:00-900 ERROR timeout", "2026-01-01 00:00:00-200 ERROR timeout"),
         ("got:\n=== login ===", "got:\n===== login ====="),
@@ -473,7 +478,18 @@ def test_a_named_character_in_any_letter_case_leaks_nothing(colon: str, change: 
 
 
 @pytest.mark.parametrize("prefix", ["", "E   "])
-@pytest.mark.parametrize("entity", ["&frac12;", "&FRAC12;", "&#189;", "&#0000000189;", "&#x000bd;"])
+@pytest.mark.parametrize(
+    "entity",
+    [
+        "&frac12;",
+        "&FRAC12;",
+        "&#189;",
+        "&#0000000189;",
+        f"&#{189:040};",
+        f"&#x{189:040x};",
+        "&#x000bd;",
+    ],
+)
 def test_an_entity_wrapped_at_any_character_leaks_nothing(entity: str, prefix: str) -> None:
     spec = AcceptanceCriterionSpec(
         description="ac", verify_command="check.py", output_assertion="expected½ SECRET_42"

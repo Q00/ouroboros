@@ -68,7 +68,7 @@ _STYLE = r"(?:\x1b\[[0-9;:]*m)"
 _CUT_ENCODING = (
     # A character that needs more digits, or its end.
     r"(\\(?:[xX][0-9a-fA-F]?|u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|[0-7]{0,2})|%[0-9a-fA-F]?"
-    r"|&(?:#[xX][0-9a-fA-F]{0,31}|#\d{0,31}|[a-zA-Z][a-zA-Z0-9]{0,31})?"
+    r"|&(?:#[xX][0-9a-fA-F]*|#\d*|[a-zA-Z][a-zA-Z0-9]{0,31})?"
     # The first bytes of a character that takes several, or half a surrogate pair.
     r"|%[c-fC-F89abAB][0-9a-fA-F]|\\[xX][c-fC-F89abAB][0-9a-fA-F]|\\[23][0-7]{2}"
     r"|\\u[dD][89abAB][0-9a-fA-F]{2})"

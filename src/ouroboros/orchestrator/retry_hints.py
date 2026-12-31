@@ -351,14 +351,7 @@ _MAX_LOG_ENTRY_CHARS = 600
 
 def _same_output(first: str, second: str) -> bool:
     """Return whether two outputs show one failure, apart from run noise."""
-    a, b = _without_run_noise(first), _without_run_noise(second)
-    if a == b:
-        return True
-    if min(len(first), len(second)) < _VERIFY_OUTPUT_TAIL_CHARS:
-        return False
-    # Both were cut to one length. A longer duration in one moved its cut, so
-    # one starts earlier in the same text; any other difference is evidence.
-    return bool(a and b) and (a.endswith(b) or b.endswith(a))
+    return _without_run_noise(first) == _without_run_noise(second)
 
 
 def _without_run_noise(text: str) -> str:
