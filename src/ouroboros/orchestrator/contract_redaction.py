@@ -67,7 +67,7 @@ _STYLE = r"(?:\x1b\[[0-9;:]*m)"
 _CUT_ENCODING = (
     # A character that needs more digits, or its end.
     r"(\\(?:[xX][0-9a-fA-F]?|u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|[0-7]{0,2})|%[0-9a-fA-F]?"
-    r"|&(?:#[xX][0-9a-fA-F]{0,8}|#\d{0,8}|[a-zA-Z]{0,31})"
+    r"|&(?:#[xX][0-9a-fA-F]{0,31}|#\d{0,31}|[a-zA-Z][a-zA-Z0-9]{0,31})?"
     # The first bytes of a character that takes several, or half a surrogate pair.
     r"|%[c-fC-F89abAB][0-9a-fA-F]|\\[xX][c-fC-F89abAB][0-9a-fA-F]|\\[23][0-7]{2}"
     r"|\\u[dD][89abAB][0-9a-fA-F]{2})"
@@ -104,6 +104,8 @@ _MALFORMED_ENCODING_RE = re.compile(
     r"|%(?=[0-9a-z]{2})(?=[0-9a-z]?\d)(?![0-9a-f]{2})"
     r"|&\#x(?![0-9a-f]+;?)"
     r"|&\#(?!x?[0-9a-f]+;?)"
+    # A letter or, in another letter case, a mark: it cannot be told which.
+    r"|&edot;"
     r")"
 )
 _UNSUPPORTED_TERMINAL_CONTROL_RE = re.compile(
@@ -119,19 +121,19 @@ _MAX_HTML_ENTITY_DECODE_PASSES = 64
 def _entities_in_any_case() -> dict[str, str]:
     """HTML's named characters by case-folded name, such as ``colon;`` for ``&COLON;``.
 
-    Where two names differ in case only, both stand for one letter in either case or
-    for marks. ``edot;`` is the exception, and there the letter is kept.
+    Names that differ in case only stand for one letter in either case or for marks,
+    except ``edot;``, which ``_MALFORMED_ENCODING_RE`` rejects.
     """
     entities: dict[str, str] = {}
     for name, char in html5.items():
-        known = entities.setdefault(name.casefold(), char)
-        if char.isalnum() and not known.isalnum():
-            entities[name.casefold()] = char
+        entities.setdefault(name.casefold(), char)
     return entities
 
 
-def _decode_recased_entity(match: re.Match[str]) -> str:
-    """Decode a name as ``html.unescape`` does, whatever its letter case."""
+def _decode_named_entity(match: re.Match[str]) -> str:
+    """Decode the longest name, as ``html.unescape`` does, whatever its letter case."""
+    if (exact := html5.get(match.group(1))) is not None:
+        return exact
     entities, name = _entities_in_any_case(), match.group(1).casefold()
     for end in range(len(name), 1, -1):
         if name[:end] in entities:
@@ -162,7 +164,7 @@ def _decode_html_entities(text: str) -> str | None:
         numeric_decoded = _NUMERIC_ENTITY_RE.sub(decode_numeric, decoded_text)
         if invalid:
             return None
-        decoded = _NAMED_ENTITY_RE.sub(_decode_recased_entity, html.unescape(numeric_decoded))
+        decoded = html.unescape(_NAMED_ENTITY_RE.sub(_decode_named_entity, numeric_decoded))
         if decoded == decoded_text:
             return decoded_text
         decoded_text = decoded

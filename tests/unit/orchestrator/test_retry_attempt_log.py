@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from html.entities import html5
 import itertools
 import json
 import random
 import shlex
 import textwrap
 from typing import Any
+import unicodedata
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -153,6 +155,8 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "   Start at  10:00:00\n   Duration  900ms (login 9ms)",
             "   Start at  10:00:00\n   Duration  200ms (logout 2ms)",
         ),
+        ("got:\n=== login ===", "got:\nlogin"),
+        ("got:\n=== login ===", "got:\n===== login ====="),
         ("FAIL\tlatency\t0.900s", "FAIL\tlatency\t0.200s"),
         ("Snapshots: 9 taken\nTime:  9 s", "Snapshots: 9 taken\nTime:  2 s"),
         (
@@ -463,6 +467,33 @@ def test_a_named_character_in_any_letter_case_leaks_nothing(colon: str, change: 
     for padding in (0, *range(1_975, 1_995)):
         shown = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
         assert "SECRET" not in shown.upper()
+
+
+@pytest.mark.parametrize("prefix", ["", "E   "])
+@pytest.mark.parametrize("entity", ["&frac12;", "&FRAC12;", "&#189;", "&#0000000189;", "&#x000bd;"])
+def test_an_entity_wrapped_at_any_character_leaks_nothing(entity: str, prefix: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected½ SECRET_42"
+    )
+
+    for at in range(1, len(entity)):
+        printed = f"expected{entity[:at]}\n{prefix}{entity[at:]} SECRET_42\n"
+        for padding in (0, *range(1_975, 1_995, 3)):
+            assert "SECRET" not in worker_output_tail(printed + "x" * padding, spec)
+
+
+def test_html_names_that_differ_in_case_only_read_alike() -> None:
+    readings: dict[str, set[str]] = {}
+    for name, char in html5.items():
+        folded = unicodedata.normalize("NFKC", char).casefold()
+        letters = "".join(part for part in folded if part.isalnum())
+        readings.setdefault(name.casefold(), set()).add(letters)
+
+    assert [name for name, letters in readings.items() if len(letters) > 1] == ["edot;"]
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected≑SECRET_42"
+    )
+    assert worker_output_tail("EXPECTED&EDOT;SECRET_42\n", spec) == ""
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

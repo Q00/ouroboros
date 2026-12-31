@@ -275,6 +275,10 @@ def _has_terminal_hermes_configuration_error(result: ACExecutionResult) -> bool:
     return False
 
 
+_PYTEST_COUNTS = (
+    r"(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)(?:, )?)+"
+)
+_PYTEST_CLOCK = r"(?: \(\d+:\d{2}:\d{2}\))?"
 # Text a check runner prints differently on every run of the same failure. Only
 # recognised forms are listed: a bare time, path or hex number can be the very
 # value under test, and removing it would hide a worker's progress. That includes the
@@ -283,12 +287,13 @@ def _has_terminal_hermes_configuration_error(result: ACExecutionResult) -> bool:
 _RUN_NOISE = (
     # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
     (
-        re.compile(
-            r"(?m)^((?:=+ )?(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|"
-            r"warnings?)(?:, )?)+|Ran \d+ tests?) in \d+(?:\.\d+)?s"
-            r"(?: \(\d+:\d{2}:\d{2}\))?(?=(?: =+)?$)"
-        ),
+        re.compile(rf"(?m)^({_PYTEST_COUNTS}|Ran \d+ tests?) in \d+(?:\.\d+)?s{_PYTEST_CLOCK}$"),
         r"\1",
+    ),
+    # The same between signs that fill the line, so that a longer time takes some away.
+    (
+        re.compile(rf"(?m)^=+ ({_PYTEST_COUNTS}) in \d+(?:\.\d+)?s{_PYTEST_CLOCK} =+$"),
+        r"= \1 =",
     ),
     # Go: "--- FAIL: TestX (0.01s)", and "FAIL example.com/x 0.312s" set with tabs.
     (re.compile(r"(?m)^((?:(?:FAIL|exit status \d+)\nFAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
@@ -339,8 +344,6 @@ _RUN_NOISE = (
         ),
         "",
     ),
-    # Headings padded to the terminal width.
-    (re.compile(r"(?m)^([=_-])\1{2,} (.+?) \1{2,}$"), r"\2"),
 )
 _MAX_LOG_ENTRY_CHARS = 600
 
