@@ -665,21 +665,29 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
         return bool(value and value.strip())
 
     @staticmethod
-    def _path_exists(value: str | None, child: str | None = None) -> bool:
-        """Return whether an env-backed path exists without raising."""
-        if not value:
+    def _path_exists(base: Path | None, child: str) -> bool:
+        """Keep an inaccessible path from masking the original CLI failure."""
+        try:
+            return base is not None and (base / child).exists()
+        except OSError:
             return False
-        path = Path(value).expanduser()
-        if child:
-            path = path / child
-        return path.exists()
 
     @classmethod
     def _codex_auth_context(cls) -> dict[str, object]:
         """Return non-secret Codex auth-plane diagnostics for nested CLI failures."""
         codex_home = os.environ.get("CODEX_HOME")
         home = os.environ.get("HOME")
-        auth_base = codex_home or (str(Path(home).expanduser() / ".codex") if home else None)
+        auth_base: Path | None = None
+        with contextlib.suppress(OSError, RuntimeError):
+            if codex_home:
+                auth_base = Path(codex_home).expanduser()
+            elif home:
+                auth_base = Path(home).expanduser() / ".codex"
+            elif os.name == "nt":
+                # An empty USERPROFILE can resolve to the working directory.
+                default_home = resolve_codex_home()
+                if default_home.is_absolute():
+                    auth_base = default_home
         return {
             "codex_home": codex_home or "",
             "home": home or "",
@@ -897,7 +905,7 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
         if item_type in {"agent_message", "reasoning", "todo_list"}:
             if event_type == "item.started":
                 return
-            content = self._extract_text(item)
+            content = self._completed_message_text(item)
             if content:
                 self._on_message("thinking", content)
             return
@@ -968,7 +976,7 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
             stdout_bytes, stderr_bytes = await process.communicate()
         stdout = stdout_bytes.decode("utf-8", errors="replace")
         stderr = stderr_bytes.decode("utf-8", errors="replace")
-        stdout_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        stdout_lines = self._legacy_stdout_lines(stdout, process.returncode)
         stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
         session_id = self._extract_session_id(stdout_lines)
         last_content = ""
@@ -1172,9 +1180,8 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
                 schema_path.unlink(missing_ok=True)
 
             if not content:
-                content = last_content or self._fallback_content(
-                    stdout_lines,
-                    "\n".join(stderr_lines),
+                content = self._completion_fallback(
+                    process.returncode, last_content, stdout_lines, stderr_lines
                 )
 
             if process.returncode != 0:
@@ -1340,7 +1347,9 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
             schema_path.unlink(missing_ok=True)
 
         if not content:
-            content = last_content or self._fallback_content(stdout_lines, "\n".join(stderr_lines))
+            content = self._completion_fallback(
+                process.returncode, last_content, stdout_lines, stderr_lines
+            )
 
         if process.returncode != 0:
             stdout_errors = self._extract_stdout_errors(stdout_lines)
@@ -1388,6 +1397,44 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
             )
         )
 
+    def _legacy_stdout_lines(self, stdout: str, returncode: int | None) -> list[str]:
+        """Match streaming JSONL boundaries without splitting Unicode inside a string."""
+        if self._provider_name == "codex_cli" and returncode == 0:
+            records = stdout.split("\n")
+        else:
+            records = stdout.splitlines()
+        return [line.strip() for line in records if line.strip()]
+
+    def _completed_message_text(self, item: dict[str, Any]) -> str:
+        """Use the same message body for the Codex callback and final answer."""
+        if self._provider_name != "codex_cli" or item.get("type") != "agent_message":
+            return self._extract_text(item)
+        return _agent_message_text(item)
+
+    def _completion_fallback(
+        self,
+        returncode: int | None,
+        last_content: str,
+        stdout_lines: list[str],
+        stderr_lines: list[str],
+    ) -> str:
+        """Choose a response when the last-message file has no usable text."""
+        if returncode != 0 or self._provider_name != "codex_cli":
+            return last_content or self._fallback_content(stdout_lines, "\n".join(stderr_lines))
+
+        # Generic extraction can pick up event names or the CLI's stderr banner.
+        # Only a completed assistant message can stand in for Codex's output file.
+        for line in reversed(stdout_lines):
+            event = self._parse_json_event(line)
+            if not event or event.get("type") != "item.completed":
+                continue
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = self._completed_message_text(item)
+                if text:
+                    return text
+        return ""
+
     async def complete(
         self,
         messages: list[Message],
@@ -1419,6 +1466,20 @@ class CodexCliLLMAdapter(RuntimeStreamMixin):
                 provider=self._provider_name,
             )
         )
+
+
+def _agent_message_text(value: object) -> str:
+    """Read the first nonempty text field, never a part's type or identifier."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = (_agent_message_text(part) for part in value)
+        return "\n".join(part for part in parts if part)
+    if isinstance(value, dict):
+        for key in ("text", "content", "output_text"):
+            if key in value and (text := _agent_message_text(value[key])):
+                return text
+    return ""
 
 
 __all__ = ["CodexCliLLMAdapter"]

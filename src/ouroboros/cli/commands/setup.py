@@ -4419,15 +4419,14 @@ def _cleanup_plugin_artifacts() -> None:
 def _setup_opencode(opencode_path: str, mode: str = "plugin") -> bool:
     """Configure Ouroboros for the OpenCode runtime.
 
-    mode (mutually exclusive — pick one, run setup twice if you deliberately want both):
+    Choose one mode. Running setup again replaces the saved selection.
         ``plugin``     install bridge plugin + register plugin/MCP in opencode.jsonc
                        (interactive OpenCode sessions; recommended default)
-        ``subprocess`` write ~/.ouroboros/config.yaml runtime_backend=opencode only
+        ``subprocess`` configure OpenCode as the runtime and LLM backend
                        (headless / CI / scripted ``ouroboros run``)
 
-    Wiring both at once wastes tokens: an Ouroboros MCP tool called inside a
-    subprocess-driven ``opencode run`` would also trigger the globally
-    registered plugin, causing duplicate subagent dispatch. Choose one.
+    Subprocess setup attempts to remove the bridge plugin and its V1 entry.
+    Cleanup is best effort, so some files or entries may remain.
 
     Returns:
         True when setup completed; False when plugin-mode setup failed before
@@ -4756,6 +4755,7 @@ def setup(
     [dim]    ouroboros setup --runtime omp        # use OMP (Oh My Pi)[/dim]
     [dim]    ouroboros setup --runtime goose      # use Goose[/dim]
     [dim]    ouroboros setup --runtime gjc        # use GJC[/dim]
+    [dim]    ouroboros setup --runtime antigravity # use agy[/dim]
     [dim]    ouroboros setup --runtime zcode      # use Zcode[/dim]
     [dim]    ouroboros setup --runtime host       # dispatch to the calling MCP host[/dim]
     [dim]    ouroboros setup scan               # scan brownfield repos[/dim]
@@ -4915,12 +4915,8 @@ def setup(
             console.print(
                 "  [2] subprocess  — subprocess runtime (headless ouroboros run, CI, scripted)"
             )
-            console.print(
-                "[dim]Mutually exclusive — wiring both causes duplicate subagent dispatch.[/dim]"
-            )
-            console.print(
-                "[dim]To wire both deliberately: run setup twice with different --opencode-mode.[/dim]"
-            )
+            console.print("[dim]Setup saves one mode. A new choice replaces the old one.[/dim]")
+            console.print("[dim]Subprocess setup attempts to remove the bridge plugin.[/dim]")
             console.print()
             default_pick = "1" if mode == "plugin" else "2"
             pick = typer.prompt("Select mode", default=default_pick)

@@ -5,7 +5,8 @@ import yaml
 
 from ouroboros.backends import llm_backend_choices
 from ouroboros.cli.formatters.panels import print_info, print_success
-from ouroboros.config.loader import create_default_config, ensure_config_dir
+from ouroboros.config import loader
+from ouroboros.config.models import fresh_config_data
 
 
 def _choose_completion(existing: str | None, requested: str | None, non_interactive: bool) -> str:
@@ -33,7 +34,7 @@ def setup_runtime_only_backend(
     non_interactive: bool = True,
 ) -> None:
     """Resolve choices before creating defaults so an aborted prompt leaves no Claude selection."""
-    config_dir = ensure_config_dir()
+    config_dir = loader.ensure_config_dir()
     config_path = config_dir / "config.yaml"
     fresh = not config_path.exists()
     config_dict = {} if fresh else yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
@@ -56,8 +57,11 @@ def setup_runtime_only_backend(
             "flags in your MCP launcher override it."
         )
 
-    if fresh:
-        create_default_config(config_dir)
+    if fresh and (config_dir / "credentials.yaml").is_file():
+        # Restore only the missing configuration without rewriting saved credentials.
+        config_dict = fresh_config_data()
+    elif fresh:
+        loader.create_default_config(config_dir)
         config_dict = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     if llm_backend is not None:
         config_dict.setdefault("llm", {})["backend"] = llm_backend

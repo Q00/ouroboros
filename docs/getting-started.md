@@ -410,6 +410,10 @@ runtime_controls:
   generation_no_progress_timeout_seconds: 14400  # 4h without material progress
 ```
 
+After editing, run `ouroboros config validate`. If you use `config set` to
+repair an empty `persistence.database_path`, `ouroboros config undo` keeps
+the repaired configuration in place and reports the invalid path in the backup.
+
 For Codex CLI, leave the model on Codex's default unless you intentionally need a pin. `ouroboros config --web` and `ouroboros config` offer **Use Codex default model** for that choice; choose **Enter another model ID…** when you want to pin a stage to a model that is not listed. Ouroboros applies the task's reasoning effort per invocation. The equivalent `~/.ouroboros/config.yaml` model pins look like this:
 
 ```yaml
@@ -636,6 +640,7 @@ For backend-specific configuration:
 - [Pi CLI runtime guide](runtime-guides/pi.md)
 - [OMP CLI runtime guide](runtime-guides/omp.md)
 - [Pi JSON mode documentation](https://pi.dev/docs/latest/json)
+- [Personal-agent host adapter](runtime-guides/personal-agent-host.md) · [Grok Bot host](runtime-guides/grok-bot.md)
 
 ### Every supported host
 
@@ -653,7 +658,7 @@ DeepSeek works in both directions: as the LLM backend for the interview, Seed
 and QA pipeline, and as a host through the installable `dsh-ouroboros` plugin.
 See the [DeepSeek Harness guide](guides/deepseek-harness.md).
 
-The other runtime guides: [Hermes](runtime-guides/hermes.md) · [Gemini CLI](runtime-guides/gemini.md) · [Zcode](runtime-guides/zcode.md) · [Goose](runtime-guides/goose.md) · [GJC](runtime-guides/gjc.md) · [Antigravity CLI](runtime-guides/antigravity.md) · [Grok Build CLI](runtime-guides/grok.md) · [GitHub Copilot ACP](runtime-guides/copilot-acp.md) · [Megacode harness](runtime-guides/megacode.md) · [Host-driven execution](runtime-guides/host.md)
+The other runtime guides: [Hermes](runtime-guides/hermes.md) · [Gemini CLI](runtime-guides/gemini.md) · [Zcode](runtime-guides/zcode.md) · [Goose](runtime-guides/goose.md) · [GJC](runtime-guides/gjc.md) · [Antigravity CLI](runtime-guides/antigravity.md) · [Grok Build CLI](runtime-guides/grok.md) · [Grok Bot host](runtime-guides/grok-bot.md) · [Personal-agent host adapter](runtime-guides/personal-agent-host.md) · [GitHub Copilot ACP](runtime-guides/copilot-acp.md) · [Megacode harness](runtime-guides/megacode.md) · [Host-driven execution](runtime-guides/host.md)
 
 ---
 

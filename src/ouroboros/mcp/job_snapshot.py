@@ -12,7 +12,7 @@ what makes the resumable fold sound.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -31,6 +31,11 @@ class JobStatus(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     INTERRUPTED = "interrupted"
+
+
+_TERMINAL_STATUSES = frozenset(
+    {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.INTERRUPTED}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,12 +67,15 @@ class JobSnapshot:
 
     @property
     def is_terminal(self) -> bool:
-        return self.status in {
-            JobStatus.COMPLETED,
-            JobStatus.FAILED,
-            JobStatus.CANCELLED,
-            JobStatus.INTERRUPTED,
-        }
+        return self.status in _TERMINAL_STATUSES
+
+
+async def terminal_retry_blocked(
+    get_snapshot: Callable[[str], Awaitable[JobSnapshot]], job_id: str
+) -> bool:
+    """Return whether a terminal retry must yield to a newer job boundary."""
+    snapshot = await get_snapshot(job_id)
+    return snapshot.is_terminal or snapshot.status is JobStatus.CANCEL_REQUESTED
 
 
 @dataclass(slots=True)
@@ -118,12 +126,13 @@ def fold_job_events(
 ) -> JobEventFold:
     """Fold ``events`` into ``prior`` (mutated in place) or start a new fold.
 
-    With ``prior=None`` the first event must be the job's creation event and
-    ``events`` must be non-empty; this path reproduces a full replay. With a
-    prior fold, ``events`` are the rows appended after ``prior.cursor``.
+    With ``prior=None``, replay a non-empty job stream. With a prior fold,
+    ``events`` are the rows appended after ``prior.cursor``.
     """
+    created = None
     if prior is None:
-        created = events[0]
+        # A clock rollback can sort even a terminal event before creation.
+        created = next((event for event in events if event.type == "mcp.job.created"), events[0])
         created_links = created.data.get("links", {})
         prior = JobEventFold(
             created_data=created.data,
@@ -139,11 +148,12 @@ def fold_job_events(
                 preserve_runner_result=created_links.get("preserve_runner_result") is True,
             ),
         )
-        events = events[1:]
     elif events and min(event.timestamp for event in events) <= prior.updated_at:
         prior.replay_equivalent = False
 
     for event in events:
+        if event is created:
+            continue
         data = event.data
         link_data = data.get("links") or {}
         prior.links = JobLinks(
@@ -156,6 +166,11 @@ def fold_job_events(
                 else prior.links.preserve_runner_result
             ),
         )
+        # Keep the replay watermark and links, but a progress update cannot
+        # reopen a finished job or replace the terminal result.
+        prior.updated_at = max(prior.updated_at, event.timestamp)
+        if prior.status in _TERMINAL_STATUSES and event.type == "mcp.job.updated":
+            continue
         if "status" in data:
             prior.status = JobStatus(data["status"])
         if "message" in data:
@@ -168,7 +183,6 @@ def fold_job_events(
             prior.result_payload = data["result_payload"]
         if "error" in data:
             prior.error = data["error"]
-        prior.updated_at = event.timestamp
 
     prior.cursor = cursor
     return prior

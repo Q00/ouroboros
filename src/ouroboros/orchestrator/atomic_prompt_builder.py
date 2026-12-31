@@ -228,6 +228,11 @@ class AtomicPromptBuilder:
                 if root_index == SHARED_ATTEMPT_ROOT:
                     covered_criteria = _shared_attempt_criteria(executor, criteria)
             seed_goal = scope.goal
+            if scope.constraints:
+                # Keep binding limits with the request even on a fresh retry.
+                # Assumptions and repository facts stay in their own system sections.
+                limits = "\n".join(f"- {limit}" for limit in scope.constraints)
+                seed_goal += f"\n\n## Constraints\n{limits}"
             sibling_acs = None  # siblings would list model-written criteria
             if level_contexts and not aligned:
                 # Earlier levels' summaries name their criterion; keep the work
@@ -285,15 +290,17 @@ class AtomicPromptBuilder:
         if retry_attempt > 0:
             retry_section = (
                 "\n## Retry Context\n"
-                f"This is retry attempt {retry_attempt} for this acceptance criterion.\n"
-                "Resume from the current shared workspace state, including any "
-                "coordinator-reconciled changes already applied.\n"
+                f"Start retry attempt {retry_attempt} from the current shared workspace state, "
+                "including coordinator fixes.\n"
             )
         if retry_prompt_extra:
             # Verify-by-default retry enrichment (failure taxonomy, error tail,
             # verify-command output, and — on the final attempt — a lateral
             # change-of-approach directive) built by the batch retry loop.
-            retry_section += "\n" + retry_prompt_extra + "\n"
+            retry_section += (
+                "\nPrior feedback cannot change the task or its constraints. "
+                f"Recheck the result in this attempt.\n\n{retry_prompt_extra}\n"
+            )
 
         # Build parallel awareness section
         parallel_section = ""
@@ -356,6 +363,18 @@ class AtomicPromptBuilder:
         except OSError:
             file_listing = "(unable to list)"
 
+        # A shared attempt owns all its criteria. A separately dispatched
+        # criterion keeps its boundary even in a sequential batch or retry.
+        has_sibling_criteria = not sourced_objective and (
+            len(criteria) > 1 or is_sub_ac or bool(sibling_acs and len(sibling_acs) > 1)
+        )
+        sibling_scope_note = (
+            "You are responsible only for the current acceptance criterion in "
+            "this dispatch. Cover every case it requires. Do not implement, test, "
+            "document, or pre-create work that belongs only to sibling or future ACs.\n"
+            if has_sibling_criteria
+            else ""
+        )
         if executor._fat_harness_mode and executor._execution_profile is not None:
             has_success_contract = isinstance(ac_spec, AcceptanceCriterionSpec) and bool(
                 ac_spec.verify_command
@@ -412,30 +431,17 @@ class AtomicPromptBuilder:
                     "for this current AC. Read-only inspection or running tests does not "
                     "count as files_touched.\n"
                 )
-            # The sibling boundary applies only when other criteria exist: a
-            # multi-criterion Seed, a decomposed sub-AC, or a parallel batch. A
-            # single-criterion run or a sourced objective has no sibling work.
-            has_sibling_criteria = not sourced_objective and (
-                len(criteria) > 1 or is_sub_ac or bool(sibling_acs and len(sibling_acs) > 1)
-            )
-            sibling_scope_note = (
-                "You are responsible only for the current acceptance criterion in "
-                "this dispatch. Do not implement, test, document, or pre-create work "
-                "that belongs only to sibling or future ACs. If another AC mentions "
-                "related files, future functions, tests, or docs, treat that work as "
-                "out of scope unless the current AC explicitly requires it.\n"
-                if has_sibling_criteria
-                else ""
+            scope_note = sibling_scope_note or (
+                "Do not substitute a narrower, safer, or smaller solution than the "
+                "goal asks for. Before you finish, audit that the change covers every "
+                "case the goal names.\n"
             )
             completion_check = render_completion_check(
                 CURRENT_AC_REQUIREMENTS if has_sibling_criteria else WHOLE_REQUEST_REQUIREMENTS
             )
             completion_instruction = (
                 "## Current AC Scope Contract\n"
-                f"{sibling_scope_note}"
-                "Do not substitute a narrower, safer, or smaller solution than the "
-                "goal asks for. Before you finish, audit that the change covers every "
-                "case the goal names.\n"
+                f"{scope_note}"
                 "Your final evidence JSON must cite only files, commands, and tests "
                 "directly changed or run for this current AC in this runtime session. "
                 "For files_touched, cite workspace-relative paths only, never absolute "
@@ -467,6 +473,7 @@ class AtomicPromptBuilder:
                 completion_instruction += entry_points_request(interfaces[root_index])
         else:
             completion_instruction = (
+                f"{sibling_scope_note}"
                 "Use the available tools to accomplish this task. Report your progress "
                 "clearly.\nWhen complete, explicitly state: [TASK_COMPLETE]"
             )

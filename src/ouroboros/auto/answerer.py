@@ -30,6 +30,62 @@ UNREQUESTED_CHANGE_FAILURE = (
     "or changes to existing behavior the request does not ask for."
 )
 
+# The refiner already receives the goal and its explicit sections. Point it
+# back to those instructions without copying user text into the draft log or
+# inventing a command, exit code, or product feature as the test of success.
+_EXPLICIT_SCOPE_DEFAULTS: Mapping[str, tuple[str, str, str]] = {
+    "en": (
+        "Keep each required step, any stated order and limits, and unrelated existing behavior.",
+        "A check passes only with evidence of the requested result. Report missing evidence as unresolved.",
+        "A skipped required step or an unrequested change fails review. Mark missing proof as unverified.",
+    ),
+    "ko": (
+        "요청한 필수 단계와 명시한 순서, 제약을 지키고 관련 없는 기존 동작은 유지한다.",
+        "요청한 결과마다 근거를 확인한다. 검증 방법이 명시된 경우 그 방법을 따르고 근거가 없으면 미확인으로 남긴다.",
+        "필수 단계를 빠뜨리거나 요청 밖의 동작을 바꾸면 실패다.",
+    ),
+    "ja": (
+        "必要な手順と指定された順序や制限を守り、無関係な既存の動作は維持する。",
+        "各結果を確認する。方法の指定があれば従い、根拠のない項目は未確認とする。",
+        "必要な手順の省略や依頼外の変更は失敗とする。",
+    ),
+    "zh": (
+        "遵守要求的步骤、指定的顺序和限制，保留无关的现有行为。",
+        "逐项核实要求的结果。如有指定方法则遵循，缺少证据的项目标为未验证。",
+        "遗漏必要步骤或做出要求之外的更改均视为失败。",
+    ),
+    "ru": (
+        "Соблюдайте обязательные шаги, заданный порядок и ограничения. Сохраните остальное поведение.",
+        "Проверьте каждый результат. Если указан способ, следуйте ему. Без доказательств результат остаётся непроверенным.",
+        "Пропущенный обязательный шаг или незапрошенное изменение считаются ошибкой.",
+    ),
+}
+
+
+_LIST_ITEM = re.compile(r"^[ \t]*(?:[-*]|\d+[.)])[ \t]+\S", re.MULTILINE)
+
+
+def _explicit_scope_defaults(ledger: SeedDraftLedger) -> tuple[str, str, str] | None:
+    """Choose neutral drafts for explicit sections and multi-item briefs.
+
+    List formatting only selects the wording. It never promotes an item to
+    a binding requirement or assumes the user wants every option in a list.
+    """
+    goal = _latest_resolved_goal(ledger)
+    items = _LIST_ITEM.finditer(goal)
+    if next(items, None) and next(items, None):
+        return _EXPLICIT_SCOPE_DEFAULTS[answer_language(goal)]
+    for name in ("constraints", "acceptance_criteria", "verification_plan"):
+        section = ledger.sections.get(name)
+        if section and any(
+            entry.key == f"{name}.user_goal"
+            and entry.source is LedgerSource.USER_GOAL
+            and entry.binds_seed
+            for entry in section.entries
+        ):
+            return _EXPLICIT_SCOPE_DEFAULTS[answer_language(goal)]
+    return None
+
 
 class AutoAnswerSource(StrEnum):
     """Source categories for auto answers (``requester``: auto/requester.py asked)."""
@@ -408,11 +464,13 @@ class AutoAnswerer:
         # verification language appears in the Seed instead of the coding
         # default.  The template is applied to the user's goal, not to the
         # question: an acceptance criterion states what is checked, and a
-        # question repeated back is no answer.  When no predicate matches (or
-        # no profile is active), the original hardcoded coding-domain text is
-        # used verbatim — safety hatch.
+        # question repeated back is no answer. Explicit steps take precedence
+        # over the generic coding fallback when no predicate matches.
         fallback_ac_value = "A command-level check returns exit code 0 and stdout contains stable output or writes a reproducible artifact for each acceptance criterion."
         fallback_value = "Success must be verified with observable behavior: commands or tests should produce stable output, non-zero failures for invalid input, and reproducible artifacts where applicable."
+        if defaults := _explicit_scope_defaults(ledger):
+            _, verification, _ = defaults
+            fallback_value = fallback_ac_value = verification
         if self.active_profile is not None:
             try:
                 matched = self.active_profile.find_verifiable_predicate(question)
@@ -430,7 +488,6 @@ class AutoAnswerer:
                 ac_value = fallback_ac_value
                 value = fallback_value
         else:
-            # Safety hatch: original hardcoded coding-domain text.
             ac_value = fallback_ac_value
             value = fallback_value
         # ---------------------------------------------------------------------
@@ -654,13 +711,15 @@ class AutoAnswerer:
         return AutoAnswer(value, AutoAnswerSource.CONSERVATIVE_DEFAULT, 0.8, updates)
 
     def _default_answer(self, question: str, ledger: SeedDraftLedger) -> AutoAnswer:  # noqa: ARG002
-        value = EXPECTED_LEVEL_POLICY
+        value, failure = EXPECTED_LEVEL_POLICY, UNREQUESTED_CHANGE_FAILURE
+        if defaults := _explicit_scope_defaults(ledger):
+            value, _, failure = defaults
         updates = [
             (
                 "constraints",
                 LedgerEntry(
                     key="constraints.expected_level",
-                    value=EXPECTED_LEVEL_POLICY,
+                    value=value,
                     source=LedgerSource.CONSERVATIVE_DEFAULT,
                     confidence=0.82,
                     status=LedgerStatus.DEFAULTED,
@@ -671,7 +730,7 @@ class AutoAnswerer:
                 "failure_modes",
                 LedgerEntry(
                     key="failure_modes.unverified_or_unrequested_change",
-                    value=UNREQUESTED_CHANGE_FAILURE,
+                    value=failure,
                     source=LedgerSource.CONSERVATIVE_DEFAULT,
                     confidence=0.8,
                     status=LedgerStatus.DEFAULTED,

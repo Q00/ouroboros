@@ -60,6 +60,8 @@ def interview_response_recorded(
     question_id: str | None = None,
     ambiguity_dimension: str | None = None,
     answer_source: str | None = None,
+    batch_submission_id: str | None = None,
+    selected_count: int | None = None,
     closure: dict[str, Any] | None = None,
 ) -> BaseEvent:
     """Create event when a user response is recorded.
@@ -68,6 +70,10 @@ def interview_response_recorded(
     ``auto_confirmed``, ``from_research``, ``from_auto``, ``unknown``).
     ``closure`` is the gate snapshot when the same turn was scored (CLI ``init``
     scores before it records the event); see ``closure_snapshot``.
+
+    A structured batch supplies a shared submission ID and a selection
+    count (None for free text). Count the submitted text before truncation,
+    never the generated labels that represent selected choices.
     """
     return BaseEvent(
         type="interview.response.recorded",
@@ -81,6 +87,15 @@ def interview_response_recorded(
             **(
                 {"ambiguity_dimension": ambiguity_dimension}
                 if ambiguity_dimension is not None
+                else {}
+            ),
+            **(
+                {
+                    "batch_submission_id": batch_submission_id,
+                    "selected_count": selected_count or 0,
+                    "input_chars": len(response_preview) if selected_count is None else 0,
+                }
+                if batch_submission_id is not None
                 else {}
             ),
             **({"answer_source": answer_source} if answer_source is not None else {}),
