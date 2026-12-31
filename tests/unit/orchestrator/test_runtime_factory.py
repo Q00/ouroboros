@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 from pathlib import Path
 import subprocess
 import time
@@ -130,6 +131,9 @@ class TestCreateAgentRuntime:
                 raise FileNotFoundError("launch cwd unavailable")
             return "/tmp/unselected-later-cwd"
 
+        # Runtime fingerprinting imports multiprocessing, which captures ORIGINAL_DIR.
+        # Keep that stdlib bookkeeping outside this process-wide cwd trap.
+        importlib.import_module("multiprocessing")
         with patch(
             "ouroboros.orchestrator.adapter.os.getcwd",
             side_effect=moving_process_cwd,
@@ -158,6 +162,8 @@ class TestCreateAgentRuntime:
                 raise result
             return result
 
+        # Capture multiprocessing's ORIGINAL_DIR before installing the cwd trap.
+        importlib.import_module("multiprocessing")
         with patch(
             "ouroboros.orchestrator.adapter.os.getcwd",
             side_effect=moving_process_cwd,
