@@ -45,8 +45,8 @@ jobs:
 
           assert claude_agent_sdk is not None
           assert mcp is not None
-          assert version("claude-agent-sdk") == "0.2.176"
-          assert version("anthropic") == "2.3.0"
+          assert version("claude-agent-sdk") == "0.2.190"
+          assert version("anthropic") == "2.17.0"
           assert version("mcp").split(".", maxsplit=1)[0] == "1"
           subprocess.run(["uv", "pip", "check", "--python", sys.executable], check=True)
           PY

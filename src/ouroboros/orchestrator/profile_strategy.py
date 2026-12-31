@@ -207,7 +207,7 @@ class ProfileBackedStrategy:
             f"The verifier will focus on: {self.profile.verifier_focus.strip()}\n"
             "Do not substitute a narrower, safer, or smaller solution than the goal "
             "asks for. Before you finish, audit that the change covers every case "
-            "the goal names."
+            "the goal names within this dispatch's scope."
         )
         # Domain guidance preserves the behavior the legacy strategies
         # carried — e.g. research's "cite sources, save as markdown",
@@ -239,7 +239,7 @@ class ProfileBackedStrategy:
         contract = (
             "[POST — harness-injected; consolidated evidence contract]\n"
             f"{COMPLETION_CHECK}\n"
-            "When you have completed every acceptance criterion above, "
+            "When you have completed every acceptance criterion assigned to this dispatch, "
             "emit exactly ONE fenced JSON evidence record at the end "
             "of your response. The record must cover every AC you "
             f"addressed — populate its required fields ({required}) "

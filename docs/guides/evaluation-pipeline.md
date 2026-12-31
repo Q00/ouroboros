@@ -115,10 +115,10 @@ It returns `False` for the failures it handles: no usable manifest-free unittest
 ### Mixed unittest directories
 
 In a manifest-free project, `unittest discover -s tests` can pass after running
-only `tests/test_top.py` and skipping `tests/nested/test-broken.py`. For a
-supported mixed suite, detection writes `unittest_discovery = true` to
+only a top-level test and skipping a nested test with a hyphenated filename.
+For a supported mixed suite, detection writes `unittest_discovery = true` to
 `.ouroboros/mechanical.toml`. Each configuration load scans again and validates
-one command with all selected paths. For example:
+one command with all selected paths, as in this example.
 
 ```bash
 python3 -E -S -m unittest -v tests/test_top.py tests/nested/test-broken.py

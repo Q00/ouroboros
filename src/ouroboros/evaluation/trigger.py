@@ -17,7 +17,7 @@ from typing import Any
 
 from ouroboros.core.errors import ValidationError
 from ouroboros.core.types import Result
-from ouroboros.evaluation.models import SemanticResult
+from ouroboros.evaluation.models import SemanticResult, format_gate_score
 from ouroboros.events.base import BaseEvent
 from ouroboros.events.evaluation import create_consensus_triggered_event
 
@@ -236,10 +236,11 @@ class ConsensusTrigger:
             drift = context.semantic_result.drift_score
 
         if drift > self._config.drift_threshold:
+            shown = format_gate_score(drift, self._config.drift_threshold)
             return TriggerResult(
                 should_trigger=True,
                 trigger_type=TriggerType.SEED_DRIFT_ALERT,
-                reason=f"Drift score {drift:.2f} exceeds threshold {self._config.drift_threshold}",
+                reason=f"Drift score {shown} exceeds threshold {self._config.drift_threshold}",
                 details={
                     "drift_score": drift,
                     "threshold": self._config.drift_threshold,
@@ -258,10 +259,11 @@ class ConsensusTrigger:
             uncertainty = context.semantic_result.uncertainty
 
         if uncertainty > self._config.uncertainty_threshold:
+            shown = format_gate_score(uncertainty, self._config.uncertainty_threshold)
             return TriggerResult(
                 should_trigger=True,
                 trigger_type=TriggerType.STAGE2_UNCERTAINTY,
-                reason=f"Uncertainty {uncertainty:.2f} exceeds threshold {self._config.uncertainty_threshold}",
+                reason=f"Uncertainty {shown} exceeds threshold {self._config.uncertainty_threshold}",
                 details={
                     "uncertainty": uncertainty,
                     "threshold": self._config.uncertainty_threshold,
