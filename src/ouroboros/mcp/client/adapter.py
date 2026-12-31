@@ -36,6 +36,7 @@ from ouroboros.mcp.types import (
     MCPServerSnapshot,
     MCPToolDefinition,
     MCPToolResult,
+    TransportType,
 )
 
 log = structlog.get_logger(__name__)
@@ -216,11 +217,32 @@ class MCPClientAdapter:
             wait_max=self._retry_wait_max,
             wait_jitter=1.0,
         )
-        async def _connect_with_retry() -> None:
-            await self._raw_connect(config)
+        async def _connect_with_retry() -> MCPClientError | None:
+            try:
+                await self._raw_connect(config)
+            except FileNotFoundError as exc:
+                # A missing stdio executable cannot be fixed by backoff. Keep
+                # the retry policy for discovery and unrelated file errors.
+                if (
+                    config.transport != TransportType.STDIO
+                    or self.transport_entered
+                    or not config.command
+                    or exc.filename != config.command
+                ):
+                    raise
+                error = MCPClientError(
+                    "Stdio executable not found. Check the server command or add it to PATH.",
+                    server_name=config.name,
+                    details={"original_exception": type(exc).__name__},
+                )
+                error.__cause__ = exc
+                return error
+            return None
 
         try:
-            await _connect_with_retry()
+            startup_error = await _connect_with_retry()
+            if startup_error is not None:
+                return Result.err(startup_error)
             if self._server_info is None:  # pragma: no cover - defensive invariant
                 raise RuntimeError("MCP client connected without server information")
             log.info("mcp.connected", server=config.name, transport=config.transport.value)
