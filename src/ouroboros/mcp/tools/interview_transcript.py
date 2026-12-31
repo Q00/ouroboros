@@ -42,35 +42,50 @@ def _prior_history(state: InterviewState, budget: int) -> str:
     answered = [r for r in state.rounds[:-1] if r.user_response]
     if not answered:
         return _keep_ends(state.initial_context or "", budget)
-    # Drop older question text before dropping a decision or a source marker.
+    brief = state.initial_context or ""
+    questions: list[str] = []
     replies: list[str] = []
-    latest_decision = state.initial_context or ""
-    for turn in answered:
+    decision: int | None = None
+    for index, turn in enumerate(answered):
         label = f"[{turn.provenance}] " if turn.provenance in DECLARED_PROVENANCES else ""
-        reply = f"**A{turn.round_number}:** {label}{turn.user_response}"
+        questions.append(f"**Q{turn.round_number}:** {turn.question}\n")
+        replies.append(f"**A{turn.round_number}:** {label}{turn.user_response}")
         if turn.provenance in {"user", "requester"}:
-            latest_decision = reply
-        replies.append(reply)
+            decision = index
+
+    # A short answer like "No" needs its question even when older replies
+    # alone fill the budget. Reserve complete pairs for the two priority turns
+    # before trying to fit older history, leaving room for both source labels.
+    recent = len(replies) - 1
+    pair_budget = budget if decision == recent else (budget - 1) // 2
+    for priority in {recent, decision}:
+        if priority is None:
+            continue
+        if len(questions[priority]) + len(replies[priority]) <= pair_budget:
+            replies[priority] = questions[priority] + replies[priority]
+            questions[priority] = ""
+
     compact = "\n".join(replies)
     if len(compact) <= budget:
-        # Reserve space for the brief before restoring recent questions, so a
-        # short reply such as "No" can keep its meaning alongside the decision.
-        brief = state.initial_context or ""
         remaining = budget - len(compact) - (1 if brief else 0)
         reserved = min(len(brief), budget // 2)
         for index in reversed(range(len(answered))):
-            turn = answered[index]
-            question = f"**Q{turn.round_number}:** {turn.question}\n"
-            if len(question) <= remaining - reserved:
-                replies[index] = question + replies[index]
-                remaining -= len(question)
+            if len(questions[index]) <= remaining - reserved:
+                replies[index] = questions[index] + replies[index]
+                remaining -= len(questions[index])
         opening = _keep_ends(brief, remaining)
         return "\n".join([opening, *replies] if opening else replies)
-    recent = replies[-1]
-    if not latest_decision or latest_decision == recent:
-        return _keep_ends(recent, budget)
-    opening = _keep_ends(latest_decision, budget // 2)
-    return opening + "\n" + _keep_ends(recent, budget - len(opening) - 1)
+
+    last = replies[recent]
+    if decision == recent:
+        # Give the brief any space left after the complete decision pair.
+        opening = _keep_ends(brief, budget - len(last) - 1)
+    else:
+        previous = replies[decision] if decision is not None else brief
+        opening = _keep_ends(previous, budget // 2)
+    if not opening:
+        return _keep_ends(last, budget)
+    return opening + "\n" + _keep_ends(last, budget - len(opening) - 1)
 
 
 def _latest_prompt_answer(state: InterviewState | None, answer: str | None) -> str | None:

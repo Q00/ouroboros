@@ -47,6 +47,58 @@ def test_resume_keeps_both_ends_of_brief_and_prior_question(question: str, answe
     assert "**Q2:** Audience?\n**A2:** Staff." in prompt
 
 
+@pytest.mark.parametrize(
+    ("earlier_length", "question", "requester"),
+    [
+        (175, "May we publish?", False),
+        (300, "May we publish?", False),
+        (300, "May we publish?", True),
+        (
+            300,
+            "May we publish the full report to everyone outside this organization without review?",
+            True,
+        ),
+    ],
+)
+def test_resume_reserves_the_latest_decision_pair_before_older_answers(
+    earlier_length: int, question: str, requester: bool
+) -> None:
+    state = InterviewState(interview_id="iv", initial_context="Draft only.")
+    state.record_answer("Background?", "x" * earlier_length)
+    decision = state.record_answer(question, "No.")
+    if requester:
+        declare_provenance(decision, {"answer_provenance": "requester"})
+    state.record_answer("Format?", "Markdown.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q3:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    label = "[requester] " if requester else ""
+    assert f"**Q2:** {question}\n**A2:** {label}No." in history
+    assert "Draft only." in history
+    assert "**Q3:** Format?\n**A3:** Markdown." in prompt
+
+
+def test_resume_keeps_decision_pair_before_a_long_observation() -> None:
+    state = InterviewState(interview_id="iv")
+    state.record_answer("May we publish?", "No.")
+    declare_provenance(
+        state.record_answer("What is common practice?", "x" * 300 + " Publish."),
+        {"answer_provenance": "assumption"},
+    )
+    state.record_answer("Format?", "Markdown.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q3:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    assert "**Q1:** May we publish?\n**A1:** No." in history
+    assert "**A2:** [assumption]" in history and history.endswith(" Publish.")
+
+
 def test_resume_tiny_remaining_budget_does_not_displace_source_or_answer() -> None:
     state = InterviewState(interview_id="iv", initial_context="Original brief. " * 20)
     answer = "Candidate. " * 15 + "Unconfirmed."
