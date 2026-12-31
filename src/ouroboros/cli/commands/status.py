@@ -705,7 +705,13 @@ def _candidate_cli_paths(backend: str, data: dict) -> list[str]:
     if env_key is not None:
         env_path = os.environ.get(env_key, "").strip()
         if env_path:
-            candidates.append(str(Path(env_path).expanduser()))
+            # Path("./vibe") strips the directory marker and can change which binary wins.
+            candidate = (
+                os.path.expanduser(env_path)
+                if backend == "vibe"
+                else str(Path(env_path).expanduser())
+            )
+            candidates.append(candidate)
             # get_codex_cli_path() uses the override even if the executable is missing.
             if backend == "codex":
                 return candidates

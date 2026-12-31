@@ -617,7 +617,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/cli/commands/update.py",
         "_installed_version",
         "subprocess.run",
-        922,
+        926,
         17,
     ): "Operator installation identity selects the console path with literal --version, no shell; inherits operator env after project .env executable/loader controls are denied. 30s timeout; spawn/nonzero/parse failure returns None.",
     (

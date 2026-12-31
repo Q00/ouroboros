@@ -821,9 +821,13 @@ def _runtime_executable_identity(
             configured_value = raw_value.strip()
             configured_key = f"orchestrator.{config_field}"
 
-    candidate = (
-        str(Path(configured_value).expanduser()) if configured_value is not None else command_name
-    )
+    candidate = command_name
+    if configured_value is not None:
+        candidate = (
+            os.path.expanduser(configured_value)
+            if backend == "vibe"
+            else str(Path(configured_value).expanduser())
+        )
     resolved = shutil.which(candidate)
     if resolved is None:
         if configured_value is not None:
