@@ -183,6 +183,36 @@ async def test_command_failures_carry_no_answer(fake_requester, mode: str, outco
         assert "requester unavailable" in reply.detail
 
 
+def _requester_with_stdout(stdout: str) -> CommandRequester:
+    return CommandRequester(
+        (sys.executable, "-c", "import sys; sys.stdin.read(); print(sys.argv[1])", stdout)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["", "answer"])
+async def test_large_integer_without_string_answer_keeps_draft(tmp_path: Path, key: str) -> None:
+    number = "1" * (sys.int_info.default_max_str_digits + 1)
+    requester = _requester_with_stdout(f'{{"{key}":{number}}}')
+
+    state, sent, _ = await _run_driver(tmp_path, requester)
+
+    assert state.requester_log[0]["outcome"] == "invalid_output"
+    assert state.requester_log[0]["used"] is False
+    assert sent[0].startswith("[from-auto][conservative_default] ")
+
+
+@pytest.mark.asyncio
+async def test_large_integer_metadata_preserves_string_answer(tmp_path: Path) -> None:
+    number = "1" * (sys.int_info.default_max_str_digits + 1)
+    requester = _requester_with_stdout(f'{{"answer":"ok","id":{number}}}')
+
+    state, sent, _ = await _run_driver(tmp_path, requester)
+
+    assert sent[0] == "[from-auto][requester] ok"
+    assert state.requester_log[0]["answer"] == "ok"
+
+
 @pytest.mark.asyncio
 async def test_command_timeout_kills_and_carries_no_answer(fake_requester) -> None:
     reply = await fake_requester("sleep", timeout=0.5).ask(_question())
