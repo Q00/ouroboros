@@ -160,6 +160,11 @@ _COMMANDS: tuple[_Group | _Command, ...] = (
         f"{_COMMANDS_PACKAGE}.pm",
         summary="Generate a Product Requirements Document through guided interview.",
     ),
+    _Group(
+        "cloud",
+        f"{_COMMANDS_PACKAGE}.cloud",
+        summary="Run a workspace-local zero-daemon cloud workflow.",
+    ),
     _Command(
         "qa",
         f"{_COMMANDS_PACKAGE}.qa",

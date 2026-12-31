@@ -2467,20 +2467,20 @@ class JobManager:
 
         cancelled_tasks: list[asyncio.Task[Any]] = []
         task = self._tasks.get(job_id)
-        if snapshot.links.session_id is None and task is not None and not task.done():
-            task.cancel()
-            cancelled_tasks.append(task)
+        # Linked owners persist the terminal event after runner cancellation.
+        if task is not None and not task.done():
+            if snapshot.links.session_id is None:
+                task.cancel()
+            if task is not asyncio.current_task():
+                cancelled_tasks.append(task)
         runner_task = self._runner_tasks.get(job_id)
-        if (
-            runner_task is not None
-            and not runner_task.done()
-            and (
-                snapshot.links.session_id is None
-                or process_local_cancellation is None
-                or process_local_cancellation.disposition
-                == ProcessLocalCancellationDisposition.CANCELLATION_REQUESTED
-            )
-        ):
+        cancel_runner = (
+            snapshot.links.session_id is None
+            or process_local_cancellation is None
+            or process_local_cancellation.disposition
+            == ProcessLocalCancellationDisposition.CANCELLATION_REQUESTED
+        )
+        if cancel_runner and runner_task is not None and not runner_task.done():
             runner_task.cancel()
             cancelled_tasks.append(runner_task)
         if cancelled_tasks:
