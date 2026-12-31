@@ -995,7 +995,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-12-ouroboros-ai-all' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-all' and extra == 'group-12-ouroboros-ai-mcp-test') or (extra == 'extra-12-ouroboros-ai-claude' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-claude' and extra == 'group-12-ouroboros-ai-mcp-test') or (extra == 'extra-12-ouroboros-ai-claude-sdk' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-claude-sdk' and extra == 'group-12-ouroboros-ai-mcp-test')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-12-ouroboros-ai-all' or extra == 'extra-12-ouroboros-ai-claude' or extra == 'extra-12-ouroboros-ai-claude-sdk') and (extra == 'extra-12-ouroboros-ai-mcp' or extra == 'group-12-ouroboros-ai-mcp-test')" },
     { name = "httpx" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -1723,7 +1723,7 @@ tui = [
 [package.dev-dependencies]
 claude-sdk-test = [
     { name = "ouroboros-ai" },
-    { name = "ouroboros-ai", extra = ["claude-sdk"], marker = "extra == 'extra-12-ouroboros-ai-claude-sdk' or (extra == 'extra-12-ouroboros-ai-all' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-all' and extra == 'group-12-ouroboros-ai-mcp-test') or (extra == 'extra-12-ouroboros-ai-claude' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-claude' and extra == 'group-12-ouroboros-ai-mcp-test')" },
+    { name = "ouroboros-ai", extra = ["claude-sdk"], marker = "extra == 'extra-12-ouroboros-ai-claude-sdk' or (extra == 'extra-12-ouroboros-ai-all' or extra == 'extra-12-ouroboros-ai-claude') and (extra == 'extra-12-ouroboros-ai-mcp' or extra == 'group-12-ouroboros-ai-mcp-test')" },
 ]
 dev = [
     { name = "mypy" },
@@ -1776,7 +1776,7 @@ requires-dist = [
     { name = "textual", marker = "extra == 'tui'", specifier = "==8.2.8" },
     { name = "textual-serve", marker = "extra == 'all'", specifier = "==1.1.3" },
     { name = "textual-serve", marker = "extra == 'tui'", specifier = "==1.1.3" },
-    { name = "typer", specifier = ">=0.12.0,<0.30.0" },
+    { name = "typer", specifier = ">=0.12.0,<0.28.0" },
 ]
 provides-extras = ["all", "claude", "claude-cli", "claude-sdk", "copilot", "dashboard", "litellm", "mcp", "tui"]
 
@@ -1786,7 +1786,7 @@ dev = [
     { name = "mypy", specifier = ">=1.19.1" },
     { name = "ouroboros-ai", extras = ["tui"] },
     { name = "pre-commit", specifier = ">=4.5.1" },
-    { name = "pytest", specifier = ">=9.0.2,<9.3" },
+    { name = "pytest", specifier = ">=9.0.2,<9.2" },
     { name = "pytest-asyncio", specifier = ">=1.3.0" },
     { name = "pytest-cov", specifier = ">=7.0.0" },
     { name = "pytest-xdist", specifier = ">=3.6" },
@@ -2117,7 +2117,7 @@ crypto = [
 
 [[package]]
 name = "pytest"
-version = "9.2.0"
+version = "9.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "colorama", marker = "sys_platform == 'win32'" },
@@ -2126,9 +2126,9 @@ dependencies = [
     { name = "pluggy" },
     { name = "pygments" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/79/42/bb4641652e58dedeac2ec51abc1f8cae4fee4ec63899a0999016229a0f2a/pytest-9.2.0.tar.gz", hash = "sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", size = 1797555, upload-time = "2026-10-27T21:30:20.728Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e4/47/b9efed96c114afcfa3c9d3fe98a76a1d14c74a9e266d397cf6eb64be5e01/pytest-9.1.1.tar.gz", hash = "sha256:1088fbde8f2b49d95a549a195707afa7a76a3ce9bcadc26b6d71f0ffda5fe313", size = 1636369, upload-time = "2026-06-19T10:58:32.857Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl", hash = "sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588", size = 411776, upload-time = "2026-10-27T21:30:19.131Z" },
+    { url = "https://files.pythonhosted.org/packages/24/25/1de2678b631f5a49215c6c96fff41ba892b0a34df68d6d80292b1b48aa7f/pytest-9.1.1-py3-none-any.whl", hash = "sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c", size = 386536, upload-time = "2026-06-19T10:58:31.347Z" },
 ]
 
 [[package]]
@@ -2734,7 +2734,7 @@ name = "tqdm"
 version = "4.67.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-12-ouroboros-ai-all' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-all' and extra == 'group-12-ouroboros-ai-mcp-test') or (extra == 'extra-12-ouroboros-ai-claude' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-claude' and extra == 'group-12-ouroboros-ai-mcp-test') or (extra == 'extra-12-ouroboros-ai-claude-sdk' and extra == 'extra-12-ouroboros-ai-mcp') or (extra == 'extra-12-ouroboros-ai-claude-sdk' and extra == 'group-12-ouroboros-ai-mcp-test')" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-12-ouroboros-ai-all' or extra == 'extra-12-ouroboros-ai-claude' or extra == 'extra-12-ouroboros-ai-claude-sdk') and (extra == 'extra-12-ouroboros-ai-mcp' or extra == 'group-12-ouroboros-ai-mcp-test')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/09/a9/6ba95a270c6f1fbcd8dac228323f2777d886cb206987444e4bce66338dd4/tqdm-4.67.3.tar.gz", hash = "sha256:7d825f03f89244ef73f1d4ce193cb1774a8179fd96f31d7e1dcde62092b960bb", size = 169598, upload-time = "2026-02-03T17:35:53.048Z" }
 wheels = [
@@ -2752,18 +2752,17 @@ wheels = [
 
 [[package]]
 name = "typer"
-version = "0.29.5"
+version = "0.27.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
     { name = "colorama", marker = "sys_platform == 'win32'" },
-    { name = "pydantic" },
     { name = "rich" },
     { name = "shellingham" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/84/3551659d0d3d54c329b8ac35754c17e4e1270f59910c2c1e5a13f7366d29/typer-0.29.5.tar.gz", hash = "sha256:10a9806f2b03a5579ab2ebce39c5daba9c268b61b1a3e485db040ea0e1342e68", size = 209246, upload-time = "2026-12-18T15:48:00.796Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/03/51/d33db42cc72ffd8c30777547b42d01f0cbf9d95a770457698d0174b3ed71/typer-0.27.3.tar.gz", hash = "sha256:d0396f770a560ab1b0a8504e13b5f254b728cedb05c61cf0359e944e50ce8901", size = 205303, upload-time = "2026-10-06T17:24:16.61Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/83/931bcfca2b987c78713060d24dcd017f39584588d0a6e0caafff037a4089/typer-0.29.5-py3-none-any.whl", hash = "sha256:4faa8363dddaf3637e17aa3c172ae6d8e036da07cf8956d405e9acaff78d737b", size = 124255, upload-time = "2026-12-18T15:47:59.879Z" },
+    { url = "https://files.pythonhosted.org/packages/07/ea/2e31b67051e91a133189e9c000c222502ddc6969856416de0d095de4c0b0/typer-0.27.3-py3-none-any.whl", hash = "sha256:e50022f28b82a86313e54501317a1db64bf8f8d036ff8cfe5ca7e47675454aff", size = 123312, upload-time = "2026-10-06T17:24:15.054Z" },
 ]
 
 [[package]]

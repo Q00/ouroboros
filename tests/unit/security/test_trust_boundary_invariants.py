@@ -446,7 +446,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     # Ouroboros console (`ouroboros gui`): every child is a code-owned argv run on
     # the user's behalf from the local console, so it needs the user's PATH/HOME
     # and agent logins exactly as a terminal invocation would.
-    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 402, 15): (
+    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 403, 15): (
         "implicit inherit; `claude auth status` / `codex login status` read-only probes."
     ),
     ("src/ouroboros/gui/daemon.py", "count_stdio_servers", "subprocess.run", 248, 14): (
@@ -456,10 +456,10 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "os.environ + NO_COLOR; the shared `ouroboros mcp serve` must see the same "
         "config and agent logins as a host-launched stdio server."
     ),
-    ("src/ouroboros/gui/harness.py", "_run_result", "subprocess.run", 1599, 18): (
+    ("src/ouroboros/gui/harness.py", "_run_result", "subprocess.run", 1709, 18): (
         "implicit inherit; read-only `git worktree list`."
     ),
-    ("src/ouroboros/gui/harness.py", "_run_result.git", "subprocess.run", 1620, 19): (
+    ("src/ouroboros/gui/harness.py", "_run_result.git", "subprocess.run", 1730, 19): (
         "implicit inherit; read-only `git diff --name-only` / `git status`."
     ),
     ("src/ouroboros/gui/workspace.py", "_git", "subprocess.run", 51, 11): (
@@ -472,7 +472,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "surface marker; runs `ouroboros setup|auto` or a fixed vendor installer the "
         "user confirmed in the console."
     ),
-    ("src/ouroboros/gui/launcher.py", "serve", "os.execv", 152, 8): (
+    ("src/ouroboros/gui/launcher.py", "serve", "os.execv", 154, 8): (
         "implicit inherit; re-execs this same console (restart after installing a component)."
     ),
     ("src/ouroboros/gui/service.py", "_run", "subprocess.run", 72, 15): (
@@ -685,14 +685,14 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/core/worktree.py",
         "_run_git_process",
         "subprocess.run",
-        127,
+        129,
         15,
     ): "implicit inherit; `git worktree add/remove/status`. GIT_* is denied from the untrusted .env by the loader.",
     (
         "src/ouroboros/core/worktree.py",
         "_run_git_bytes",
         "subprocess.run",
-        156,
+        158,
         17,
     ): "implicit inherit; git plumbing with bytes output. GIT_* is denied from the untrusted .env by the loader.",
     (

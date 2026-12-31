@@ -24,12 +24,17 @@ _TAIL_CHARS = 600
 def _command_line(check: CheckResult) -> str:
     details = check.details
     command = details.get("command")
-    shown = " ".join(str(part) for part in command) if isinstance(command, list) else "?"
-    if details.get("timed_out"):
+    shown = "command"
+    if isinstance(command, list) and command:
+        shown = f"`{' '.join(str(part) for part in command)}`"
+    if details.get("timed_out") is True:
         outcome = "timed out"
+    elif details.get("return_code") is None:
+        outcome = "exit code unknown"
     else:
-        outcome = f"exit code {details.get('return_code')}"
-    line = f"- {check.check_type.value}: `{shown}` ran, {outcome}, {'passed' if check.passed else 'failed'}"
+        outcome = f"exit code {details['return_code']}"
+    status = "passed" if check.passed is True else "failed"
+    line = f"- {check.check_type.value}: {shown} ran, {outcome}, {status}"
     tail = str(details.get("stdout_tail") or details.get("stderr_tail") or "").strip()
     if tail:
         line += f"\n  output tail:\n  ```\n  {tail[-_TAIL_CHARS:]}\n  ```"
@@ -37,14 +42,14 @@ def _command_line(check: CheckResult) -> str:
 
 
 def _package_line(check: CheckResult) -> str:
-    return f"- {'pass' if check.passed else 'fail'}: {check.message}"
+    return f"- {'pass' if check.passed is True else 'fail'}: {check.message}"
 
 
 def render_executed_evidence(stage1: MechanicalResult | None) -> str:
     """The prompt section naming what the product executed, or ``""`` when nothing ran."""
     if stage1 is None:
         return ""
-    executed = [check for check in stage1.checks if check.executed]
+    executed = stage1.executed_checks
     commands = [c for c in executed if c.check_type is not CheckType.CHECK_PACKAGE]
     package = [c for c in executed if c.check_type is CheckType.CHECK_PACKAGE]
     if not commands and not package:

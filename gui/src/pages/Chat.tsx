@@ -463,11 +463,11 @@ function RunCard({ message, chatId, live }: { message: ChatMessage; chatId: stri
           ) : null}
           {progress.completion ? <CompletionPassView pass={progress.completion} chatId={chatId} live={live} /> : null}
         </>
-      ) : (
+      ) : status === "running" ? (
         <p className="run-card-activity">
           <Spinner size={13} /> {t("chat.run.starting")}
         </p>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -988,6 +988,18 @@ function ModesPane() {
 
 // ── One conversation ─────────────────────────────────────────────────
 
+function canRunInterview(session: ChatSession): boolean {
+  const { mode, seed_yaml, status, run_job_id, messages } = session;
+  if (mode !== "interview" || !seed_yaml || status === "running" || status === "thinking" || status === "done") return false;
+  if (!run_job_id) return true;
+  // A paused run restores as an interrupted chat, but its job already completed.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.kind === "run" && message.job_id === run_job_id) return message.run_status !== "paused";
+  }
+  return true;
+}
+
 function Thread({ id }: { id: string }) {
   const { t, tx } = useT();
   const shortPath = useShortPath();
@@ -1077,7 +1089,7 @@ function Thread({ id }: { id: string }) {
   const [lastAction, setLastAction] = useState<string>("");
   const run = (action: Action, extra?: Record<string, unknown>) => {
     setLastAction(action);
-    return act(action, extra);
+    return act(action, action === "run" ? { ...extra, previous_job_id: session?.run_job_id ?? null } : extra);
   };
 
   const [remove, removing] = useAction(
@@ -1123,7 +1135,7 @@ function Thread({ id }: { id: string }) {
   const suggestion = session.suggestion;
   const canWriteSeed = mode === "interview" && !!session.interview_session_id && ["waiting_answer", "seed_ready_to_write", "interrupted", "failed"].includes(status) && !session.seed_yaml;
   const seedReady = !!session.seed_ready || status === "seed_ready_to_write";
-  const canRun = mode === "interview" && !!session.seed_yaml && status !== "running" && status !== "thinking" && status !== "done";
+  const canRun = canRunInterview(session);
   const busyAction = (name: string) => acting && lastAction === name;
   const showGitOffer = canRun && gitOffer && !busyAction("run");
   let questionNumber = 0;
