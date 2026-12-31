@@ -2325,34 +2325,39 @@ class CodexCliRuntime:
         control_state: dict[str, Any],
     ) -> bool:
         """Terminate the live process behind a bound runtime handle."""
-        if control_state.get("terminated") is True:
-            return False
-
-        process_returncode = getattr(process, "returncode", None)
-        if process_returncode is not None:
-            # These workers must drain stdout before the exit status is authoritative.
-            if self._runtime_backend in {"codex", "vibe"}:
+        async with control_state.get("stop_lock", contextlib.nullcontext()):
+            if control_state.get("terminated") is True:
                 return False
-            control_state["returncode"] = process_returncode
-            if control_state.get("runtime_status") != "termination_unconfirmed":
-                control_state["runtime_status"] = "failed" if process_returncode else "completed"
-            return False
 
-        control_state["runtime_status"] = "terminating"
-        confirmed = await self._terminate_process(process)
-        if not confirmed:
-            control_state["runtime_status"] = "termination_unconfirmed"
-            return False
+            process_returncode = getattr(process, "returncode", None)
+            if process_returncode is not None:
+                # These workers must drain stdout before the exit status is authoritative.
+                if self._runtime_backend in {"codex", "vibe"}:
+                    return False
+                control_state["returncode"] = process_returncode
+                if control_state.get("runtime_status") != "termination_unconfirmed":
+                    control_state["runtime_status"] = (
+                        "failed" if process_returncode else "completed"
+                    )
+                return False
 
-        process_returncode = getattr(process, "returncode", None)
-        control_state["terminated"] = True
-        control_state["runtime_status"] = "terminated"
-        if isinstance(process_returncode, int):
-            control_state["returncode"] = process_returncode
-            # A Vibe SIGTERM handler may exit normally after a confirmed stop.
-            if process_returncode >= 0 and self._runtime_backend != "vibe":
-                control_state["runtime_status"] = "failed" if process_returncode else "completed"
-        return True
+            control_state["runtime_status"] = "terminating"
+            confirmed = await self._terminate_process(process)
+            if not confirmed:
+                control_state["runtime_status"] = "termination_unconfirmed"
+                return False
+
+            process_returncode = getattr(process, "returncode", None)
+            control_state["terminated"] = True
+            control_state["runtime_status"] = "terminated"
+            if isinstance(process_returncode, int):
+                control_state["returncode"] = process_returncode
+                # A Vibe SIGTERM handler may exit normally after a confirmed stop.
+                if process_returncode >= 0 and self._runtime_backend != "vibe":
+                    control_state["runtime_status"] = (
+                        "failed" if process_returncode else "completed"
+                    )
+            return True
 
     def _bind_runtime_handle_controls(
         self,
@@ -3752,6 +3757,9 @@ class CodexCliRuntime:
                 current_handle, "run.started"
             )
         control_state = {
+            "stop_lock": asyncio.Lock()
+            if self._runtime_backend == "vibe"
+            else contextlib.nullcontext(),
             "handle": current_handle,
             "process_id": getattr(process, "pid", None),
             "returncode": None if track_attempt else getattr(process, "returncode", None),
@@ -3907,9 +3915,7 @@ class CodexCliRuntime:
                     process, control_state
                 )
                 current_handle = self._bind_runtime_handle_controls(
-                    current_handle,
-                    process=process,
-                    control_state=control_state,
+                    current_handle, process=process, control_state=control_state
                 )
             process_finished = getattr(process, "returncode", None) is not None
             process_terminated = True
@@ -3956,22 +3962,20 @@ class CodexCliRuntime:
             if codex_input_error and returncode == 0 and not yielded_final:
                 answer = answer or codex_answer
                 missing_answer = not answer.strip()
-            vibe_stopped = self._runtime_backend == "vibe" and control_state["terminated"]
-            failed = (
-                vibe_stopped
-                or returncode != 0
-                or missing_answer
-                or control_state.get("failed", False)
-            )
-            control_state.update(failed=failed, returncode=returncode)
-            if not vibe_stopped and control_state["runtime_status"] != "termination_unconfirmed":
-                if control_state["terminated"] and returncode < 0:
-                    control_state["runtime_status"] = "terminated"
-                else:
-                    control_state["runtime_status"] = "failed" if failed else "completed"
-            current_handle = self._bind_runtime_handle_controls(
-                current_handle, process=process, control_state=control_state
-            )
+            # A child can exit before process-tree cleanup confirms a Vibe stop.
+            async with control_state["stop_lock"]:
+                vibe_stopped = self._runtime_backend == "vibe" and control_state["terminated"]
+                failed = vibe_stopped or returncode != 0 or missing_answer
+                failed = failed or control_state.get("failed", False)
+                control_state.update(failed=failed, returncode=returncode)
+                if control_state["runtime_status"] != "termination_unconfirmed":
+                    if vibe_stopped or (control_state["terminated"] and returncode < 0):
+                        control_state["runtime_status"] = "terminated"
+                    else:
+                        control_state["runtime_status"] = "failed" if failed else "completed"
+                current_handle = self._bind_runtime_handle_controls(
+                    current_handle, process=process, control_state=control_state
+                )
             stderr_lines = await stderr_task
 
             if yielded_final:

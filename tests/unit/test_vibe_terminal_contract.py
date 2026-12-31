@@ -325,3 +325,45 @@ async def test_confirmed_vibe_stop_survives_output_drain(
     restored = RuntimeHandle.from_dict(result.resume_handle.to_session_state_dict())
     assert restored.lifecycle_state == "terminated"
     assert restored.runtime_event_type == "session.terminated"
+
+
+@pytest.mark.parametrize("code", [0, 1])
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_vibe_drain_waits_for_cleanup_decision(
+    tmp_path, worker_cli, monkeypatch, code, confirmed
+):
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path)
+    exited, release = asyncio.Event(), asyncio.Event()
+
+    async def stop_worker(process):
+        process.terminate()
+        assert await process.wait() == code
+        exited.set()
+        await release.wait()
+        return confirmed
+
+    monkeypatch.setattr(runtime, "_terminate_process", stop_worker)
+    stream = runtime.execute_task(f"stall {code} answer")
+    assert (await anext(stream)).content == "answer"
+    tool = await anext(stream)
+    assert project_runtime_message(await anext(stream)).message_type == "tool_result"
+    drain = asyncio.create_task(anext(stream))
+    stop = asyncio.create_task(tool.resume_handle.terminate())
+    try:
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        done, _ = await asyncio.wait({drain}, timeout=0.1)
+    finally:
+        release.set()
+    assert await stop is confirmed
+    result = await drain
+    await stream.aclose()
+    assert not done
+    live = await result.resume_handle.observe()
+    restored = RuntimeHandle.from_dict(result.resume_handle.to_session_state_dict())
+    if confirmed:
+        assert result.is_error and result.data["termination_confirmed"]
+        assert live["lifecycle_state"] == restored.lifecycle_state == "terminated"
+        assert live["returncode"] == result.data["returncode"] == code
+    else:
+        assert live["lifecycle_state"] == "termination_unconfirmed"
+        assert restored.lifecycle_state != "terminated"
