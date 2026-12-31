@@ -123,7 +123,6 @@ def recovery_guidance(
     terminal: BaseEvent | None = None
     stops: dict[int, BaseEvent] = {}
     judgements: dict[int, tuple[BaseEvent, AttemptJudgmentContract]] = {}
-    attempted: set[int] = set()
     workers: dict[tuple[int, int], BaseEvent] = {}
     for event in events:
         if (
@@ -142,13 +141,6 @@ def recovery_guidance(
             known = judgements.get(judged.root_ac_index)
             if known is None or _order(event) > _order(known[0]):
                 judgements[judged.root_ac_index] = event, judged
-            if judged.is_decomposed:
-                attempted.add(judged.root_ac_index)
-            continue
-        if event.type == "execution.verify.unverifiable" and data.get("session_id") == session_id:
-            checked = data.get("ac_index")
-            if type(checked) is int:
-                attempted.add(checked)
             continue
         index = data.get("root_ac_index")
         attempt = data.get("retry_attempt")
@@ -174,7 +166,6 @@ def recovery_guidance(
             and type(data.get("ac_index")) is int
             and data.get("ac_index") == index
         ):
-            attempted.add(index)
             key = index, attempt
             previous = workers.get(key)
             if previous is None or _order(event) > _order(previous):
@@ -186,12 +177,11 @@ def recovery_guidance(
         key = index, stop.data["retry_attempt"]
         if final is not None and key not in final:
             continue
-        # A dependent that never ran or a task that later succeeded is not a cause.
+        # A skipped dependent has a judgment but no stop, so it never gets here.
+        # A blocked task that has one stopped by itself, even before a worker ran.
         judgement = judgements[index][1] if index in judgements else None
         if judgement is not None and (
-            (judgement.outcome == "blocked" and index not in attempted)
-            or judgement.success
-            or judgement.retry_attempt > stop.data["retry_attempt"]
+            judgement.success or judgement.retry_attempt > stop.data["retry_attempt"]
         ):
             continue
         worker = workers.get(key)

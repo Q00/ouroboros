@@ -122,7 +122,13 @@ def test_terminal_outcome_supersedes_attempts_reconciled_by_siblings() -> None:
     assert _hint(terminal, _worker(), *(_stop(i) for i in range(4))) == _hint(_stop(1))
 
 
-def _judged(outcome: str, *, historical: bool = False, **metadata: object) -> BaseEvent:
+def _judged(
+    outcome: str,
+    *,
+    historical: bool = False,
+    timestamp: datetime = _NOW + timedelta(seconds=1),
+    **metadata: object,
+) -> BaseEvent:
     data: dict[str, object] = {
         "execution_id": _EXEC,
         "session_id": _SESSION,
@@ -137,29 +143,19 @@ def _judged(outcome: str, *, historical: bool = False, **metadata: object) -> Ba
         type="execution.ac." + ("outcome_finalized" if historical else "attempt_judged"),
         aggregate_type="execution",
         aggregate_id=_EXEC,
-        timestamp=_NOW + timedelta(seconds=1),
+        timestamp=timestamp,
         data={**data, **metadata},
     )
 
 
-def test_a_dependent_that_never_ran_is_not_a_cause() -> None:
-    assert not _hint(_stop(), _judged("blocked"))
-
-
-def test_a_task_that_ran_and_was_blocked_keeps_its_review_instruction() -> None:
+def test_a_blocked_task_is_named_and_its_skipped_dependent_is_not() -> None:
+    """A route refused before any worker started leaves a judgment and a stop, nothing else."""
+    refused = _judged("blocked", timestamp=_NOW - timedelta(seconds=1))
     stop = _stop(retry_termination_reason="not_retryable", human_handoff_required=True)
-    unverifiable = BaseEvent(
-        type="execution.verify.unverifiable",
-        aggregate_type="execution",
-        aggregate_id=_EXEC,
-        timestamp=_NOW,
-        data={"execution_id": _EXEC, "session_id": _SESSION, "ac_index": 0},
-    )
-    composite = _judged("blocked", is_decomposed=True, is_decomposed_child=True)
+    dependent = _judged("blocked", root_ac_index=1)
 
-    for events in ((_worker(error="?"), _judged("blocked")), (unverifiable, _judged("blocked"))):
-        assert _hint(stop, *events).startswith("Task 1 — Review required.")
-    assert _hint(stop, composite).startswith("Task 1 — Review required.")
+    assert _hint(refused, stop, dependent).startswith("Task 1 — Review required.")
+    assert not _hint(dependent)
 
 
 @pytest.mark.parametrize(
