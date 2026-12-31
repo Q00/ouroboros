@@ -90,3 +90,35 @@ def test_saved_report_identical_to_source_keeps_the_omission_notice() -> None:
     assert "different inline artifact omitted" in prompt
     assert str(_REPORT_PATH) in prompt
     assert source.file_path in prompt
+
+
+def test_saved_summary_keeps_both_ends_when_inline_submission_differs() -> None:
+    prefix = "Report start\n" + "x" * MAX_FILE_SIZE
+    summary = prefix + "\nCorrection: one result remains unverified."
+    saved = with_artifact_file(
+        ArtifactBundle(files=(_SOURCE,), text_summary=summary), _REPORT_PATH, summary
+    )
+    assert saved.files[0].truncated
+
+    for inline in ("stale claim", prefix + "\nstale claim"):
+        prompt = _prompt(inline, saved)
+        report, sources = prompt.split("## Source Files")
+        assert "stale claim" not in prompt
+        assert "different inline artifact omitted" in report
+        assert report.count("[TRUNCATED]") == 1
+        assert report.count("Report start") == 1
+        assert report.count("Correction: one result remains unverified.") == 1
+        assert "middle omitted" in report
+        assert _SOURCE.content in sources
+        assert len(prompt) <= MAX_FILE_SIZE + 1600
+
+
+def test_unrelated_summary_cannot_override_the_matching_inline_report() -> None:
+    report = "Actual submission\n" + "x" * MAX_FILE_SIZE + "\nFinal correction"
+    saved = with_artifact_file(
+        ArtifactBundle(files=(_SOURCE,), text_summary="Unrelated summary"), _REPORT_PATH, report
+    )
+    prompt = _prompt(report, saved)
+    assert "Actual submission" in prompt and "Final correction" in prompt
+    assert "Unrelated summary" not in prompt
+    assert "different inline artifact omitted" not in prompt

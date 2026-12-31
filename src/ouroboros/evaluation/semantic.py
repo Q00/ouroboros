@@ -194,13 +194,13 @@ def _render_artifact_evidence(context: EvaluationContext) -> str:
     heading = "## Artifact Content"
     if saved:
         heading = f"## Submitted Artifact\n### {saved.file_path}"
-        if not _matches_report(saved, text):
-            # Legacy bundles prefer the saved summary over a different inline value.
+        # The saved file may contain only a prefix. Prefer its matching full
+        # summary before applying the same head/tail budget as inline reports.
+        summary = bundle.text_summary
+        if summary and text != summary and _matches_report(saved, summary):
             if text:
                 heading += " [different inline artifact omitted]"
-            text = saved.content
-            if saved.truncated:
-                heading += " [TRUNCATED]"
+            text = summary
 
     sources = [file for file in bundle.files if file is not saved]
     duplicate = next((file for file in sources if file.content == text), None)
