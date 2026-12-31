@@ -64,6 +64,7 @@ _CONCURRENCY_PRESSURE_PATTERN = re.compile(
     r"|(?:request\s+)?concurrenc(?:y|ies)\s+(?:limit|cap|maximum|exceeded|reached)"
     r"|(?:limit|cap|maximum)\s+(?:for\s+)?concurrent\s+requests?"
     r"|concurrent\s+requests?\s+(?:exceeded|rejected)"
+    r"|\Aselected\s+model\s+is\s+at\s+capacity"
     r"|rate\s*limit(?:ed|\s+(?:exceeded|reached))?)\b",
     re.IGNORECASE,
 )

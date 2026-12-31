@@ -11,6 +11,7 @@ from ouroboros.orchestrator.adapter import AgentMessage
 from ouroboros.orchestrator.recoverable_failure import (
     is_usage_limit_pause_message,
     retry_duration_seconds_from_message,
+    usage_limit_pause_consequence_from_message,
 )
 
 _STATUS_FIELDS = (
@@ -86,6 +87,37 @@ def test_short_window_429_population_remains_an_ordinary_retryable_failure(
     )
 
     assert is_usage_limit_pause_message(message) is False
+
+
+def test_exhausted_weekly_credits_in_worker_error_pause_without_http_status() -> None:
+    error = (
+        "You've hit your weekly limit · resets Jan 1 at 11am (Asia/Seoul) · out of usage credits"
+    )
+    message = AgentMessage(
+        type="result",
+        content=error,
+        data={"subtype": "error", "session_id": "s1", "error": error},
+    )
+    pause = usage_limit_pause_consequence_from_message(
+        message, now=datetime(2026, 12, 28, tzinfo=UTC), default_pause_seconds=3600
+    )
+    assert pause is not None
+    assert pause.pause_seconds == 3600
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"subtype": "error"},
+        {"subtype": "error", "error": "Tests failed while updating weekly limit copy."},
+        {"subtype": "success", "error": "You've hit your weekly limit · out of usage credits"},
+    ],
+)
+def test_weekly_limit_in_task_text_does_not_pause(data: dict[str, str]) -> None:
+    message = AgentMessage(
+        type="result", content="You've hit your weekly limit · out of usage credits", data=data
+    )
+    assert not is_usage_limit_pause_message(message)
 
 
 def test_explicit_concurrency_cap_is_not_misclassified_as_quota() -> None:
