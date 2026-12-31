@@ -7,6 +7,7 @@ from ouroboros.bigbang.answer_provenance import DECLARED_PROVENANCES, extraction
 from ouroboros.bigbang.interview import (
     INITIAL_CONTEXT_SUMMARY_QUESTION,
     MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS,
+    InterviewRound,
     InterviewState,
 )
 from ouroboros.mcp.tools.interview_advisory import _milestone_for_score
@@ -37,56 +38,63 @@ def _keep_ends(text: str, budget: int) -> str:
     return text[: keep // 2] + marker + text[-(keep - keep // 2) :]
 
 
+def _history_answer(turn: InterviewRound, budget: int | None = None) -> str:
+    """Keep provenance intact, even when only a fragment of the answer fits."""
+    label = f"[{turn.provenance}] " if turn.provenance in DECLARED_PROVENANCES else ""
+    prefix = f"**A{turn.round_number}:** {label}"
+    answer = turn.user_response or ""
+    if budget is not None:
+        answer = _keep_ends(answer, budget - len(prefix))
+    return prefix + answer if answer else ""
+
+
 def _prior_history(state: InterviewState, budget: int) -> str:
-    """Keep the last decision and the most recent source together in a short history."""
+    """Reserve the latest decision as a unit before fitting observations around it."""
     answered = [r for r in state.rounds[:-1] if r.user_response]
-    if not answered:
-        return _keep_ends(state.initial_context or "", budget)
     brief = state.initial_context or ""
-    questions: list[str] = []
-    replies: list[str] = []
-    decision: int | None = None
-    for index, turn in enumerate(answered):
-        label = f"[{turn.provenance}] " if turn.provenance in DECLARED_PROVENANCES else ""
-        questions.append(f"**Q{turn.round_number}:** {turn.question}\n")
-        replies.append(f"**A{turn.round_number}:** {label}{turn.user_response}")
-        if turn.provenance in {"user", "requester"}:
-            decision = index
+    if not answered:
+        return _keep_ends(brief, budget)
 
-    # A short decision like "No" needs its question. Give it and the latest
-    # observation their combined space before dropping any earlier replies.
-    recent = len(replies) - 1
-    priority = [recent]
-    if decision is not None and decision != recent:
-        priority.insert(0, decision)
-    pair_size = sum(len(questions[i]) + len(replies[i]) for i in priority) + len(priority) - 1
-    # Only divide the space when the full pairs won't fit, or when the
-    # initial brief is the sole user decision competing with an observation.
-    limit = budget if decision is not None and pair_size <= budget else (budget - 1) // 2
-    for i in priority:
-        if len(questions[i]) + len(replies[i]) <= limit:
-            replies[i] = questions[i] + replies[i]
-            questions[i] = ""
+    questions = [f"**Q{r.round_number}:** {r.question}\n" for r in answered]
+    replies = [_history_answer(r) for r in answered]
+    recent = len(answered) - 1
+    decision = next(
+        (i for i in range(recent, -1, -1) if answered[i].provenance in {"user", "requester"}),
+        None,
+    )
+    # A later assumption must never turn a fitting decision into an orphaned "No".
+    if decision is not None:
+        pair = questions[decision] + replies[decision]
+        if len(pair) <= budget:
+            replies[decision] = pair
+            questions[decision] = ""
+        elif len(replies[decision]) > budget:
+            return _history_answer(answered[decision], budget)
 
+    # Keep the brief with the decision when they fit. An observation can use
+    # the remaining characters, but its source marker must travel with it.
+    chosen = replies[decision] if decision is not None else ""
+    free = budget - len(chosen) - (1 if chosen else 0)
+    brief_size = len(brief) + 1 if brief and len(brief) <= free else 0
     compact = "\n".join(replies)
-    if len(compact) <= budget:
-        remaining = budget - len(compact) - (1 if brief else 0)
-        reserved = min(len(brief), budget // 2)
-        for index in reversed(range(len(answered))):
-            if len(questions[index]) <= remaining - reserved:
-                replies[index] = questions[index] + replies[index]
-                remaining -= len(questions[index])
+    if len(compact) + brief_size <= budget:
+        reserved = brief_size or min(len(brief), budget // 2)
+        remaining = budget - len(compact) - reserved
+        for i in range(recent, -1, -1):
+            if len(questions[i]) <= remaining:
+                replies[i] = questions[i] + replies[i]
+                remaining -= len(questions[i])
         compact = "\n".join(replies)
-    elif decision is not None and pair_size <= budget:
-        compact = "\n".join(replies[i] for i in priority)
+    elif decision == recent:
+        compact = chosen
     else:
-        if decision == recent:
-            return _keep_ends(replies[recent], budget)
-        previous = replies[decision] if decision is not None else brief
-        opening = _keep_ends(previous, budget // 2)
-        if not opening:
-            return _keep_ends(replies[recent], budget)
-        return opening + "\n" + _keep_ends(replies[recent], budget - len(opening) - 1)
+        # Only the latest observation competes with the decision on overflow.
+        opening = brief if brief_size else _keep_ends(brief, free // 2)
+        available = free - len(opening) - (1 if opening else 0)
+        observation = questions[recent] + replies[recent]
+        if len(observation) > available:
+            observation = _history_answer(answered[recent], available)
+        compact = "\n".join(filter(None, (chosen, observation)))
 
     opening = _keep_ends(brief, budget - len(compact) - 1)
     return opening + "\n" + compact if opening else compact

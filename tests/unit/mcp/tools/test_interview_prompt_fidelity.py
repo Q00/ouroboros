@@ -119,6 +119,66 @@ def test_resume_keeps_decision_pair_before_a_long_observation() -> None:
     assert "**A2:** [assumption]" in history and history.endswith(" Publish.")
 
 
+@pytest.mark.parametrize("size", [50, 70, 145, 300])
+def test_resume_reserves_requester_pair_and_brief_before_truncating_observation(size: int) -> None:
+    state = InterviewState(interview_id="iv", initial_context="Draft only.")
+    question = (
+        "May we publish the full report to everyone outside this organization without review?"
+    )
+    declare_provenance(state.record_answer(question, "No."), {"answer_provenance": "requester"})
+    declare_provenance(
+        state.record_answer("What is common practice?", "x" * size + " Publish."),
+        {"answer_provenance": "assumption"},
+    )
+    state.record_answer("Format?", "Markdown.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q3:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    assert history.startswith(f"Draft only.\n**Q1:** {question}\n**A1:** [requester] No.")
+    assert "**A2:** [assumption] x" in history
+    assert "[truncated]" in history and history.endswith(" Publish.")
+    assert "**Q3:** Format?\n**A3:** Markdown." in prompt
+
+
+@pytest.mark.parametrize(
+    ("pair_length", "brief"),
+    [(165, ""), (199, ""), (200, ""), (116, "Draft. " * 9 + "Internal only.")],
+)
+def test_resume_omits_observation_that_cannot_keep_its_source(pair_length: int, brief: str) -> None:
+    state = InterviewState(interview_id="iv", initial_context=brief)
+    question = "Q" * (pair_length - len("**Q1:** \n**A1:** [requester] No."))
+    declare_provenance(state.record_answer(question, "No."), {"answer_provenance": "requester"})
+    declare_provenance(
+        state.record_answer("Background?", "x" * 300 + " Publish."),
+        {"answer_provenance": "assumption"},
+    )
+    state.record_answer("Format?", "Markdown.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q3:**", 1)[0].rstrip()
+    assert history == f"{brief}\n**Q1:** {question}\n**A1:** [requester] No.".lstrip()
+
+
+def test_long_observation_alone_cannot_displace_the_original_brief() -> None:
+    state = InterviewState(interview_id="iv", initial_context="Draft only.")
+    declare_provenance(
+        state.record_answer("Background?", "x" * 300 + " Publish."),
+        {"answer_provenance": "assumption"},
+    )
+    state.record_answer("Format?", "Markdown.")
+    prompt = build_interview_subagent(
+        session_id="iv", action="resume", transcript=_format_interview_transcript(state)
+    ).prompt
+    history = prompt.split("## Conversation History\n", 1)[1].split("**Q2:**", 1)[0].rstrip()
+    assert len(history) <= 200
+    assert history.startswith("Draft only.\n**A1:** [assumption] x")
+    assert "[truncated]" in history and history.endswith(" Publish.")
+
+
 def test_resume_tiny_remaining_budget_does_not_displace_source_or_answer() -> None:
     state = InterviewState(interview_id="iv", initial_context="Original brief. " * 20)
     answer = "Candidate. " * 15 + "Unconfirmed."
