@@ -17,7 +17,7 @@ import typer
 import yaml
 
 if TYPE_CHECKING:
-    from ouroboros.core.seed import Seed
+    from ouroboros.core.seed import AcceptanceCriterionSpec, Seed
     from ouroboros.core.types import Result
     from ouroboros.mcp.client.manager import MCPClientManager
     from ouroboros.orchestrator.session import SessionRepository
@@ -221,8 +221,10 @@ def _resolve_raw_metadata_project_dir(
     return resolved
 
 
-def _resolve_brownfield_target_dir(seed_data: dict[str, Any]) -> Path | None:
-    """Return an existing brownfield target_dir from raw seed data, if present."""
+def _resolve_brownfield_target_dir(
+    seed_data: dict[str, Any], *, reject_unavailable: bool = False
+) -> Path | None:
+    """Resolve an explicit target, optionally refusing a stale directory hint."""
     brownfield_context = seed_data.get("brownfield_context")
     if not isinstance(brownfield_context, dict):
         return None
@@ -231,8 +233,17 @@ def _resolve_brownfield_target_dir(seed_data: dict[str, Any]) -> Path | None:
     if not isinstance(raw_target_dir, str) or not raw_target_dir.strip():
         return None
 
-    target_dir = Path(raw_target_dir).expanduser().resolve()
-    return target_dir if target_dir.is_dir() else None
+    try:
+        target_dir = Path(raw_target_dir).expanduser().resolve()
+        if target_dir.is_dir():
+            return target_dir
+    except (OSError, RuntimeError, ValueError) as exc:
+        if not reject_unavailable:
+            raise
+        raise typer.BadParameter("Cannot resolve Seed brownfield_context.target_dir.") from exc
+    if reject_unavailable:
+        raise typer.BadParameter("Seed brownfield_context.target_dir must be a directory.")
+    return None
 
 
 def _directory_for_runtime(path: Path) -> Path:
@@ -297,6 +308,7 @@ def _resolve_cli_project_dir(
     seed_data: dict[str, Any] | None = None,
     project_dir: Path | None = None,
     fallback_dir: Path | None = None,
+    reject_unavailable_target: bool = False,
 ) -> Path:
     """Resolve the project directory for CLI execution and verification.
 
@@ -307,7 +319,9 @@ def _resolve_cli_project_dir(
     that store into a workspace. Without one, a Seed in the global store uses
     the current directory for the same reason. It stays a *fallback*: an explicit
     ``project_dir``, Seed metadata, and a valid brownfield target all still win,
-    and every one of those decisions is made here, once.
+    and every one of those decisions is made here, once. Desktop sets
+    ``reject_unavailable_target`` so a stale target cannot select the open
+    workspace by fallback.
     """
     if project_dir is not None:
         return project_dir.expanduser().resolve()
@@ -323,7 +337,9 @@ def _resolve_cli_project_dir(
     if metadata_project_dir is not None:
         return _directory_for_runtime(metadata_project_dir)
 
-    target_dir = _resolve_brownfield_target_dir(seed_data)
+    target_dir = _resolve_brownfield_target_dir(
+        seed_data, reject_unavailable=reject_unavailable_target
+    )
     # The global store holds Seeds for every project, so its folder says
     # nothing about where this one belongs; the directory the command runs
     # from does, as for `init` (`ouroboros run ~/.ouroboros/seeds/<id>.yaml`
@@ -1179,6 +1195,23 @@ async def _prepare_check_package_boundary(
     return check_package_run
 
 
+def _vibe_desktop_criterion(criterion: "AcceptanceCriterionSpec") -> str | dict[str, Any]:
+    """Keep plain criteria as strings and share only declared verification fields."""
+    if not criterion.has_success_contract:
+        return criterion.description
+    return criterion.model_dump(
+        mode="json",
+        include={
+            "description",
+            "verify_command",
+            "verify_cwd",
+            "expected_artifacts",
+            "output_assertion",
+        },
+        exclude_defaults=True,
+    )
+
+
 @app.command()
 def vibe_desktop(
     seed_file: Annotated[
@@ -1197,7 +1230,11 @@ def vibe_desktop(
         raise typer.BadParameter("Invalid Seed. Check with run workflow --dry-run.") from exc
     workspace = Path.cwd().resolve()
     target = _resolve_cli_project_dir(
-        seed, seed_file.resolve(), seed_data=raw, fallback_dir=workspace
+        seed,
+        seed_file.resolve(),
+        seed_data=raw,
+        fallback_dir=workspace,
+        reject_unavailable_target=True,
     )
     if target.resolve() != workspace:
         raise typer.BadParameter(
@@ -1211,7 +1248,7 @@ def vibe_desktop(
         "seed_id": seed.metadata.seed_id,
         "goal": seed.goal,
         "constraints": seed.constraints,
-        "acceptance_criteria": list(ac_texts(seed.acceptance_criteria)),
+        "acceptance_criteria": [_vibe_desktop_criterion(ac) for ac in seed.acceptance_criteria],
     }
     typer.echo(
         "Execute this Ouroboros Seed in the selected Vibe Code local workspace. "

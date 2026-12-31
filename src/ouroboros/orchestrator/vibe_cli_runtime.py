@@ -93,6 +93,7 @@ class VibeCliRuntime(CodexCliRuntime):
         tools: list[str] | None = None,
     ) -> list[str]:
         self._reconcile_cli_executable_identity()
+        resume_session_id = self._drift.retire_resume(resume_session_id, runtime_handle)
         args = [self._cli_path, "--output", "streaming", *self._build_permission_args()]
         # Existing sessions retain their own model. A bare -p reads stdin.
         selected = self._normalize_model(model if model is not None else self._model)

@@ -29,7 +29,9 @@ instead. It should identify the goal `Build hello CLI` in the handoff.
    ```
 
 3. Look for `Execute this Ouroboros Seed` followed by JSON. Check the
-   workspace, Seed ID, goal, constraints and criteria.
+   workspace, Seed ID, goal, constraints and criteria. Plain criteria stay
+   as text. Structured criteria also include any verification command,
+   working directory, expected artifacts and output assertion.
    Review this text for sensitive data before sharing it. Paste the complete
    output into that conversation, or ask the local agent to run the command
    and carry out the returned task. Review proposed actions and the diff,
@@ -37,7 +39,8 @@ instead. It should identify the goal `Build hello CLI` in the handoff.
 
 The command validates the Seed and prints the worker instructions. It stops
 on an invalid Seed or a project target different from the terminal directory.
-Open the correct checkout if that happens. The app performs the work after
+If the selected brownfield target is missing or points to a file, correct
+the Seed before retrying. Otherwise open the matching checkout. The app performs the work after
 you send the task. This handoff creates no orchestrator job, verification
 verdict or resume checkpoint. It does not configure Work or cloud sessions.
 
@@ -102,7 +105,8 @@ visible to a local provider even with the disable flag.
   `--model`. A specific model must be a configured Vibe alias. The runtime
   sends prompts on stdin with `-p --output streaming`, reports tool effects
   and assistant text, and uses `--resume` with the captured session ID.
-  A resumed session retains its model.
+  A resumed session retains its model. If the executable changes, the
+  worker starts a fresh session instead of reusing the old handle.
 - Vibe is an execution backend. For interviews, Seed generation and semantic
   evaluation, replace `deferred` with a configured completion backend such
   as `codex`. Omit `--llm-backend` in non-interactive setup to keep an
@@ -115,9 +119,10 @@ working tree changes against the Seed criteria.
 ouroboros run workflow seed.yaml --runtime vibe --orchestrator
 ```
 
-**Validation limit.** CLI 3.2.10 ran with a loopback provider for file read,
-streaming and session resume. Hosted inference, interactive chat and a
-complete evaluated workflow remain unverified.
+**Validation limit.** With CLI 3.2.10 and hosted Mistral inference, the
+Ouroboros worker read a random marker from a file and returned it exactly.
+A second turn recalled it with tools disabled and the same session handle.
+Interactive chat and a complete evaluated workflow remain unverified.
 
 ### Optional CLI chat tools
 

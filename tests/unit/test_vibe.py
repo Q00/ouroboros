@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
@@ -34,6 +35,104 @@ def test_desktop_local_seed(tmp_path, monkeypatch):
     }
     assert "omit me" not in result.output
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_desktop_projects_only_verification_fields(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = json.loads(FIXTURE.read_text())
+    contract = {
+        "description": "Print the greeting",
+        "verify_command": "fixture-check --greeting",
+        "verify_cwd": "app",
+        "expected_artifacts": ["app/hello.py", "app/tests"],
+        "output_assertion": "Hello, world!",
+    }
+    data["acceptance_criteria"] = [
+        "CLI exits 0",
+        {
+            **contract,
+            "verify_command": "  fixture-check --greeting  ",
+            "semantic_ac_key": "ac_0123456789abcdef",
+            "investment": {"stakes": "high"},
+            "private_notes": "private review",
+        },
+        {
+            "criterion": "Document usage",
+            "expected_artifacts": ["README.md"],
+            "verify_exemption_reason": "private rationale",
+        },
+    ]
+    data["evaluation_principles"] = [
+        {"name": "quality", "description": "private rubric", "weight": 1.0}
+    ]
+    path = tmp_path / "seed.yaml"
+    path.write_text(yaml.safe_dump(data))
+
+    with patch("subprocess.Popen") as spawn:
+        result = CliRunner().invoke(app, ["run", "vibe-desktop", str(path)])
+    spawn.assert_not_called()
+    assert result.exit_code == 0, result.output
+    assert "private rubric" not in result.output
+    task = json.loads(result.stdout.split("\n", 1)[1])
+    assert task["acceptance_criteria"] == [
+        "CLI exits 0",
+        contract,
+        {"description": "Document usage", "expected_artifacts": ["README.md"]},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [
+        ("missing", "target_dir"),
+        ("src/hello.py", "target_dir"),
+        ("../other", "Open the Seed project"),
+        (None, None),
+        (".", None),
+        ("~/project", None),
+    ],
+)
+def test_desktop_nested_brownfield_target(tmp_path, monkeypatch, target, error):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / "project"
+    path = project / ".ouroboros/seeds/hello/v1/seed.yaml"
+    path.parent.mkdir(parents=True)
+    (project / "src").mkdir()
+    (project / "src/hello.py").touch()
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(project)
+    data = json.loads(FIXTURE.read_text())
+    data["brownfield_context"] = {
+        "project_type": "brownfield",
+        "context_references": [{"path": "src/hello.py", "role": "primary"}],
+    }
+    if target is not None:
+        data["brownfield_context"]["target_dir"] = target
+    path.write_text(yaml.safe_dump(data))
+
+    result = CliRunner().invoke(app, ["run", "vibe-desktop", str(path)])
+    if error:
+        assert result.exit_code != 0
+        assert error in result.output
+        assert "Execute this Ouroboros Seed" not in result.stdout
+    else:
+        assert result.exit_code == 0, result.output
+        task = json.loads(result.stdout.split("\n", 1)[1])
+        assert task["workspace"] == str(project.resolve())
+
+
+@pytest.mark.parametrize("field", ["project_dir", "working_directory"])
+def test_desktop_legacy_metadata_precedes_brownfield_target(tmp_path, monkeypatch, field):
+    monkeypatch.chdir(tmp_path)
+    data = json.loads(FIXTURE.read_text())
+    data["metadata"][field] = "."
+    data["brownfield_context"] = {"project_type": "brownfield", "target_dir": "gone"}
+    path = tmp_path / "archive/seed.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump(data))
+    result = CliRunner().invoke(app, ["run", "vibe-desktop", str(path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout.split("\n", 1)[1])["workspace"] == str(tmp_path.resolve())
 
 
 @pytest.mark.parametrize("invalid", [True, False])
@@ -232,6 +331,46 @@ print('{{"type":"message","role":"assistant","sessionId":"demo","content":[{{"ty
     second = [m async for m in runtime.execute_task("follow-up", resume_handle=handle)]
     assert not second[-1].is_error
     assert second[-1].data["session_id"] == "demo"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable fixture")
+@pytest.mark.parametrize("replace_cli", [True, False], ids=["changed", "stable"])
+async def test_cli_resume_after_executable_check(tmp_path, replace_cli):
+    exe = tmp_path / "vibe"
+
+    def write_cli(version):
+        exe.write_text(f"""#!{sys.executable}
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("vibe {version}")
+    sys.exit(0)
+sys.stdin.read()
+print(json.dumps(dict(type="message", role="assistant", sessionId="session-{version}",
+                      content=[dict(type="text", text=json.dumps(sys.argv[1:]))])))
+""")
+        exe.chmod(0o700)
+
+    write_cli(1)
+    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path, model="initial")
+    first = [m async for m in runtime.execute_task("first turn")]
+    assert not first[-1].is_error
+    handle = first[-1].resume_handle
+    assert handle is not None and handle.backend == "vibe_cli"
+    assert runtime._resolve_resume_session_id(handle) == "session-1"
+    if replace_cli:
+        write_cli(2)
+
+    second = [
+        m async for m in runtime.execute_task("second turn", resume_handle=handle, model="override")
+    ]
+    assert not second[-1].is_error
+    args = json.loads(second[-1].content)
+    selection = [arg for arg in args if arg.startswith(("--resume", "--model"))]
+    assert selection == (["--model=override"] if replace_cli else ["--resume=session-1"])
+    assert runtime._resolve_resume_session_id(handle) == (None if replace_cli else "session-1")
+    assert runtime._resolve_resume_session_id(second[-1].resume_handle) == (
+        "session-2" if replace_cli else "session-1"
+    )
 
 
 def test_cli_workflow_dry_run(tmp_path, monkeypatch):
