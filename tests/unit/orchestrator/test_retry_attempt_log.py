@@ -188,6 +188,48 @@ def test_removing_one_hidden_value_does_not_hide_another_that_contains_it() -> N
             assert "SECRET" not in worker_output_tail(lead + echo + "x" * padding, spec)
 
 
+@pytest.mark.parametrize(
+    ("command", "assertion", "printed"),
+    [
+        (
+            "check.py --status READY",
+            "READY SECRET_ANSWER_42",
+            "check.py --status READY SECRET_ANSWER_42",
+        ),
+        (
+            "READY run.py --strict",
+            "SECRET_ANSWER_42 READY",
+            "SECRET_ANSWER_42 READY run.py --strict",
+        ),
+        ("abcab", "zz", "abcabcab"),
+    ],
+)
+def test_overlapping_hidden_values_are_removed_as_one(
+    command: str, assertion: str, printed: str
+) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command=command, output_assertion=assertion
+    )
+
+    for padding in (0, 1_900, 1_970, 1_999, 2_100):
+        tail = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
+        assert not any(part in tail for part in ("SECRET", "ANSWER", "42", "strict", "cab"))
+
+
+def test_a_failure_named_before_a_long_removed_command_is_compared() -> None:
+    spec = AcceptanceCriterionSpec(description="ac", verify_command="run " + "y" * 2_100)
+
+    def failed(name: str) -> ACExecutionResult:
+        output = f"FAILED {name}\n{spec.verify_command}\n"
+        return _rejected(output[-2_000:], worker_output_tail=worker_output_tail(output, spec))
+
+    for second, stuck in (("test_logout", False), ("test_login", True)):
+        log = AttemptLog()
+        log.record(0, failed("test_login"), spec)
+        log.record(0, failed(second), spec)
+        assert log.is_stuck(0) is stuck
+
+
 def test_a_verifier_reason_that_changes_is_progress() -> None:
     def failed(reason: str) -> ACExecutionResult:
         return ACExecutionResult(

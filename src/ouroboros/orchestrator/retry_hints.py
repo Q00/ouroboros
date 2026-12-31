@@ -16,8 +16,9 @@ from ouroboros.orchestrator.contract_redaction import (
     HiddenValueReach,
     contains_transformed_hidden_contract_value,
     contains_unsupported_terminal_control,
-    hidden_contract_variants,
+    hidden_value_spans,
     redact_hidden_contract_values,
+    replace_spans,
     transformed_value_reach,
 )
 from ouroboros.orchestrator.decomposition_policy import redact_and_truncate_text
@@ -68,15 +69,16 @@ def worker_output_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
     prefixed value can remain that no detector recognises.
     """
     hidden = tuple(value for value in (spec.verify_command, spec.output_assertion) if value)
-    longest_form = max(map(len, hidden_contract_variants(hidden)), default=0)
     size = 2 * _VERIFY_OUTPUT_TAIL_CHARS + 16 * max(map(len, hidden), default=0)
     while True:
         window = output[-size:]
-        redacted = redact_hidden_contract_values(window, hidden, replacement=_REMOVED)
-        # A shown character stands for at least one of the output's, and a removed
-        # copy for as many as its longest form has.
+        spans = hidden_value_spans(window, hidden)
+        redacted = replace_spans(window, spans, _REMOVED)
+        # How much of the output the shown tail stands for, removed copies included.
         removed = redacted[-_VERIFY_OUTPUT_TAIL_CHARS:].count(_REMOVED)
-        shown = _VERIFY_OUTPUT_TAIL_CHARS + removed * longest_form
+        shown = _VERIFY_OUTPUT_TAIL_CHARS + sum(
+            end - start for start, end in spans[len(spans) - min(removed, len(spans)) :]
+        )
         # Each value is searched for with only its own copies removed: removing
         # another one first can break up the copy that carries it.
         reach = [
@@ -338,6 +340,8 @@ class _FailedAttempt:
     # What the harness check or the verifier observed, or None when the class names it.
     observed: tuple[object, ...] | None
     output: str
+    # What a worker may read of it. Removed values leave room for earlier lines.
+    readable: str
     summary: str
 
 
@@ -385,7 +389,13 @@ class AttemptLog:
         # The output is redacted already: never cut it first.
         excerpt = output[-_MAX_LOG_ENTRY_CHARS:]
         self._attempts.setdefault(ac_index, []).append(
-            _FailedAttempt(failure_class, observed, raw_output, f"{reason}\n{excerpt}".strip())
+            _FailedAttempt(
+                failure_class,
+                observed,
+                raw_output,
+                output if raw_output else "",
+                f"{reason}\n{excerpt}".strip(),
+            )
         )
 
     def is_stuck(self, ac_index: int) -> bool:
@@ -404,6 +414,7 @@ class AttemptLog:
             and latest.failure_class == previous.failure_class
             and latest.observed == previous.observed
             and _same_output(previous.output, latest.output)
+            and _same_output(previous.readable, latest.readable)
         )
 
     def render_earlier(self, ac_index: int) -> str:

@@ -356,7 +356,35 @@ def redact_hidden_contract_values(
 ) -> str:
     """Remove every supported encoding of harness-owned values from text."""
 
-    redacted = text
+    return replace_spans(text, hidden_value_spans(text, values), replacement)
+
+
+def hidden_value_spans(text: str, values: Iterable[str | None]) -> list[tuple[int, int]]:
+    """Locate every exact copy, merging copies that share characters.
+
+    All of them are found in the text as it is: removing one copy first would
+    leave the rest of another that overlaps it, with nothing left to recognize.
+    """
+    found: list[tuple[int, int]] = []
     for hidden in hidden_contract_variants(values):
-        redacted = redacted.replace(hidden, replacement)
-    return redacted
+        start = text.find(hidden)
+        while start >= 0:
+            found.append((start, start + len(hidden)))
+            start = text.find(hidden, start + 1)
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(found):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def replace_spans(text: str, spans: Iterable[tuple[int, int]], replacement: str) -> str:
+    """Replace each of the ordered, separate spans."""
+    parts: list[str] = []
+    position = 0
+    for start, end in spans:
+        parts += (text[position:start], replacement)
+        position = end
+    return "".join((*parts, text[position:]))
