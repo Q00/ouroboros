@@ -7,6 +7,7 @@ import itertools
 import json
 import random
 import shlex
+import sys
 import textwrap
 from typing import Any
 import unicodedata
@@ -156,6 +157,8 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "   Start at  10:00:00\n   Duration  200ms (logout 2ms)",
         ),
         ("got:\n=== login ===", "got:\nlogin"),
+        ("2026-01-01T00:00:00Z,900 ERROR timeout", "2026-01-01T00:00:00Z,200 ERROR timeout"),
+        ("2026-01-01 00:00:00-900 ERROR timeout", "2026-01-01 00:00:00-200 ERROR timeout"),
         ("got:\n=== login ===", "got:\n===== login ====="),
         ("FAIL\tlatency\t0.900s", "FAIL\tlatency\t0.200s"),
         ("Snapshots: 9 taken\nTime:  9 s", "Snapshots: 9 taken\nTime:  2 s"),
@@ -494,6 +497,46 @@ def test_html_names_that_differ_in_case_only_read_alike() -> None:
         description="ac", verify_command="check.py", output_assertion="expected≑SECRET_42"
     )
     assert worker_output_tail("EXPECTED&EDOT;SECRET_42\n", spec) == ""
+
+
+def test_every_letter_reads_alike_in_any_letter_case() -> None:
+    def letters(text: str) -> str | None:
+        return contract_redaction._normalized_contract_text(text, preserve_punctuation=False)
+
+    changes = (str.upper, str.lower, str.title, str.casefold, str.swapcase)
+    apart = []
+    for code in range(0x80, sys.maxunicode + 1):
+        char = chr(code)
+        changed = {change(char) for change in changes} - {char}
+        if unicodedata.combining(char):
+            continue
+        if changed and any(letters(f"x{form}x") != letters(f"x{char}x") for form in changed):
+            apart.append(char)
+
+    assert apart == []
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="çıktı SECRET_42"
+    )
+    for padding in (0, *range(1_975, 1_995)):
+        assert "SECRET" not in worker_output_tail("ÇIKTI SECRET_42\n" + "0" * padding, spec)
+
+
+@pytest.mark.parametrize("layers", [0, 1, 2, 3])
+@pytest.mark.parametrize("change", [str, str.upper])
+def test_letters_of_several_bytes_and_nested_quotes_leak_nothing(change: Any, layers: int) -> None:
+    value = "Straße recount SECRET_42"
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion=value
+    )
+    printed = "".join(f"\\x{byte:02x}" for byte in value[:15].encode()) + value[15:]
+
+    for at in range(1, 60, 3):
+        cut = f"{printed[:at]}\n> {printed[at:]}"
+        for _ in range(layers):
+            cut = json.dumps(cut)
+        for padding in (0, 1_985):
+            shown = worker_output_tail(f"{change(cut)}\n" + "x" * padding, spec)
+            assert "SECRET" not in shown
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

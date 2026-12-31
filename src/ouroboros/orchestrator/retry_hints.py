@@ -339,7 +339,8 @@ _RUN_NOISE = (
     # A log line's leading timestamp. Without a level after it, it can be a value.
     (
         re.compile(
-            r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,\dZ+:-]*\]?"
+            r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{3}|\.\d{6}|\.\d{9})?"
+            r"(?:Z|[+-]\d{2}:?\d{2})?\]?"
             r"(?= +\[?(?:DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)"
         ),
         "",

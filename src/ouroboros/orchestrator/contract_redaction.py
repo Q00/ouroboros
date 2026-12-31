@@ -48,6 +48,7 @@ _ESCAPED_TERMINAL_CONTROL_RE = re.compile(
 _ESCAPED_WHITESPACE_RE = re.compile(
     r"(?ix)\\(?:n|r|t|f|v|x0[9ad]|u000[9ad]|U0000000[9ad]|0(?:11|12|15))"
 )
+_ESCAPED_ESCAPE_RE = re.compile(r"(?i)\\(?:x1b|u001b|U0000001b|033)")
 _ESCAPED_UNICODE_RE = re.compile(
     r"\\(?:[xX](?P<byte>[0-9a-fA-F]{2})|u(?P<short>[0-9a-fA-F]{4})|U(?P<long>[0-9a-fA-F]{8}))"
 )
@@ -75,16 +76,24 @@ _CUT_ENCODING = (
 # An encoded character that styling or a wrapped line cuts in two, up to where it
 # goes on: past a break, styling, indentation and the prefixes of the line. A runner
 # opens every line alike, so each number of prefixes is one reading of the text.
-# Decoding a break or styling that was escaped more than once leaves backslashes: one
-# alone before a cut is either that or the start of a character, which makes two more.
+# A backslash alone before a cut starts a character or continues a shell line, which
+# makes two more.
 _SPLIT_ENCODING_RES = tuple(
     re.compile(
-        rf"{lone}{_CUT_ENCODING}(?:(?:{_STYLE}|\\)*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
-        rf"(?:(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|(?:\\*{_STYLE})+)"
+        rf"{lone}{_CUT_ENCODING}(?:{_STYLE}*(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])(?:{_STYLE}|\s)*"
+        rf"(?:(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*){prefixes}|{_STYLE}+)"
     )
     for lone in ("", rf"(?!\\+(?:{_STYLE}|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]))")
     for prefixes in ("{0}", "{0,1}", "{0,2}", "*")
 )
+# What quoting puts a backslash before, in either letter case.
+_QUOTED_CHARS = {char: char for char in "\\\"'/"} | {
+    letter: char
+    for letters, char in (("nN", "\n"), ("rR", "\r"), ("tT", "\t"), ("fF", "\f"), ("vV", "\v"))
+    for letter in letters
+}
+_QUOTED_CHAR_RE = re.compile(r"\\([\\\"'/nNrRtTfFvV])")
+_MAX_QUOTING_DEPTH = 16
 # One character is cut at most between any two of its own, ten in the longest form
 # with a fixed length. More rounds than this are no reading of a printed value.
 _MAX_SPLIT_ROUNDS = 16
@@ -281,6 +290,20 @@ def _decode_contract_encodings(text: str) -> str | None:
     return None
 
 
+def _fold_case(text: str) -> str:
+    """Fold case so that a text and any change of its letter case agree.
+
+    Case folding alone keeps letters apart that share a capital, such as the
+    dotless ``ı`` and ``i``. Accents go: some letters gain or lose one with their
+    case, such as ``İ``.
+    """
+    forms = {}
+    for char in set(text):
+        bare = unicodedata.normalize("NFKD", char.upper().lower().upper().casefold())
+        forms[char] = "".join(part for part in bare if unicodedata.category(part) != "Mn")
+    return "".join([forms[char] for char in text])
+
+
 def _normalized_contract_text(
     text: str,
     *,
@@ -296,7 +319,8 @@ def _normalized_contract_text(
     unescaped = _decode_contract_encodings(text)
     if unescaped is None:
         return None
-    unescaped = unicodedata.normalize("NFKC", unescaped)
+    # The iota below a Greek vowel is a mark that becomes a letter in capitals.
+    unescaped = unicodedata.normalize("NFKC", unescaped).replace("\u0345", "ι")
     if mark_line_prefixes:
         unescaped = _LINE_BREAK_RE.sub("\n", unescaped)
     without_ansi = _ANSI_ESCAPE_RE.sub("", unescaped)
@@ -314,7 +338,7 @@ def _normalized_contract_text(
         without_prefixes = _LINE_PREFIX_RE.sub("", without_ansi.translate(_DROP_MARKS))
     else:
         without_prefixes = without_ansi.translate(_DROP_MARKS)
-    folded = "".join(char.casefold() for char in without_prefixes)
+    folded = _fold_case(without_prefixes)
     if preserve_punctuation:
         return "".join(
             char
@@ -433,14 +457,26 @@ def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenVa
         if end > tail_start and not any(a < end and start < b for a, b in styling)
     )
     readings = [(text, tail_start, exact)]
-    for pattern in _SPLIT_ENCODING_RES:
-        rejoined = _rejoined(text, tail_start, exact, pattern)
-        if rejoined is None:
-            return HiddenValueReach.IN_TAIL
-        if rejoined[0] is text:
-            # No encoded character is cut, however many prefixes a line has.
+    # A copy may be quoted any number of times, so each depth is a text of its own.
+    for _ in range(_MAX_QUOTING_DEPTH):
+        for pattern in _SPLIT_ENCODING_RES:
+            rejoined = _rejoined(text, tail_start, exact, pattern)
+            if rejoined is None:
+                return HiddenValueReach.IN_TAIL
+            if rejoined[0] is text:
+                # No encoded character is cut, however many prefixes a line has.
+                break
+            readings.append(rejoined)
+        if not (quoted := [match.span() for match in _QUOTED_CHAR_RE.finditer(text)]):
             break
-        readings.append(rejoined)
+        unquoted = _QUOTED_CHAR_RE.sub(lambda match: _QUOTED_CHARS[match.group(1)], text)
+        _, tail_start, exact = _without(
+            [(start, start + 1) for start, _ in quoted], text, tail_start, exact
+        )
+        text = unquoted
+        readings.append((text, tail_start, exact))
+    else:
+        return HiddenValueReach.IN_TAIL
     found = {
         _reach_in_reading(*reading, targets, preserve_punctuation=keep) for reading in readings
     }
@@ -463,11 +499,7 @@ def _rejoined(
         previous = current
         if gaps := [(match.end(1), match.end()) for match in pattern.finditer(current)]:
             cut = True
-            tail_start, *places = _positions_without(
-                gaps, [tail_start, *(at for span in exact for at in span)]
-            )
-            exact = list(zip(places[::2], places[1::2], strict=True))
-            current = replace_spans(current, gaps, "")
+            current, tail_start, exact = _without(gaps, current, tail_start, exact)
         # Breaks and styling first: a character without a closing mark, such as
         # ``&#10``, would otherwise be decoded before the rest of it is joined.
         for decode in (_decode_escaped_breaks, _decode_contract_encodings):
@@ -488,9 +520,9 @@ def _rejoined(
     return None
 
 
-def _decode_escaped_breaks(text: str) -> str | None:
-    decoded = _decode_escaped_unicode(text)
-    return None if decoded is None else _decode_escaped_whitespace(decoded)
+def _decode_escaped_breaks(text: str) -> str:
+    """Decode line breaks and the start of styling, and nothing that is part of a letter."""
+    return _decode_escaped_whitespace(_ESCAPED_ESCAPE_RE.sub("\x1b", text))
 
 
 def _spans_after_decoding(
@@ -519,6 +551,17 @@ def _single_forms(text: str) -> str:
         if not char.isascii() and len(form := unicodedata.normalize("NFKC", char)) == 1
     }
     return text.translate(forms)
+
+
+def _without(
+    gaps: list[tuple[int, int]], text: str, tail_start: int, exact: list[tuple[int, int]]
+) -> tuple[str, int, list[tuple[int, int]]]:
+    """Delete the ordered ``gaps`` and move the cut and the exact copies along."""
+    tail_start, *places = _positions_without(
+        gaps, [tail_start, *(at for span in exact for at in span)]
+    )
+    spans = list(zip(places[::2], places[1::2], strict=True))
+    return replace_spans(text, gaps, ""), tail_start, spans
 
 
 def _positions_without(gaps: list[tuple[int, int]], positions: list[int]) -> list[int]:
