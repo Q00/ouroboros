@@ -26,6 +26,10 @@ from ouroboros.providers.base import LLMAdapter
 _ARTIFACT_BASE_DIR = Path.home() / ".ouroboros" / "artifacts"
 _OUTPUT_EXCERPT_HEAD = 500
 _OUTPUT_EXCERPT_TAIL = 2000
+# Keep modest check output intact for QA. For larger streams favor the
+# trailing diagnostics while leaving the compact display at its old budget.
+_REFERENCE_HEAD = 2048
+_REFERENCE_TAIL = 6144
 _OUTCOME_LINE_LIMIT = 8
 
 
@@ -160,11 +164,30 @@ def _artifact_dir_for(execution_id: str) -> ArtifactLocation:
     )
 
 
+def _reference_excerpt(text: str) -> str:
+    """Bound each stream independently so noisy stdout cannot crowd out stderr."""
+    omitted = len(text) - _REFERENCE_HEAD - _REFERENCE_TAIL
+    if omitted <= 0:
+        return text
+    unit = "character" if omitted == 1 else "characters"
+    return truncate_head_tail(
+        text,
+        head=_REFERENCE_HEAD,
+        tail=_REFERENCE_TAIL,
+        separator=f"\n\n... (truncated, {omitted} {unit} omitted) ...\n\n",
+    )
+
+
+def _compact_excerpt(text: str) -> str:
+    return truncate_head_tail(text, head=_OUTPUT_EXCERPT_HEAD, tail=_OUTPUT_EXCERPT_TAIL)
+
+
 def _last_nonempty_lines(text: str, *, limit: int = _OUTCOME_LINE_LIMIT) -> str:
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "(no output)"
-    return "\n".join(lines[-limit:])
+    # A single long line would otherwise bypass the stream limits in both renderers.
+    return _compact_excerpt("\n".join(lines[-limit:]))
 
 
 def _quote_command(command: tuple[str, ...]) -> str:
@@ -271,7 +294,7 @@ def _render_run_summary(run: VerificationRunArtifact) -> list[str]:
         run.final_outcome,
     ]
     if run.stderr_excerpt:
-        lines.extend(["Stderr Excerpt:", run.stderr_excerpt])
+        lines.extend(["Stderr Excerpt:", _compact_excerpt(run.stderr_excerpt)])
     return lines
 
 
@@ -320,11 +343,7 @@ def _render_compact_artifact(
             [
                 "",
                 "## Execution Narrative",
-                truncate_head_tail(
-                    execution_output,
-                    head=_OUTPUT_EXCERPT_HEAD,
-                    tail=_OUTPUT_EXCERPT_TAIL,
-                ),
+                _compact_excerpt(execution_output),
             ]
         )
 
@@ -393,11 +412,7 @@ def _render_reference(
             [
                 "",
                 "## Execution Narrative",
-                truncate_head_tail(
-                    execution_output,
-                    head=_OUTPUT_EXCERPT_HEAD,
-                    tail=_OUTPUT_EXCERPT_TAIL,
-                ),
+                _compact_excerpt(execution_output),
             ]
         )
 
@@ -463,16 +478,8 @@ async def build_verification_artifacts(
                 timed_out=result.timed_out,
                 stdout_path=str(stdout_path),
                 stderr_path=str(stderr_path),
-                stdout_excerpt=truncate_head_tail(
-                    result.stdout,
-                    head=_OUTPUT_EXCERPT_HEAD,
-                    tail=_OUTPUT_EXCERPT_TAIL,
-                ),
-                stderr_excerpt=truncate_head_tail(
-                    result.stderr,
-                    head=_OUTPUT_EXCERPT_HEAD,
-                    tail=_OUTPUT_EXCERPT_TAIL,
-                ),
+                stdout_excerpt=_reference_excerpt(result.stdout),
+                stderr_excerpt=_reference_excerpt(result.stderr),
                 final_outcome=_last_nonempty_lines(combined_output),
                 is_integrated=check_type == CheckType.TEST,
             )

@@ -234,15 +234,18 @@ class TestDefinition:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("path_method", "failure"),
-        (("mkdir", "state directory denied"), ("unlink", "stale cleanup denied")),
+        ("failure_target", "failure"),
+        (
+            ("_detached_artifacts.ensure_private_directory", "state directory denied"),
+            ("_detached_artifacts.write", "request creation denied"),
+        ),
     )
     async def test_detached_prespawn_filesystem_failure_restores_without_reservation_leak(
         self,
         tmp_path: Path,
         fake_inner_handler,
         monkeypatch: pytest.MonkeyPatch,
-        path_method: str,
+        failure_target: str,
         failure: str,
     ) -> None:
         """A failure before detached spawn abandons the reserved job id."""
@@ -273,7 +276,7 @@ class TestDefinition:
 
         try:
             with patch(
-                f"ouroboros.mcp.detached_jobs.Path.{path_method}",
+                f"ouroboros.mcp.detached_jobs.{failure_target}",
                 side_effect=PermissionError(failure),
             ):
                 with pytest.raises(PermissionError, match=failure):

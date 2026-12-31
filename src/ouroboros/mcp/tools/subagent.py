@@ -1460,9 +1460,9 @@ criteria, ontology schema, evaluation principles, and exit conditions.
 ## Session ID
 {session_id}
 {ambiguity_note}{transcript_section}{force_note}{distillation_note}
-Extract all requirements from the interview conversation and produce a
-complete YAML seed specification. The seed should be precise enough for
-autonomous execution."""
+Produce a complete YAML Seed for autonomous execution. For open choices,
+place design options tied to existing criteria in assumptions only.
+DESIGN_PLAN is internal to structured extraction. Omit it from YAML."""
 
     context: dict[str, Any] = {
         "session_id": session_id,

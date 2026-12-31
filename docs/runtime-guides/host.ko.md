@@ -2,6 +2,36 @@
 
 `host` 에이전트 런타임은 외부 CLI를 실행하는 대신 호출한 MCP 호스트에 실행을 위임합니다. DeepSeek Harness처럼 자체 서브에이전트를 생성할 수 있지만 설치 가능한 실행 런타임을 제공하지 않는 호스트를 위한 것입니다.
 
+## 자문을 기다리지 않고 인터뷰 질문 받기
+
+MCP 호스트가 백그라운드에서 자문을 실행하는 동안 질문을 계속 표시할 수 없다면,
+클라이언트를 초기화할 때 질문만 받도록 요청할 수 있습니다. 초기화 확장을
+설정할 수 있는 MCP SDK 클라이언트에서 다음과 같이 지정합니다.
+
+```python
+ClientSession(
+    read_stream,
+    write_stream,
+    extensions={"io.ouroboros/question-delivery": {"mode": "question_only_degraded"}},
+)
+```
+
+MCP 서버가 인터뷰 질문을 직접 처리할 때는 그 턴의 질문에 대한 자문을 건너뜁니다.
+서버는 자문 작업을 등록하거나 응답에 자문 요청을 넣지 않습니다. 호스트는 자문
+결과를 기다리지 않고 질문을 표시할 수 있습니다. 응답 메타데이터에서 다음 두 값을
+확인하세요.
+
+- `question_advisory_delivery_mode: question_only_degraded`
+- `question_advisory_degradation_reason: host_requested_question_only`
+
+모드를 생략하거나 알 수 없는 값을 지정하면 기존 동작을 유지합니다. 서브에이전트를
+병렬로 실행할 수 있어도 이 모드가 자동으로 선택되지는 않습니다. Codex, Claude,
+OpenCode의 기본 클라이언트가 이 옵션을 보낸다고 가정하지 마세요.
+
+이 옵션은 백그라운드 전달이나 뒤늦게 도착한 결과 처리를 추가하지 않습니다.
+플러그인이 인터뷰를 서브에이전트에 넘기는 방식, 마일스톤별 필수 검토,
+PM 인터뷰 등 다른 작업의 병렬 실행은 그대로 유지됩니다.
+
 ## 런타임 활성화
 
 ```bash

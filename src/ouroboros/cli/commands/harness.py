@@ -132,11 +132,17 @@ def _read_outcome(trace_dir: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+def _read_jsonl_lines(path: Path) -> list[str]:
+    """Keep Unicode separators inside JSON strings on the same physical line."""
+    with path.open(encoding="utf-8") as stream:
+        return [line.removesuffix("\n") for line in stream]
+
+
 def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in _read_jsonl_lines(path):
         line = line.strip()
         if not line:
             continue
@@ -533,7 +539,7 @@ def trace(
         path = trace_dir / _STREAM_FILES[name]
         if not path.is_file():
             continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        for lineno, line in enumerate(_read_jsonl_lines(path), start=1):
             if pattern.search(line):
                 typer.echo(f"{_STREAM_FILES[name]}:{lineno}: {line}")
                 match_count += 1

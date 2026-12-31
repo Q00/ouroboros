@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated
 
 import click
 from rich.prompt import Confirm, Prompt
+from rich.text import Text
 import structlog
 import typer
 import yaml
@@ -589,6 +590,13 @@ async def _run_interview(
         if has_pending_batch(state):
             print_error("This interview has a pending question batch; resume it in the MCP host.")
             raise typer.Exit(code=1)
+        # The free-text loop generates a new question. Saving it over a pending
+        # choice would leave the original presentation bound to different text.
+        if state.rounds:
+            last = state.rounds[-1]
+            if last.user_response is None and last.first_question_presentation is not None:
+                print_error("Answer the pending choice in the MCP host before resuming in the CLI.")
+                raise typer.Exit(code=1)
     else:
         print_info("Starting new interview session...")
         state_result = await engine.start_interview(initial_context)
@@ -1013,6 +1021,24 @@ def _display_pm_seed_info(seed_path: Path) -> dict[str, str]:
     return {"name": name, "goal": goal, "pm_id": pm_id}
 
 
+def _print_pm_seed_preview(seed_path: Path, *, number: int | None = None) -> None:
+    """Style the preview without interpreting seed text as Rich markup."""
+    info = _display_pm_seed_info(seed_path)
+    goal = str(info["goal"])
+    if len(goal) > 80:
+        goal = goal[:80] + "..."
+
+    title = Text("  ")
+    if number is not None:
+        title.append(str(number), style="cyan")
+        title.append(" - ")
+    indent, detail_style = ("  ", "dim") if number is None else ("      ", "")
+    title.append(str(info["name"]), style="bold")
+    title.append(f" ({info['pm_id']})", style=detail_style)
+    console.print(title)
+    console.print(Text(indent + goal, style=detail_style))
+
+
 def _notify_pm_seed_detected(pm_seeds: list[Path]) -> None:
     """Display a prominent notification that PM seed(s) were auto-detected.
 
@@ -1031,10 +1057,7 @@ def _notify_pm_seed_detected(pm_seeds: list[Path]) -> None:
     console.print()
 
     for seed_path in pm_seeds:
-        info = _display_pm_seed_info(seed_path)
-        goal_display = info["goal"][:80] + "..." if len(info["goal"]) > 80 else info["goal"]
-        console.print(f"  [bold]{info['name']}[/] [dim]({info['pm_id']})[/]")
-        console.print(f"  [dim]{goal_display}[/]")
+        _print_pm_seed_preview(seed_path)
         console.print()
 
     console.print(
@@ -1070,10 +1093,7 @@ def _prompt_pm_seed_selection(pm_seeds: list[Path]) -> Path | None:
     console.print("[bold]Available PM seeds:[/]")
     console.print()
     for i, seed_path in enumerate(pm_seeds, 1):
-        info = _display_pm_seed_info(seed_path)
-        goal_display = info["goal"][:80] + "..." if len(info["goal"]) > 80 else info["goal"]
-        console.print(f"  [cyan]{i}[/] - [bold]{info['name']}[/] ({info['pm_id']})")
-        console.print(f"      {goal_display}")
+        _print_pm_seed_preview(seed_path, number=i)
     console.print("  [cyan]0[/] - Skip (start fresh interview)")
     console.print()
 
@@ -1100,7 +1120,8 @@ def _load_pm_seed_as_context(seed_path: Path) -> str:
     """
     result = _load_pm_seed_as_context_result(seed_path)
     if result.is_err:
-        raise ValueError(str(result.error))
+        print_error(str(result.error), markup=False)
+        raise typer.Exit(1)
     return result.value
 
 
@@ -1213,13 +1234,13 @@ def start(
                         )
                         if selected:
                             context = _load_pm_seed_as_context(selected)
-                            print_success(f"Using PM seed: {selected.name}")
+                            print_success(Text(f"Using PM seed: {selected.name}"))
                 else:
                     # No context provided — offer PM seed as primary option
                     selected = _prompt_pm_seed_selection(pm_seeds)
                     if selected:
                         context = _load_pm_seed_as_context(selected)
-                        print_success(f"Using PM seed: {selected.name}")
+                        print_success(Text(f"Using PM seed: {selected.name}"))
 
         if not context:
             console.print("[bold cyan]Welcome to Ouroboros Interview![/]")
@@ -1237,7 +1258,7 @@ def start(
         if context:
             resolved_context = resolve_initial_context_input(context, cwd=Path.cwd())
             if resolved_context.is_err:
-                print_error(str(resolved_context.error))
+                print_error(str(resolved_context.error), markup=False)
                 raise typer.Exit(code=1)
             context = resolved_context.value
 

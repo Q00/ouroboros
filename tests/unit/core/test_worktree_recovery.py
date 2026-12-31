@@ -108,6 +108,53 @@ def test_prepare_recovers_registered_checkout_after_interruption(
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("switch_args", [("-c", "personal"), ("--detach",)])
+def test_release_keeps_changed_checkout_even_at_merged_tip(
+    isolated_worktrees: tuple[Path, Path], switch_args: tuple[str, ...]
+) -> None:
+    repo, _ = isolated_worktrees
+    workspace = worktree.prepare_task_workspace(repo, "orch_switched")
+    checkout = Path(workspace.worktree_path)
+    _git(checkout, "switch", *switch_args)
+    tip = _git(repo, "rev-parse", "HEAD")
+
+    worktree.release_task_workspace(workspace, cleanup=True)
+
+    assert not Path(workspace.lock_path).exists()
+    assert checkout.is_dir()
+    assert _git(checkout, "rev-parse", "HEAD") == tip
+    assert _git(repo, "rev-parse", f"refs/heads/{workspace.branch}") == tip
+
+
+def test_prune_merged_checks_the_branch_even_with_a_matching_tag(
+    isolated_worktrees: tuple[Path, Path],
+) -> None:
+    repo, _ = isolated_worktrees
+    workspace = worktree.prepare_task_workspace(repo, "orch_tag")
+    checkout = Path(workspace.worktree_path)
+    _git(repo, "tag", workspace.branch, "main")
+    _git(checkout, "commit", "--allow-empty", "-m", "unmerged")
+    tip = _git(checkout, "rev-parse", "HEAD")
+
+    worktree.release_task_workspace(workspace, cleanup=True)
+
+    assert checkout.is_dir()
+    assert _git(repo, "rev-parse", f"refs/heads/{workspace.branch}") == tip
+
+
+def test_prune_merged_requires_a_verified_branch(
+    isolated_worktrees: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = isolated_worktrees
+    workspace = worktree.prepare_task_workspace(repo, "orch_unverified")
+    monkeypatch.setattr(worktree, "_branch_exists", lambda *_: False)
+
+    worktree.release_task_workspace(workspace, cleanup=True)
+
+    assert not Path(workspace.lock_path).exists()
+    assert Path(workspace.worktree_path).is_dir()
+
+
 def test_restore_retains_dirty_work_after_interrupted_owner(
     isolated_worktrees: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

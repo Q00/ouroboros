@@ -31,6 +31,7 @@ from ouroboros.evaluation.models import (
     MechanicalResult,
     aggregate_acceptance_state,
     derive_acceptance_state,
+    review_scope,
 )
 from ouroboros.mcp.errors import MCPAuthError, MCPServerError, MCPTimeoutError, MCPToolError
 from ouroboros.mcp.job_manager import JobLinks, JobManager
@@ -141,27 +142,38 @@ def _seed_acceptance_criteria(seed: Seed) -> tuple[str, ...]:
 
 
 def _seed_ac_spec_map(seed: Seed | None) -> dict[str, AcceptanceCriterionSpec]:
-    """Map each AC description to its structured spec (PR-H).
-
-    Since PR-F, ``Seed.acceptance_criteria`` holds ``AcceptanceCriterionSpec``
-    objects.  Evaluation flows AC text (descriptions) around as bare strings,
-    so we key specs by their trimmed ``description`` to reattach the declared
-    success contract when building each ``EvaluationContext``.  Only specs
-    that actually carry a contract are included — bare-description ACs map to
-    nothing and the evaluator judges the AC text alone (today's behavior).
-    """
+    """Look up contracts for custom checklists only when the text is unambiguous."""
     if seed is None:
         return {}
-    spec_map: dict[str, AcceptanceCriterionSpec] = {}
+    specs: dict[str, AcceptanceCriterionSpec] = {}
+    seen: set[str] = set()
     for criterion in seed.acceptance_criteria:
-        if not isinstance(criterion, AcceptanceCriterionSpec):
-            continue
-        if not criterion.has_success_contract:
-            continue
-        key = criterion.description.strip()
-        if key:
-            spec_map.setdefault(key, criterion)
-    return spec_map
+        key = ac_text(criterion).strip()
+        if key in seen:
+            specs.pop(key, None)
+        elif (
+            key
+            and isinstance(criterion, AcceptanceCriterionSpec)
+            and criterion.has_success_contract
+        ):
+            specs[key] = criterion
+        seen.add(key)
+    return specs
+
+
+def _contracts_for_criteria(
+    criteria: tuple[str, ...], seed: Seed | None
+) -> tuple[AcceptanceCriterionSpec | None, ...]:
+    """Keep contracts aligned with the recorded check for each Seed position."""
+    if seed is not None and criteria == tuple(
+        ac_text(ac).strip() for ac in seed.acceptance_criteria
+    ):
+        return tuple(
+            ac if isinstance(ac, AcceptanceCriterionSpec) and ac.has_success_contract else None
+            for ac in seed.acceptance_criteria
+        )
+    by_text = _seed_ac_spec_map(seed)
+    return tuple(by_text.get(text) for text in criteria)
 
 
 async def _default_brownfield_project_dir() -> Path | None:
@@ -651,8 +663,7 @@ class EvaluateHandler:
             try:
                 seed_dict = yaml.safe_load(seed_content)
                 seed = Seed.from_dict(seed_dict)
-                goal = seed.goal
-                constraints = tuple(seed.constraints)
+                goal, constraints = review_scope(seed)
                 seed_id = seed.metadata.seed_id
                 if not acceptance_criteria:
                     acceptance_criteria = _seed_acceptance_criteria(seed)
@@ -768,10 +779,7 @@ class EvaluateHandler:
                 else "Verify execution output meets requirements"
             )
 
-            # Reattach declared success contracts (PR-H): map AC text back to
-            # its structured spec so Stage 2 grades against verify_command /
-            # expected_artifacts / output_assertion, not the bare wording.
-            ac_spec_map = _seed_ac_spec_map(seed)
+            contracts = _contracts_for_criteria(acceptance_criteria, seed)
 
             # Evaluation reads multiple spec files (one Read call per AC).
             # Use a dedicated adapter with a higher turn budget — the shared
@@ -873,7 +881,7 @@ class EvaluateHandler:
                     pipeline=pipeline,
                     working_dir=working_dir,
                     executor_backend=executor_backend,
-                    ac_spec_map=ac_spec_map,
+                    contracts=contracts,
                     emit_terminal_telemetry=emit_terminal_telemetry,
                     recorded_checks=recorded_checks,
                 )
@@ -882,7 +890,7 @@ class EvaluateHandler:
                 execution_id=session_id,
                 seed_id=seed_id,
                 current_ac=current_ac,
-                current_ac_spec=ac_spec_map.get(current_ac),
+                current_ac_spec=contracts[0] if contracts else None,
                 artifact=artifact,
                 artifact_type=artifact_type,
                 goal=goal,
@@ -1038,7 +1046,7 @@ class EvaluateHandler:
         pipeline: object,  # EvaluationPipeline — typed as object to avoid import cycle
         working_dir: Path,
         executor_backend: str | None = None,
-        ac_spec_map: dict[str, AcceptanceCriterionSpec] | None = None,
+        contracts: tuple[AcceptanceCriterionSpec | None, ...] = (),
         emit_terminal_telemetry: bool = True,
         recorded_checks: tuple[tuple[CheckResult, ...], ...] = (),
     ) -> Result[MCPToolResult, MCPServerError]:
@@ -1064,7 +1072,7 @@ class EvaluateHandler:
             format_checklist,
         )
 
-        spec_map = ac_spec_map or {}
+        contracts = contracts or (None,) * len(acceptance_criteria)
         # Each criterion's own recorded evidence, by position.
         recorded = recorded_checks or tuple(() for _ in acceptance_criteria)
 
@@ -1079,7 +1087,7 @@ class EvaluateHandler:
             execution_id=session_id,
             seed_id=seed_id,
             current_ac=acceptance_criteria[0],
-            current_ac_spec=spec_map.get(acceptance_criteria[0]),
+            current_ac_spec=contracts[0],
             artifact=artifact,
             artifact_type=artifact_type,
             goal=goal,
@@ -1118,7 +1126,7 @@ class EvaluateHandler:
                 execution_id=session_id,
                 seed_id=seed_id,
                 current_ac=ac_text,
-                current_ac_spec=spec_map.get(ac_text),
+                current_ac_spec=contracts[index],
                 artifact=artifact,
                 artifact_type=artifact_type,
                 goal=goal,

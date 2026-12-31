@@ -17,6 +17,15 @@ def page(nodes, cursor=None):
     return {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}
 
 
+def issue(number, timeline):
+    return {
+        "number": number,
+        "repository": {"nameWithOwner": "Q00/ouroboros"},
+        "state": "OPEN",
+        "timelineItems": timeline,
+    }
+
+
 def event(number, state="MERGED", closing=False, repo="Q00/ouroboros", draft=False):
     return {
         "willCloseTarget": closing,
@@ -52,7 +61,7 @@ def test_paginated_candidates_only_and_relationships():
             (3, None): page([event(14, state="CLOSED")]),
             (4, None): page([event(15, repo="other/repo")]),
         }
-        return {"repository": {"issue": {"state": "OPEN", "timelineItems": events[number, cursor]}}}
+        return {"repository": {"issue": issue(number, events[number, cursor])}}
 
     expected = [
         {
@@ -82,18 +91,8 @@ def test_missing_reference_is_indeterminate(source):
     def read(query, variables):
         if query == report.ISSUES:
             return {"repository": {"issues": page([{"number": 1}])}}
-        return {
-            "repository": {
-                "issue": {
-                    "state": "OPEN",
-                    "timelineItems": page(
-                        [
-                            {"willCloseTarget": False, "source": source},
-                        ]
-                    ),
-                }
-            }
-        }
+        timeline = page([{"willCloseTarget": False, "source": source}])
+        return {"repository": {"issue": issue(1, timeline)}}
 
     with pytest.raises(report.AuditError):
         report.audit(read)
@@ -128,3 +127,26 @@ def test_failure_does_not_print_empty_report(monkeypatch, capsys):
     output = capsys.readouterr()
     assert not output.out
     assert "Indeterminate audit" in output.err
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"number": 1, "repository": {"nameWithOwner": "other/repo"}},
+        {"number": 2, "repository": {"nameWithOwner": "Q00/ouroboros"}},
+        {"number": 1, "repository": None},
+        {},
+    ],
+)
+def test_changed_or_missing_issue_identity_on_later_page_is_indeterminate(identity):
+    def read(query, variables):
+        if query == report.ISSUES:
+            return {"repository": {"issues": page([{"number": 1}])}}
+        if variables["cursor"] is None:
+            current = issue(1, page([event(10)], "next"))
+        else:
+            current = {**identity, "state": "OPEN", "timelineItems": page([event(11)])}
+        return {"repository": {"issue": current}}
+
+    with pytest.raises(report.AuditError, match="identity"):
+        report.audit(read)

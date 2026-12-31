@@ -449,17 +449,17 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 403, 15): (
         "implicit inherit; `claude auth status` / `codex login status` read-only probes."
     ),
-    ("src/ouroboros/gui/daemon.py", "count_stdio_servers", "subprocess.run", 248, 14): (
+    ("src/ouroboros/gui/daemon.py", "count_stdio_servers", "subprocess.run", 290, 14): (
         "implicit inherit; read-only `ps -eo command` process count."
     ),
-    ("src/ouroboros/gui/daemon.py", "SharedMcp._supervise", "subprocess.Popen", 178, 27): (
+    ("src/ouroboros/gui/daemon.py", "_launch_server", "subprocess.Popen", 243, 11): (
         "os.environ + NO_COLOR; the shared `ouroboros mcp serve` must see the same "
         "config and agent logins as a host-launched stdio server."
     ),
-    ("src/ouroboros/gui/harness.py", "_run_result", "subprocess.run", 1599, 18): (
+    ("src/ouroboros/gui/harness.py", "_run_result", "subprocess.run", 1709, 18): (
         "implicit inherit; read-only `git worktree list`."
     ),
-    ("src/ouroboros/gui/harness.py", "_run_result.git", "subprocess.run", 1620, 19): (
+    ("src/ouroboros/gui/harness.py", "_run_result.git", "subprocess.run", 1730, 19): (
         "implicit inherit; read-only `git diff --name-only` / `git status`."
     ),
     ("src/ouroboros/gui/workspace.py", "_git", "subprocess.run", 51, 11): (
@@ -559,7 +559,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/cli/commands/codex.py",
         "_list_stdio_mcp_tool_names_with_framing",
         "asyncio.create_subprocess_exec",
-        983,
+        993,
         8,
     ): "os.environ.copy()+server env from $CODEX_HOME/config.toml (denied root); doctor probe.",
     (
@@ -724,13 +724,6 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         18,
     ): "Runs inside the confined probe process (check_env.check_command); the inherited environment is the sandbox's allowlisted check environment, never the controller's; no shell.",
     (
-        "src/ouroboros/mcp/detached_jobs.py",
-        "_spawn_worker",
-        "subprocess.Popen",
-        342,
-        14,
-    ): "os.environ.copy()+marker via **kwargs; fixed `sys.executable -m` argv. PYTHON* keys are denied from the untrusted .env by the loader.",
-    (
         "src/ouroboros/orchestrator/attempt_evidence.py",
         "_git_bytes",
         "subprocess.run",
@@ -825,7 +818,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/orchestrator/verify_command_runner.py",
         "_run_process",
         "asyncio.create_subprocess_exec",
-        238,
+        114,
         21,
     ): "parameter passthrough `dict(env)`; every caller passes sanitized_verify_environment() (verify_shell, leaf_dispatcher, parallel_executor).",
     (
@@ -846,14 +839,14 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/providers/codex_cli_adapter.py",
         "CodexCliLLMAdapter._codex_version",
         "subprocess.run",
-        736,
+        744,
         21,
     ): "implicit inherit; `<codex> --version` diagnostic.",
     (
         "src/ouroboros/providers/codex_cli_adapter.py",
         "CodexCliLLMAdapter._complete_once",
         "asyncio.create_subprocess_exec",
-        1066,
+        1074,
         28,
     ): "Reviewed polymorphic dispatch: GooseCliLLMAdapter._build_env_for_instance when present, otherwise backend _build_child_env; no untrusted helper-name selection.",
     (
