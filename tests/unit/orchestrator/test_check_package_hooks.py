@@ -403,7 +403,7 @@ def test_retry_prompt_carries_the_package_counterexample_and_class() -> None:
         outcome=None,
         result=repaired,
         ac_content="AC",
-        is_final_attempt=False,
+        is_repeated_failure=False,
     )
     assert "### Check package counterexample" in prompt
     assert "function m.lerp" in prompt and "expected 5, observed 0" in prompt

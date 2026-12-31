@@ -15,6 +15,7 @@ from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
 from ouroboros.orchestrator.parallel_executor_models import ACExecutionOutcome, ACExecutionResult
 from ouroboros.orchestrator.retry_hints import (
     AttemptLog,
+    build_ac_retry_prompt,
     build_assertion_safe_retry_hint,
     worker_output_tail,
 )
@@ -81,11 +82,11 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
         ),
         ("  ✕ adds (5 ms)\nTime:        1.2 s", "  ✕ adds (7 ms)\nTime:        2.4 s"),
         (
-            "   × adds 5ms\n   Start at  10:00:00\n   Duration  310ms (transform 20ms)",
-            "   × adds 9ms\n   Start at  10:00:09\n   Duration  402ms (transform 31ms)",
+            "   × adds\n   Start at  10:00:00\n   Duration  310ms (transform 20ms)",
+            "   × adds\n   Start at  10:00:09\n   Duration  402ms (transform 31ms)",
         ),
         ("not ok 1 - adds\n  duration_ms: 1.23", "not ok 1 - adds\n  duration_ms: 4.5"),
-        ("no file /tmp/tmp.aB1/x.json", "no file /tmp/tmp.zZ9/x.json"),
+        ("no file /tmp/tmp.aB1cD2eF3g/x.json", "no file /tmp/tmp.zZ9yY8xX7w/x.json"),
         ("no file /tmp/tmpab12cd34/x.json", "no file /tmp/tmpzz98yy76/x.json"),
         ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
         ("2027-01-01T10:00:00Z boom", "2027-01-01T10:04:31Z boom"),
@@ -102,6 +103,15 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("render finished in 9.2s", "render finished in 1.3s"),
         ("expected 0xff got 0x01", "expected 0xff got 0x02"),
         ("mismatch at 0x10", "mismatch at 0x80"),
+        ("Duration 9s exceeds limit 1s", "Duration 2s exceeds limit 1s"),
+        ("Duration 9s", "Duration 2s"),
+        ("Time: 9 s", "Time: 2 s"),
+        ("duration_ms: 900", "duration_ms: 200"),
+        ("✖ p95 900ms", "✖ p95 200ms"),
+        ("bar =====", "bar ==="),
+        ("no file /tmp_output_a", "no file /tmp_output_b"),
+        ("FAILED test_a\n" + "x" * 1986, "FAILED test_b\n" + "x" * 1986),
+        ("FAILED test_a\n" + "pad\n" * 600, "FAILED test_b\n" + "pad\n" * 496 + "yy"),
         ("x" * 2100 + " 10 wrong", "x" * 2100 + " 1 wrong"),
         ("x" * 2100 + " 10 wrong\nexit status 1", "x" * 2100 + " 1 wrong\nexit status 1"),
         ("expected 09:00:00 got 10:00:00", "expected 09:00:00 got 09:30:00"),
@@ -152,6 +162,13 @@ def test_a_check_echoed_many_times_leaks_nothing(size: int) -> None:
 
     for repeats in range(1, 140):
         assert "SECRET" not in worker_output_tail(f"{command}\n" * repeats + "failed\n", spec)
+
+
+@pytest.mark.parametrize("gap", [10, 5_000, 200_000, 1_100_000])
+def test_padding_inside_an_echo_does_not_carry_its_end_past_redaction(gap: int) -> None:
+    spec = AcceptanceCriterionSpec(description="ac", verify_command="check --expect HIDDEN_42")
+
+    assert "HIDDEN" not in worker_output_tail("check --expect" + " " * gap + "HIDDEN_42", spec)
 
 
 def test_an_echo_far_before_the_tail_does_not_withhold_the_output() -> None:
@@ -244,3 +261,26 @@ async def test_a_stuck_worker_still_stops_early(tmp_path: Any) -> None:
     prompts = await _dispatches(tmp_path, ["9 failed in 1.2s", "9 failed in 3.4s"])
 
     assert len(prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_only_a_repeated_failure_asks_for_another_approach(tmp_path: Any) -> None:
+    changing = await _dispatches(tmp_path, ["9 failed", "5 failed", "2 failed", "1 failed"])
+
+    assert not any("Change of Approach" in prompt for prompt in changing)
+
+
+def test_a_model_change_after_a_repeated_failure_carries_the_directive() -> None:
+    log = _log("9 failed", "9 failed")
+    result = _rejected("9 failed")
+
+    prompt = build_ac_retry_prompt(
+        failure_class="EVIDENCE_MISSING",
+        outcome=result.verify_gate_outcome,
+        result=result,
+        ac_content="ac",
+        is_repeated_failure=log.is_stuck(0),
+        spec=SPEC,
+    )
+
+    assert "Change of Approach" in prompt

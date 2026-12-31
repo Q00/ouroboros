@@ -57,7 +57,7 @@ def _leaf(
             error="Formatting failed. Expected PRIVATE_SENTINEL",
         )
         extra = executor._build_ac_retry_prompt(
-            result=prior, ac_content=criteria[0], is_final_attempt=True, spec=spec
+            result=prior, ac_content=criteria[0], is_repeated_failure=True, spec=spec
         )
     bundle = AtomicPromptBuilder(executor).build(
         ac_index=0,

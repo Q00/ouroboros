@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from enum import Enum
 import html
 import json
 import re
@@ -302,6 +303,49 @@ def contains_transformed_hidden_contract_value(
             if compact_hidden and compact_hidden in compact_remaining:
                 return True
     return False
+
+
+class HiddenValueReach(Enum):
+    """Where the last non-exact copy of a hidden value lies in a cut text."""
+
+    CLEAR = "clear"
+    IN_TAIL = "in_tail"
+    MAY_START_EARLIER = "may_start_earlier"
+    """Too little precedes the tail to rule out a copy the text's own start cut."""
+
+
+def transformed_value_reach(text: str, hidden: str, tail_chars: int) -> HiddenValueReach:
+    """Locate a normalized copy of ``hidden`` relative to the last ``tail_chars``.
+
+    Lengths are compared after normalization, where padding inside a copy is
+    gone, so no amount of whitespace moves a copy out of sight.
+    """
+    head = text[:-tail_chars]
+    keep = False
+    target = _normalized_contract_text(hidden, preserve_punctuation=keep)
+    if target == "":
+        keep = True
+        target = _normalized_contract_text(hidden, preserve_punctuation=keep)
+    if target is None:
+        return HiddenValueReach.IN_TAIL
+    if not target:
+        return HiddenValueReach.CLEAR
+    reach = HiddenValueReach.CLEAR
+    for strip in (True, False):
+        whole = _normalized_contract_text(
+            text, preserve_punctuation=keep, strip_line_prefixes=strip
+        )
+        before = _normalized_contract_text(
+            head, preserve_punctuation=keep, strip_line_prefixes=strip
+        )
+        if whole is None or before is None:
+            return HiddenValueReach.IN_TAIL
+        found = whole.rfind(target)
+        if found >= 0 and found + len(target) > len(before):
+            return HiddenValueReach.IN_TAIL
+        if len(before) < len(target):
+            reach = HiddenValueReach.MAY_START_EARLIER
+    return reach
 
 
 def redact_hidden_contract_values(

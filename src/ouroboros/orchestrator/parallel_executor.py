@@ -10640,7 +10640,7 @@ Respond with either ATOMIC or the structured JSON object only.
         *,
         result: ACExecutionResult,
         ac_content: str,
-        is_final_attempt: bool,
+        is_repeated_failure: bool,
         manifest: EvidenceManifest | None = None,
         spec: AcceptanceCriterionSpec | None = None,
         earlier_attempts: str = "",
@@ -10656,7 +10656,7 @@ Respond with either ATOMIC or the structured JSON object only.
             ),
             result=result,
             ac_content=ac_content,
-            is_final_attempt=is_final_attempt,
+            is_repeated_failure=is_repeated_failure,
             manifest=manifest,
             spec=spec,
             earlier_attempts=earlier_attempts,
@@ -10784,7 +10784,6 @@ Respond with either ATOMIC or the structured JSON object only.
             retry_prompts: dict[int, str] = {}
             for ac_idx in retry_idxs:
                 ac_retry_attempts[ac_idx] += 1
-                is_final = ac_retry_attempts[ac_idx] >= self._ac_retry_attempts
                 prior = results[position_by_idx[ac_idx]]
                 if isinstance(prior, ACExecutionResult):
                     manifest = await retry_hints.load_ac_retry_manifest(
@@ -10796,7 +10795,7 @@ Respond with either ATOMIC or the structured JSON object only.
                     retry_prompts[ac_idx] = self._build_ac_retry_prompt(
                         result=prior,
                         ac_content=ac_text(spec),
-                        is_final_attempt=is_final,
+                        is_repeated_failure=attempt_log.is_stuck(ac_idx),
                         manifest=manifest,
                         spec=spec if isinstance(spec, AcceptanceCriterionSpec) else None,
                         earlier_attempts=attempt_log.render_earlier(ac_idx),
@@ -11566,7 +11565,7 @@ Respond with either ATOMIC or the structured JSON object only.
                     next_prompts[ac_idx] = self._build_ac_retry_prompt(
                         result=gated,
                         ac_content=ac_text(spec),
-                        is_final_attempt=not decision.remaining_route_ids,
+                        is_repeated_failure=attempt_log.is_stuck(ac_idx),
                         manifest=manifest,
                         spec=spec if isinstance(spec, AcceptanceCriterionSpec) else None,
                         earlier_attempts=attempt_log.render_earlier(ac_idx),
@@ -11669,7 +11668,7 @@ Respond with either ATOMIC or the structured JSON object only.
                     ac_idx: self._build_ac_retry_prompt(
                         result=current,
                         ac_content=ac_text(spec),
-                        is_final_attempt=is_final,
+                        is_repeated_failure=attempt_log.is_stuck(ac_idx),
                         manifest=manifest,
                         spec=spec if isinstance(spec, AcceptanceCriterionSpec) else None,
                         earlier_attempts=attempt_log.render_earlier(ac_idx),

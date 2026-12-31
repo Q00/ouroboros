@@ -1498,15 +1498,15 @@ async def test_no_retry_when_attempts_zero(tmp_path: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_retry_prompt_final_attempt_carries_lateral_directive() -> None:
+def test_retry_prompt_repeated_failure_carries_lateral_directive() -> None:
     executor = _make_executor()
     result = _fail(0, "EVIDENCE_MISSING")
 
     final = executor._build_ac_retry_prompt(
-        result=result, ac_content="build the thing", is_final_attempt=True
+        result=result, ac_content="build the thing", is_repeated_failure=True
     )
     interim = executor._build_ac_retry_prompt(
-        result=result, ac_content="build the thing", is_final_attempt=False
+        result=result, ac_content="build the thing", is_repeated_failure=False
     )
 
     assert "Change of Approach" in final
@@ -1529,7 +1529,7 @@ def test_retry_prompt_redacts_secret_like_failure_values() -> None:
     prompt = executor._build_ac_retry_prompt(
         result=result,
         ac_content="build the thing",
-        is_final_attempt=False,
+        is_repeated_failure=False,
     )
 
     assert "hunter2" not in prompt
@@ -1586,7 +1586,7 @@ def test_retry_prompt_uses_trace_facts_without_hidden_contract_values() -> None:
     prompt = executor._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         manifest=manifest,
         spec=spec,
     )
@@ -1637,7 +1637,7 @@ def test_retry_prompt_drops_transformed_hidden_assertion(
     prompt = executor._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
     assert "Harness verification output" not in prompt
@@ -1709,7 +1709,7 @@ def test_retry_prompt_drops_deep_entities_and_invisible_formats(
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
     assert "Harness verification output" not in prompt
@@ -1743,7 +1743,7 @@ def test_retry_prompt_drops_unicode_and_nested_entity_equivalents(
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
     assert "Harness verification output" not in prompt
@@ -1771,7 +1771,7 @@ def test_retry_prompt_drops_pytest_escaped_whitespace(escaped_whitespace: str) -
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
     assert "Harness verification output" not in prompt
@@ -1802,7 +1802,7 @@ def test_retry_prompt_drops_pytest_escaped_terminal_controls(escaped_control: st
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
     assert "Harness verification output" not in prompt
@@ -1830,7 +1830,7 @@ def test_retry_prompt_drops_residual_terminal_controls(control: str) -> None:
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
     assert "Harness verification output" not in prompt
@@ -1862,7 +1862,7 @@ def test_retry_prompt_drops_unsupported_terminal_control_strings(control: str) -
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
@@ -1892,7 +1892,7 @@ def test_retry_prompt_drops_osc_split_hidden_assertion() -> None:
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
@@ -1921,7 +1921,7 @@ def test_retry_prompt_drops_mixed_exact_and_transformed_hidden_copies() -> None:
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
@@ -1950,7 +1950,7 @@ def test_retry_prompt_preserves_safe_context_around_exact_hidden_value() -> None
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
@@ -1981,7 +1981,7 @@ def test_retry_prompt_drops_transformed_punctuation_only_assertion(
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
@@ -2011,7 +2011,7 @@ def test_retry_prompt_drops_transformed_command_with_exact_assertion() -> None:
     prompt = _make_executor()._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
@@ -2053,7 +2053,7 @@ def test_retry_prompt_redacts_overlapping_hidden_command_before_assertion(
     prompt = executor._build_ac_retry_prompt(
         result=result,
         ac_content=spec.description,
-        is_final_attempt=False,
+        is_repeated_failure=False,
         spec=spec,
     )
 
