@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 import re
+from textwrap import dedent
 from typing import Any
 
 
@@ -926,8 +927,8 @@ def _hydrate_explicit_goal_sections(ledger: SeedDraftLedger, goal: str) -> None:
         return
     for section_name, key, label_pattern, source in _EXPLICIT_GOAL_SECTION_PATTERNS:
         pattern = (
-            rf"{_EXPLICIT_GOAL_SECTION_START}\b(?:{label_pattern})\s+(?:is|are)\s+"
-            rf"(?P<value>.*?)"
+            rf"{_EXPLICIT_GOAL_SECTION_START}\b(?:{label_pattern})\s+(?:is|are)"
+            r"(?P<value>\s+.*?)"
             rf"{_EXPLICIT_GOAL_SECTION_BOUNDARY}"
         )
         for match in re.finditer(pattern, goal, flags=re.IGNORECASE | re.DOTALL):
@@ -949,7 +950,9 @@ def _hydrate_explicit_goal_sections(ledger: SeedDraftLedger, goal: str) -> None:
 
 
 def _clean_goal_fact(value: str) -> str:
-    # Newlines before list markers delimit independent Seed requirements.
+    # Remove the common margin before normalizing spaces. Otherwise an
+    # indented list loses its first indent and all siblings look nested.
+    value = dedent(value.replace("\r\n", "\n").lstrip(" \t"))
     return re.sub(r"[^\S\r\n]+", " ", value).strip(" ,:;\r\n")
 
 

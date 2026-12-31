@@ -858,18 +858,19 @@ def _lines_from_section(
 ) -> tuple[str, ...]:
     """Split a ledger section's active values into deduplicated lines.
 
-    With ``split_clauses=False`` only explicit bullet/newline markers split a
-    value; bare semicolons are preserved. This stops a model that writes dense,
-    clause-rich prose (e.g. ``"Tasks persist to file; survives restart"``) from
-    being mechanically exploded into many tiny acceptance criteria — each extra
-    AC costs a full agent session at execution time, so over-atomization here is
-    pure token waste.
+    Only sibling bullets in a list of requirements split a value. A list
+    introduced by prose belongs to that prose, as do indented sublists.
+    This keeps alternatives together without guessing the language of a
+    qualifier or promoting each option to an independent requirement.
+
+    Preserve bare semicolons in acceptance criteria. Each independent
+    criterion starts a separate agent session at execution time.
 
     ``binding`` keeps only entries that bind (``True``) or only those that do
     not (``False``); ``None`` keeps both. ``closure=False`` drops the
     safe-default closure entry. ``keep`` keeps only the entries it accepts.
     """
-    pattern = r"\r?\n\s*[-*]\s+" if not split_clauses else r"(?:\r?\n\s*[-*]\s+|\s*;\s+)"
+    bullet = re.compile(r"^[-*][ \t]+", re.MULTILINE)
     lines: list[str] = []
     for entry in _active_entries(ledger, section_name):
         if binding is not None and entry.binds_seed is not binding:
@@ -885,13 +886,16 @@ def _lines_from_section(
         if keep is not None and not keep(entry):
             continue
         value = entry.value.strip()
-        parts = re.split(pattern, value)
+        # A marker needs whitespace. Preserve literal flags, signs and wildcards.
+        parts = bullet.split(value) if bullet.match(value) else [value]
         for part in parts:
-            # A list marker needs whitespace. Keep literal flags, signs,
-            # dotfiles and wildcards at the edges of a requirement.
-            cleaned = re.sub(r"^[-*]\s+", "", part.strip()).rstrip(" \t\r\n:;.")
-            if cleaned:
-                lines.append(cleaned)
+            # Splitting an option's clauses would detach them from the choice.
+            has_sublist = re.search(r"\n[ \t]*[-*][ \t]+", part)
+            clauses = re.split(r"\s*;\s+", part) if split_clauses and not has_sublist else [part]
+            for clause in clauses:
+                cleaned = clause.strip().rstrip(" \t\r\n:;.")
+                if cleaned:
+                    lines.append(cleaned)
     return tuple(dict.fromkeys(lines))
 
 

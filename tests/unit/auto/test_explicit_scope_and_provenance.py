@@ -15,7 +15,10 @@ from ouroboros.auto.ledger_seed import (
 from ouroboros.auto.requester import requester_answer
 from ouroboros.core.seed import RequesterAnswer, ac_texts
 from ouroboros.core.seed_contract import SeedContract
-from ouroboros.core.seed_contract_prompt import render_seed_contract_for_execution
+from ouroboros.core.seed_contract_prompt import (
+    render_seed_contract_for_execution,
+    render_sourced_objective,
+)
 
 GOAL = """검증 결과를 출력한다.
 Actor is 운영자.
@@ -111,6 +114,40 @@ def test_explicit_bullets_preserve_literal_prefixes_in_seed_and_worker_scope() -
         assert scope.acceptance_criteria == criteria
 
 
+def test_choice_stays_one_requirement_in_seed_and_worker_scope() -> None:
+    choices = "Exactly one of the following\n- Export CSV\n- Export JSON"
+    brief = GOAL.partition("Acceptance criteria are")[0]
+    ledger = SeedDraftLedger.from_goal(
+        f"{brief}Acceptance criteria are {choices}\n"
+        "Verification plan is inspect output. Failure modes are missing."
+    )
+    for seed in (
+        synthesize_seed_from_ledger(ledger),
+        partial_seed_from_evidence(ledger, reason="test"),
+    ):
+        assert ac_texts(seed.acceptance_criteria) == (choices,)
+        scope = with_ledger_carryover(seed, ledger).sourced_scope
+        assert scope is not None
+        assert scope.acceptance_criteria == (choices,)
+        assert render_sourced_objective(scope) == choices
+
+
+def test_option_clauses_stay_under_their_constraint() -> None:
+    choices = "Select one:\n- CSV; include a header\n- JSON; omit nulls"
+    ledger = SeedDraftLedger.from_goal(f"Prepare report. Constraints are {choices}")
+    seed = partial_seed_from_evidence(ledger, reason="test")
+    assert choices in seed.constraints
+
+
+def test_nested_choice_does_not_absorb_sibling_requirements() -> None:
+    choices = "다음 중 하나만 선택:\n * CSV\n * JSON"
+    ledger = SeedDraftLedger.from_goal(
+        f"Prepare report. Acceptance criteria are\n- Preserve inputs\n- {choices}\n- Record the result"
+    )
+    seed = partial_seed_from_evidence(ledger, reason="test")
+    assert ac_texts(seed.acceptance_criteria) == ("Preserve inputs", choices, "Record the result")
+
+
 def test_explicit_plan_preempts_generic_assumptions_without_reclassifying_answers() -> None:
     ledger = SeedDraftLedger.from_goal(GOAL.replace("\n- ", " "))
     answerer = AutoAnswerer()
@@ -186,3 +223,20 @@ def test_corrections_follow_interview_rounds_even_when_topics_are_in_reverse_ord
     restored = SeedDraftLedger.from_dict(ledger.to_dict())
     seed = synthesize_seed_from_ledger(restored)
     assert [(r.question, r.answer) for r in seed.requester_answers] == responses
+
+
+def test_indented_list_keeps_its_siblings_and_nested_options() -> None:
+    ledger = SeedDraftLedger.from_goal(
+        "Export data. Acceptance criteria are\n"
+        "  - Preserve inputs\n"
+        "  - Exactly one of the following\n"
+        "    - Export CSV\n"
+        "    - Export JSON\n"
+        "  - Record the result"
+    )
+    seed = partial_seed_from_evidence(ledger, reason="test")
+    assert ac_texts(seed.acceptance_criteria) == (
+        "Preserve inputs",
+        "Exactly one of the following\n - Export CSV\n - Export JSON",
+        "Record the result",
+    )
