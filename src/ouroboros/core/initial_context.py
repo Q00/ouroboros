@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -98,10 +99,22 @@ def _resolve_path_candidate(
     return None
 
 
+def _read_seed_data(path: Path) -> object:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json" and "\x85" in text:
+        # JSON treats NEL as string content, whereas YAML folds it as a line break.
+        try:
+            return json.loads(text.removeprefix("\ufeff"))
+        except ValueError:
+            # Older .json files can contain YAML with NEL between fields.
+            pass
+    return yaml.safe_load(text)
+
+
 def load_pm_seed_as_context(seed_path: Path) -> Result[str, ValidationError]:
     """Load a PMSeed artifact and convert it into dev-interview context."""
     try:
-        raw_data = yaml.safe_load(seed_path.read_text(encoding="utf-8"))
+        raw_data = _read_seed_data(seed_path)
     except UnicodeDecodeError:
         return Result.err(
             ValidationError(
@@ -173,7 +186,7 @@ def resolve_initial_context_input(
         suffix = candidate_path.suffix.lower()
         if suffix in _PM_SEED_SUFFIXES:
             try:
-                raw_data = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
+                raw_data = _read_seed_data(candidate_path)
             except UnicodeDecodeError:
                 return Result.err(
                     ValidationError(

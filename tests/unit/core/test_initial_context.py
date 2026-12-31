@@ -41,6 +41,18 @@ class TestLoadPmSeedAsContext:
 class TestResolveInitialContextInput:
     """Tests for interview context resolution."""
 
+    def test_yaml_in_json_file_keeps_yaml_line_breaks(self, tmp_path: Path) -> None:
+        path = tmp_path / "pm_seed_legacy.json"
+        path.write_text(
+            "pm_id: pm_seed_legacy\x85product_name: Search\x85goal: Find results",
+            encoding="utf-8",
+        )
+
+        result = resolve_initial_context_input(path.name, cwd=tmp_path)
+
+        assert result.is_ok
+        assert yaml.safe_load(result.value)["goal"] == "Find results"
+
     def test_keeps_literal_text_context(self) -> None:
         result = resolve_initial_context_input("Build a task manager")
 

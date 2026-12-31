@@ -189,6 +189,40 @@ class TestPMSeedSerialization:
 class TestPMSeedYAMLRoundtrip:
     """Tests that fields survive YAML serialization roundtrip."""
 
+    def test_mixed_json_line_breaks_and_literal_escapes(self, tmp_path) -> None:
+        import json
+
+        from ouroboros.core.initial_context import resolve_initial_context_input
+
+        path = tmp_path / "mixed.JsOn"
+        goal = "a\\\x85" + r"\u0085" + "\u2028!\u2029" + '"'
+        data = {
+            "pm_id": "pm_seed_mixed",
+            "product_name": "Search",
+            "goal": goal,
+            "constraints": ["A B", "A\x85B", r"A\u0085B"],
+        }
+        for ascii_only in (True, False):
+            path.write_text(json.dumps(data, ensure_ascii=ascii_only), encoding="utf-8")
+            result = resolve_initial_context_input(path.name, cwd=tmp_path)
+            assert result.is_ok
+            loaded = yaml.safe_load(result.value)
+            assert loaded["goal"] == goal
+            assert loaded["constraints"] == data["constraints"]
+
+    def test_next_line_stays_distinct_from_space(self) -> None:
+        seed = PMSeed(
+            product_name="검색",
+            goal="Find results",
+            success_criteria=("A\x85B", "A B"),
+            decide_later_items=("When\x85to index?",),
+        )
+
+        context = seed.to_initial_context()
+
+        assert "검색" in context
+        assert yaml.safe_load(context) == seed.to_dict()
+
     def test_roundtrip_preserves_decide_later_items(self):
         """YAML roundtrip preserves decide_later_items."""
         pm = PMSeed(

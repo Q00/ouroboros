@@ -14,7 +14,17 @@ import re
 from typing import Any
 from uuid import uuid4
 
+import yaml
+
 from ouroboros.bigbang.pm_opening import PMOpeningConfirmation
+
+
+class _PMSeedDumper(yaml.Dumper):
+    def represent_scalar(self, tag: str, value: str, style: str | None = None) -> yaml.ScalarNode:
+        # Only double-quoted YAML escapes NEL instead of folding it on load.
+        if "\x85" in value:
+            style = '"'
+        return super().represent_scalar(tag, value, style)
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,10 +258,9 @@ class PMSeed:
         This produces a YAML-formatted string suitable for passing as
         initial_context to a standard InterviewEngine session.
         """
-        import yaml
-
         return yaml.dump(
             self.to_dict(),
+            Dumper=_PMSeedDumper,
             default_flow_style=False,
             sort_keys=False,
             allow_unicode=True,
