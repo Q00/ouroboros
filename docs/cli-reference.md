@@ -118,10 +118,10 @@ ouroboros auto "Build a local-first habit tracker CLI"
 | Option | Description |
 |--------|-------------|
 | `--resume TEXT` | Resume an existing auto session id |
-| `--runtime TEXT` | Runtime backend for the **run-handoff** phase. Shipped values: `claude`, `codex`, `opencode`, `hermes`, `gemini`, `goose`, `kiro`, `copilot`, `pi`, `omp`, `gjc`, `antigravity`, `vibe`, `grok`, `zcode`. Authoring phases (interview, seed generation) **always run in-process** inside the Ouroboros MCP server in `ooo auto` flow - see [What `--runtime` controls in `ooo auto`](#what---runtime-controls-in-ooo-auto) below. |
+| `--runtime TEXT` | Backend for authoring, optional product research and run handoff. Choose from `claude`, `codex`, `opencode`, `hermes`, `gemini`, `goose`, `kiro`, `copilot`, `pi`, `omp`, `gjc`, `antigravity`, `vibe`, `grok`, or `zcode`. See [What `--runtime` controls in `ooo auto`](#what---runtime-controls-in-ooo-auto) below. |
 | `--max-interview-rounds INTEGER` | Maximum automatic interview rounds; prevents unbounded interview loops |
 | `--max-repair-rounds INTEGER` | Deprecated and ignored: auto no longer reviews or repairs the Seed. Prints a warning when passed |
-| `--skip-run` | Stop after the Seed is written |
+| `--skip-run` | Stop after the Seed is written. Interview-time product research can still run. |
 | `--show-ledger` | Print assumptions and non-goals captured during auto convergence |
 | `--status` | Print the persisted state for `--resume <id>` without running |
 | `--requester-command CMD` | Ask the requester instead of assuming (off by default; see below). Overrides `OUROBOROS_AUTO_REQUESTER_COMMAND` |
@@ -307,11 +307,13 @@ detached auto result artifact: expired seed.yaml
 
 ### What `--runtime` controls in `ooo auto`
 
-`ooo auto` runs four logical phases. `--runtime` selects the backend for the
-**run-handoff** phase only. The three preceding *authoring* phases
-(interview, seed generation, seed repair) **always run in-process** inside
-the Ouroboros MCP server in `ooo auto` flow, regardless of `--runtime` or
-the persisted `opencode_mode`. Both auto entry points
+`--runtime` selects the backend for authoring and run handoff. For new
+projects, optional [product research](auto-runtime-semantics.md) can also
+call the selected runtime during the interview. For example, `--runtime vibe`
+can start Vibe even with `--skip-run`. Set `OUROBOROS_AUTO_EXPECTATIONS_TIMEOUT=0`
+to disable that research.
+
+The interview and Seed generation handlers run in-process. Both auto entry points
 ([`cli/commands/auto.py`](https://github.com/Q00/ouroboros/blob/main/src/ouroboros/cli/commands/auto.py)
 and [`mcp/tools/auto_handler.py`](https://github.com/Q00/ouroboros/blob/main/src/ouroboros/mcp/tools/auto_handler.py))
 demote a persisted `opencode_mode == "plugin"` to `subprocess` before

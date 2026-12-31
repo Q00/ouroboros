@@ -2348,7 +2348,7 @@ class CodexCliRuntime:
         control_state["terminated"] = True
         if isinstance(process_returncode, int):
             control_state["returncode"] = process_returncode
-            if process_returncode < 0:
+            if process_returncode < 0 or self._runtime_backend == "vibe":
                 control_state["runtime_status"] = "terminated"
             else:
                 control_state["runtime_status"] = (

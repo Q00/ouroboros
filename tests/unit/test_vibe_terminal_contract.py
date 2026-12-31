@@ -37,7 +37,11 @@ if sys.argv[1:] == ["--version"]:
     print("vibe fixture")
     sys.exit(0)
 prompt = sys.stdin.read()
-if prompt == "stall":
+if prompt.startswith("stall"):
+    if prompt != "stall":
+        import signal
+        status = int(prompt.split()[1])
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(status))
     print({json.dumps(EFFECT)!r}, flush=True)
     time.sleep(10)
     sys.exit(1)
@@ -228,16 +232,20 @@ else:
 
 
 @pytest.mark.parametrize("persist", [False, True], ids=["live", "restored"])
-async def test_vibe_resume_after_confirmed_idle_timeout(tmp_path, monkeypatch, persist, worker_cli):
+@pytest.mark.parametrize("exit_code", [-signal.SIGTERM, 0, 1])
+async def test_vibe_resume_after_confirmed_idle_timeout(
+    tmp_path, monkeypatch, persist, worker_cli, exit_code
+):
     runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path, stdout_idle_timeout_seconds=0.25)
 
     # The fixture never forks. Verify its actual exit without a host process scan.
     async def stop_worker(process):
         process.terminate()
-        return await process.wait() == -signal.SIGTERM
+        return await process.wait() == exit_code
 
     monkeypatch.setattr(runtime, "_terminate_process", stop_worker)
-    tool, _, timeout = [m async for m in runtime.execute_task("stall")]
+    prompt = "stall" if exit_code < 0 else f"stall {exit_code}"
+    tool, _, timeout = [m async for m in runtime.execute_task(prompt)]
     assert timeout.is_final and timeout.is_error
     assert timeout.data["error_type"] == "TimeoutError"
     assert "idle" in timeout.content
@@ -247,7 +255,8 @@ async def test_vibe_resume_after_confirmed_idle_timeout(tmp_path, monkeypatch, p
     assert old.runtime_event_type == "session.terminated"
     observed = await tool.resume_handle.observe()
     assert observed["lifecycle_state"] == "terminated"
-    assert observed["terminated"] is True and observed["returncode"] < 0
+    assert observed["terminated"] is True and observed["returncode"] == exit_code
+    assert await old.observe() == observed
 
     handle = RuntimeHandle.from_dict(old.to_session_state_dict()) if persist else old
     assert handle is not None
