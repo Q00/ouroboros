@@ -1499,13 +1499,15 @@ class BoundaryLedger:
                 details={"execution_id": execution_id},
             ) from exc
 
-    async def _require_run_enabled(self, boundary_id: str) -> None:
-        run = parse_boundary_version(boundary_id)
-        if run is not None and not await self.check_package_enabled(run[0]):
-            raise BoundaryOrderError(
-                "a boundary version of a run is sealed only after the run's enabled record",
-                details={"boundary_id": boundary_id},
-            )
+    async def _append_seal(self, event: BaseEvent) -> BaseEvent:
+        if run := parse_boundary_version(event.aggregate_id):
+            enabled = _first(await self.events(run[0]), CHECK_PACKAGE_ENABLED)
+            if enabled is None or _utc(event.timestamp) < _utc(enabled.timestamp):
+                raise BoundaryOrderError(
+                    "a boundary version needs an enabled record at or before its seal time",
+                    details={"boundary_id": event.aggregate_id},
+                )
+        return await self._append(event.aggregate_id, event)
 
     async def record_package_frozen(
         self,
@@ -1523,8 +1525,7 @@ class BoundaryLedger:
         anything is appended: no package is sealed for a Seed it was not built for.
         """
         validate_package_for_seed(package, seed)
-        await self._require_run_enabled(boundary_id)
-        return await self._append(boundary_id, package_frozen_event(boundary_id, package))
+        return await self._append_seal(package_frozen_event(boundary_id, package))
 
     async def record_construction_failed(
         self,
@@ -1535,11 +1536,10 @@ class BoundaryLedger:
         reason: str,
     ) -> BaseEvent:
         """Seal a boundary whose generation produced no valid package."""
-        await self._require_run_enabled(boundary_id)
         event = construction_failed_event(
             boundary_id, seed_digest=seed_digest, input_digest=input_digest, reason=reason
         )
-        return await self._append(boundary_id, event)
+        return await self._append_seal(event)
 
     async def record_admission(self, boundary_id: str, result: AdmissionResult) -> BaseEvent:
         """Persist the single admission receipt (same package id and Seed as the seal)."""
