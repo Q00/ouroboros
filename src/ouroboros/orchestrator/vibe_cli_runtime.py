@@ -234,12 +234,18 @@ class VibeCliRuntime(CodexCliRuntime):
         messages = await super()._maybe_dispatch_skill_intercept(prompt, current_handle)
         if not messages or not messages[-1].is_final:
             return messages
+        # Dispatch settled this turn locally. Only fallthrough starts a worker.
+        return tuple(self._local_message(m) for m in messages)
+
+    def _settled_skill_result(
+        self, tool: str, messages: tuple[AgentMessage, ...]
+    ) -> tuple[AgentMessage, ...] | None:
+        # A dispatcher may emit only a result. The resolved command still
+        # identifies the interview without relying on a tool-call preamble.
+        if tool != "ouroboros_interview" or self._llm_backend != "deferred":
+            return None
         final = messages[-1]
-        if (
-            self._llm_backend == "deferred"
-            and messages[0].tool_name == "ouroboros_interview"
-            and self._is_unscored_close(final)
-        ):
+        if final.is_final and self._is_unscored_close(final):
             final = replace(
                 final,
                 content=(
@@ -250,8 +256,7 @@ class VibeCliRuntime(CodexCliRuntime):
                 data={**final.data, "subtype": "error", "recoverable": True},
             )
             messages = (*messages[:-1], final)
-        # Dispatch settled this turn locally. Only fallthrough starts a worker.
-        return tuple(self._local_message(m) for m in messages)
+        return messages
 
     @staticmethod
     def _is_unscored_close(result: AgentMessage) -> bool:

@@ -55,16 +55,29 @@ async def _stop_leader(process, code):
 
 @pytest.mark.parametrize("code", [0, 3])
 @pytest.mark.parametrize("mode", ["answer", "silent"])
-async def test_unconfirmed_tree_survives_vibe_exit(runtime, monkeypatch, code, mode):
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_unconfirmed_tree_survives_vibe_exit(runtime, monkeypatch, code, mode, cancel):
+    exited = asyncio.Event()
+
     async def stop(process):
         await _stop_leader(process, code)
+        if cancel:
+            exited.set()
+            await asyncio.Event().wait()
         return False  # The leader was reaped, but tree termination was not confirmed.
 
     monkeypatch.setattr(runtime, "_terminate_process", stop)
     stream = runtime.execute_task(f"{mode} {code}")
     tool = await anext(stream)
     live = tool.resume_handle
-    assert await live.terminate() is False
+    if cancel:
+        stop_task = asyncio.create_task(live.terminate())
+        await asyncio.wait_for(exited.wait(), timeout=5)
+        stop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stop_task
+    else:
+        assert await live.terminate() is False
     assert (await live.observe())["lifecycle_state"] == "termination_unconfirmed"
     assert await live.terminate() is False
 
@@ -161,6 +174,12 @@ async def test_vibe_exit_waits_for_pending_tree_check(runtime, monkeypatch, conf
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         receipt = tasks.create_task(live.terminate())
         await exited.wait()
+        # Cancelling a queued stop must leave the lock owner's decision pending.
+        queued = tasks.create_task(live.terminate())
+        await asyncio.sleep(0)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
         output = await anext(stream)
         assert (await output.resume_handle.observe())["lifecycle_state"] == "terminating"
         answer, result = [message async for message in stream]

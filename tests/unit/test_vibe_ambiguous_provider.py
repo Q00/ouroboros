@@ -10,7 +10,7 @@ from ouroboros.bigbang.interview import InterviewRound, InterviewState
 from ouroboros.core.types import Result
 from ouroboros.mcp.tools.authoring_handlers import InterviewHandler, _load_state_ambiguity_score
 from ouroboros.mcp.types import ContentType, MCPContentItem
-from ouroboros.orchestrator.adapter import RuntimeHandle
+from ouroboros.orchestrator.adapter import AgentMessage, RuntimeHandle
 from ouroboros.orchestrator.command_dispatcher import CodexCommandDispatcher
 from ouroboros.orchestrator.interview_session import INTERVIEW_SESSION_METADATA_KEY
 from ouroboros.orchestrator.runtime_factory import create_agent_runtime
@@ -152,3 +152,28 @@ async def test_other_interview_phases_keep_their_status(
     assert task.final_message == reply.text_content
     assert task.messages[-1].data["interview_reasoning"] == meta["interview_reasoning"]
     assert task.resume_handle.runtime_event_type == "run.completed"
+
+
+@pytest.mark.parametrize(
+    ("prompt", "score", "failed"),
+    [(DONE, None, True), (DONE, 0.1, False), ("ooo run seed.yaml", None, False)],
+)
+async def test_result_only_dispatch_uses_resolved_tool(tmp_path, handle, prompt, score, failed):
+    reply = _gate(score=score)
+    final = AgentMessage(
+        type="result",
+        content=reply.text_content,
+        data={"subtype": "success", **reply.meta},
+        resume_handle=handle,
+    )
+    dispatch = AsyncMock(return_value=(final,))
+    runtime = VibeCliRuntime(
+        cwd=tmp_path, cli_path=tmp_path / "vibe", llm_backend="deferred", skill_dispatcher=dispatch
+    )
+    (result,) = [m async for m in runtime.execute_task(prompt, resume_handle=handle)]
+    dispatch.assert_awaited_once()
+    assert result.is_error is failed
+    assert result.resume_handle.runtime_event_type == ("run.failed" if failed else "run.completed")
+    assert handle.runtime_event_type == "run.completed"
+    if failed:
+        assert result.data["recoverable"] and "llm.backend" in result.content

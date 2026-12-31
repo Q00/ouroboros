@@ -1918,19 +1918,19 @@ class CodexCliRuntime:
             resume_handle=current_handle,
         )
 
+    def _settled_skill_result(
+        self, tool: str, messages: tuple[AgentMessage, ...]
+    ) -> tuple[AgentMessage, ...] | None:
+        """Return a final local outcome when no recovery or fallback applies."""
+        return None
+
     async def _maybe_dispatch_skill_intercept(
-        self,
-        prompt: str,
-        current_handle: RuntimeHandle | None,
+        self, prompt: str, current_handle: RuntimeHandle | None
     ) -> tuple[AgentMessage, ...] | None:
         """Attempt deterministic skill dispatch before invoking Codex."""
         self._reconcile_skill_dispatch_registry()
         dispatch_result = resolve_skill_dispatch(
-            ResolveRequest(
-                prompt=prompt,
-                cwd=self._cwd,
-                skills_dir=self._skills_dir,
-            )
+            ResolveRequest(prompt=prompt, cwd=self._cwd, skills_dir=self._skills_dir)
         )
         if isinstance(dispatch_result, NotHandled):
             return None
@@ -1942,12 +1942,6 @@ class CodexCliRuntime:
         dispatcher = self._skill_dispatcher or self._dispatch_skill_intercept_locally
         try:
             dispatched_messages = await dispatcher(intercept, current_handle)
-            if (
-                self._runtime_backend == "vibe"
-                and self._llm_backend == "deferred"
-                and intercept.mcp_tool == "ouroboros_interview"
-            ):
-                return dispatched_messages
         except Exception as e:
             failure_context = self._build_intercept_failure_context(intercept)
             auto_handler_missing = (
@@ -1974,6 +1968,11 @@ class CodexCliRuntime:
                     ),
                 )
             return None
+
+        if dispatched_messages:
+            settled = self._settled_skill_result(intercept.mcp_tool, dispatched_messages)
+            if settled is not None:
+                return settled
 
         recoverable_error = self._extract_recoverable_dispatch_error(dispatched_messages)
         if recoverable_error is not None:
@@ -2320,15 +2319,12 @@ class CodexCliRuntime:
         return snapshot
 
     async def _terminate_bound_runtime_handle(
-        self,
-        process: Any,
-        control_state: dict[str, Any],
+        self, process: Any, control_state: dict[str, Any]
     ) -> bool:
         """Terminate the live process behind a bound runtime handle."""
         async with control_state.get("stop_lock", contextlib.nullcontext()):
             if control_state.get("terminated") is True:
                 return False
-
             code = getattr(process, "returncode", None)
             if code is not None:
                 # These workers must drain stdout before the exit status is authoritative.
@@ -2338,15 +2334,18 @@ class CodexCliRuntime:
                 if control_state.get("runtime_status") != "termination_unconfirmed":
                     control_state["runtime_status"] = "failed" if code else "completed"
                 return False
-
             control_state["runtime_status"] = "terminating"
-            if not await self._terminate_process(process):
+            try:
+                confirmed = await self._terminate_process(process)
+            except (asyncio.CancelledError, Exception):
+                if self._runtime_backend == "vibe":
+                    control_state["runtime_status"] = "termination_unconfirmed"
+                raise
+            if not confirmed:
                 control_state["runtime_status"] = "termination_unconfirmed"
                 return False
-
             code = getattr(process, "returncode", None)
-            control_state["terminated"] = True
-            control_state["runtime_status"] = "terminated"
+            control_state.update(terminated=True, runtime_status="terminated")
             if isinstance(code, int):
                 control_state["returncode"] = code
                 # A Vibe SIGTERM handler may exit normally after a confirmed stop.
