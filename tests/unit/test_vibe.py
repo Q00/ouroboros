@@ -40,6 +40,7 @@ def test_desktop_local_seed(tmp_path, monkeypatch):
 def test_desktop_projects_only_verification_fields(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     data = json.loads(FIXTURE.read_text())
+    data["requester_answers"] = [{"question": "Keep the trailing newline?", "answer": "YES"}]
     contract = {
         "description": "Print the greeting",
         "verify_command": "fixture-check --greeting",
@@ -74,6 +75,7 @@ def test_desktop_projects_only_verification_fields(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert "private rubric" not in result.output
     task = json.loads(result.stdout.split("\n", 1)[1])
+    assert task["requester_answers"] == data["requester_answers"]
     assert task["acceptance_criteria"] == [
         "CLI exits 0",
         contract,
@@ -160,6 +162,10 @@ def test_setup(tmp_path, monkeypatch):
     assert config["orchestrator"]["runtime_backend"] == "vibe"
     assert config["orchestrator"]["vibe_cli_path"] == sys.executable
     assert config["llm"]["backend"] == "codex"
+    steps = result.stdout.split("Next steps:")[1]
+    assert "ouroboros run workflow seed.yaml --runtime vibe --orchestrator --dry-run" in steps
+    assert "ouroboros mcp serve" not in steps
+    assert "--no-qa" not in steps
 
 
 @pytest.mark.parametrize(

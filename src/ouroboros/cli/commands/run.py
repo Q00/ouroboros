@@ -1270,7 +1270,7 @@ def vibe_desktop(
             else [_vibe_desktop_criterion(ac) for ac in seed.acceptance_criteria]
         ),
     }
-    if contract.sourced_only and contract.requester_answers:
+    if contract.requester_answers:
         task["requester_answers"] = [
             {"question": item.question, "answer": item.answer}
             for item in contract.requester_answers

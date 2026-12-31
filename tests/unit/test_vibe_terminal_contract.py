@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+from ouroboros.orchestrator.adapter import ResolvedWorkerCwd
 from ouroboros.orchestrator.runtime_message_projection import project_runtime_message
 from ouroboros.orchestrator.vibe_cli_runtime import VibeCliRuntime
 
@@ -115,6 +116,38 @@ async def test_vibe_silent_resume(worker, code, error_type):
     first = [m async for m in worker([ANSWER], 0)]
     messages = [m async for m in worker([], code, first[-1].resume_handle)]
     await _check_terminal(messages, code, error_type)
+
+
+@pytest.mark.parametrize(
+    "error_type", ["WorkerCwdUnavailable", "ValueError", "FileNotFoundError", "PermissionError"]
+)
+async def test_vibe_resume_failure_before_launch(worker, tmp_path, error_type):
+    first = [m async for m in worker([ANSWER], 0)]
+    handle = first[-1].resume_handle
+    exe = tmp_path / "vibe"
+    cwd = ResolvedWorkerCwd(None) if error_type == "WorkerCwdUnavailable" else tmp_path
+    runtime = VibeCliRuntime(cli_path=exe, cwd=cwd)
+    tools = ["*"] if error_type == "ValueError" else None
+    if error_type == "FileNotFoundError":
+        exe.unlink()
+    elif error_type == "PermissionError":
+        exe.chmod(0o600)
+
+    (result,) = [m async for m in runtime.execute_task("next", tools=tools, resume_handle=handle)]
+    assert result.is_final and result.is_error and result.data["error_type"] == error_type
+    projected = project_runtime_message(result)
+    assert projected.runtime_signal == "session_failed"
+    assert projected.runtime_metadata["runtime_event_type"] == "run.failed"
+    assert projected.runtime_metadata["runtime"]["metadata"] == {
+        **handle.metadata,
+        "runtime_event_type": "run.failed",
+    }
+    observed = await result.resume_handle.observe()
+    assert projected.runtime_status == "failed"
+    assert observed["resume_session_id"] == "demo"
+    assert observed["lifecycle_state"] == "failed" and "returncode" not in observed
+    assert handle.runtime_event_type == "run.completed"
+    assert (await handle.observe())["returncode"] == 0
 
 
 async def test_vibe_interleaved_worker_answers(worker):

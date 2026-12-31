@@ -3581,6 +3581,9 @@ class CodexCliRuntime:
             if key in details
         }
 
+    def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:
+        return message
+
     async def execute_task(
         self,
         prompt: str,
@@ -3598,7 +3601,7 @@ class CodexCliRuntime:
             resume_handle=resume_handle,
         )
         if cwd_failure is not None:
-            yield cwd_failure
+            yield self._prelaunch_failure(cwd_failure)
             return
 
         async for msg in self._execute_task_impl(
@@ -3682,7 +3685,7 @@ class CodexCliRuntime:
             # report an early failure as a resume-bootstrap failure.
             attempted_resume_session_id = self._resolve_resume_session_id(current_handle)
         except Exception as e:
-            yield AgentMessage(
+            failure = AgentMessage(
                 type="result",
                 content=f"Failed to prepare {self._display_name}: {e}",
                 data={
@@ -3694,6 +3697,7 @@ class CodexCliRuntime:
                 },
                 resume_handle=current_handle,
             )
+            yield self._prelaunch_failure(failure)
             output_path.unlink(missing_ok=True)
             return
 
@@ -3735,23 +3739,14 @@ class CodexCliRuntime:
                 env=self._build_child_env(),
                 **self._subprocess_launch_kwargs(),
             )
-        except FileNotFoundError as e:
-            yield AgentMessage(
-                type="result",
-                content=f"{self._display_name} not found: {e}",
-                data={
-                    "subtype": "error",
-                    "error_type": type(e).__name__,
-                    **self._build_resume_retry_metadata(attempted_resume_session_id),
-                },
-                resume_handle=current_handle,
-            )
-            output_path.unlink(missing_ok=True)
-            return
         except Exception as e:
-            yield AgentMessage(
+            failure = AgentMessage(
                 type="result",
-                content=f"Failed to start {self._display_name}: {e}",
+                content=(
+                    f"{self._display_name} not found: {e}"
+                    if isinstance(e, FileNotFoundError)
+                    else f"Failed to start {self._display_name}: {e}"
+                ),
                 data={
                     "subtype": "error",
                     "error_type": type(e).__name__,
@@ -3759,6 +3754,7 @@ class CodexCliRuntime:
                 },
                 resume_handle=current_handle,
             )
+            yield self._prelaunch_failure(failure)
             output_path.unlink(missing_ok=True)
             return
 

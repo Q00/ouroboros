@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import UTC, datetime
 import re
 from typing import Any
 
@@ -163,6 +164,18 @@ class VibeCliRuntime(CodexCliRuntime):
             if message.type == "assistant" and not message.tool_name
             else last_content
         )
+
+    def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:
+        handle = message.resume_handle
+        if handle is None:
+            return message
+        # Preserve resume identity, but detach the previous process's live controls.
+        failed = replace(
+            handle.bind_controls(),
+            updated_at=datetime.now(UTC).isoformat(),
+            metadata={**handle.metadata, "runtime_event_type": "run.failed"},
+        )
+        return replace(message, resume_handle=failed)
 
     def _bind_runtime_handle_controls(
         self, handle: RuntimeHandle | None, *, process: Any, control_state: dict[str, Any]

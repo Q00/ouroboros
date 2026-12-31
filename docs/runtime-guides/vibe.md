@@ -32,8 +32,10 @@ instead. It should identify the goal `Build hello CLI` in the handoff.
    workspace, Seed ID, goal, constraints and criteria. Plain criteria stay
    as text. Structured criteria also include any verification command,
    working directory, expected artifacts and output assertion.
-   For a Seed restricted to requester-sourced requirements, check the
-   original goal, confirmed constraints, criteria and requester answers.
+   The handoff includes confirmed requester questions and answers verbatim
+   when present, including those from regular interviews. For a Seed
+   restricted to requester-sourced requirements, check the original goal,
+   confirmed constraints and criteria.
    Review this text for sensitive data before sharing it. Paste the complete
    output into that conversation, or ask the local agent to run the command
    and carry out the returned task. Review proposed actions and the diff,
