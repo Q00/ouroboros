@@ -3914,6 +3914,9 @@ class CodexCliRuntime:
                 termination_confirmed = await self._terminate_bound_runtime_handle(
                     process, control_state
                 )
+                if self._runtime_backend == "vibe":
+                    # A concurrent explicit stop may have already confirmed cleanup.
+                    termination_confirmed = control_state["terminated"]
                 current_handle = self._bind_runtime_handle_controls(
                     current_handle, process=process, control_state=control_state
                 )

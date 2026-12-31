@@ -41,7 +41,11 @@ if prompt.startswith("stall"):
     if prompt != "stall":
         import signal
         status = int(prompt.split()[1])
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(status))
+        def stop(*_):
+            if prompt.endswith("slow"):
+                time.sleep(0.6)
+            sys.exit(status)
+        signal.signal(signal.SIGTERM, stop)
     if prompt.endswith("answer"):
         print({json.dumps(ANSWER)!r}, flush=True)
     print({json.dumps(EFFECT)!r}, flush=True)
@@ -367,3 +371,21 @@ async def test_vibe_drain_waits_for_cleanup_decision(
     else:
         assert live["lifecycle_state"] == "termination_unconfirmed"
         assert restored.lifecycle_state != "terminated"
+
+
+@pytest.mark.parametrize("code", [0, 1])
+async def test_vibe_idle_timeout_during_explicit_stop(tmp_path, worker_cli, code):
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path, stdout_idle_timeout_seconds=0.2)
+    stream = runtime.execute_task(f"stall {code} slow")
+    tool = await anext(stream)
+    await anext(stream)
+    timeout, stopped = await asyncio.gather(anext(stream), tool.resume_handle.terminate())
+    await stream.aclose()
+    assert stopped and not await tool.resume_handle.terminate()
+    assert timeout.is_error and timeout.data["error_type"] == "TimeoutError"
+    assert timeout.data["termination_confirmed"] is True
+    assert "was terminated" in timeout.content
+    live = await tool.resume_handle.observe()
+    restored = RuntimeHandle.from_dict(timeout.resume_handle.to_session_state_dict())
+    assert live["lifecycle_state"] == restored.lifecycle_state == "terminated"
+    assert live["returncode"] == code
