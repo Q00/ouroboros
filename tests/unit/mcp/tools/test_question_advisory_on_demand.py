@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -179,3 +180,41 @@ async def test_a_plugin_child_advises_on_the_question_the_user_sees(tmp_path: Pa
     # One request changes neither the interview nor the next call.
     later = resumed.unwrap().meta["_subagent"]["prompt"]
     assert "Which codec" not in later and "Question-first Advisory" not in later
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [True, False])
+async def test_plugin_advice_does_not_use_up_the_next_reference_question(
+    tmp_path: Path, named: bool
+) -> None:
+    engine = MagicMock()
+    engine.state_dir = tmp_path
+    handler = InterviewHandler(
+        interview_engine=engine,
+        event_store=AsyncMock(),
+        agent_runtime_backend="opencode",
+        opencode_mode="plugin",
+    )
+    references = [
+        {"reference_id": name.lower(), "label": name, "origin": "user_text"}
+        for name in ("Linear", "Trello")
+    ]
+    started = await handler.handle({"initial_context": "Build a tracker", "references": references})
+    session = {"session_id": started.unwrap().meta["session_id"]}
+
+    async def turn(**arguments: object) -> str:
+        result = await handler.handle({**session, **arguments})
+        return result.unwrap().meta["_subagent"]["prompt"]
+
+    first = await turn(answer="A tracker for small teams", last_question="What is it?")
+    assert "Linear" in first and "Trello" not in first.split("Linear", 1)[1][:200]
+    state_file = next(tmp_path.glob("interview_*.json"))
+    before = json.loads(state_file.read_text())["reference_resolutions"]
+
+    question = "What about Linear should it copy?"
+    asked = {"last_question": question} if named else {}
+    advice = await handler.handle({**session, "question_advisory": True, **asked})
+
+    assert advice.is_ok is named
+    assert json.loads(state_file.read_text())["reference_resolutions"] == before
+    assert "Trello" in await turn(answer="Its speed", last_question=question)

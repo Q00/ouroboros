@@ -2180,8 +2180,15 @@ class InterviewHandler:
                 plugin_state_changed = True
             transcript = _format_interview_transcript(state)
 
+        advisory = question_advisory_wanted(arguments.get("question_advisory"))
+        advised = plugin_question_to_advise(arguments, plugin_state)
+        if advised is None and action == "resume" and arguments.get("question_advisory") is True:
+            return Result.err(
+                MCPToolError(ADVISED_QUESTION_MISSING, tool_name="ouroboros_interview")
+            )
         if plugin_state is not None:
-            adapter_question = plugin_state.next_adapter_question()
+            # Advice on the current question must not use up the next one.
+            adapter_question = plugin_state.next_adapter_question() if advised is None else None
             if adapter_question is not None or plugin_state_changed:
                 save_result = await _plugin_save_state(state_dir, plugin_state)
                 if save_result.is_err:
@@ -2189,12 +2196,6 @@ class InterviewHandler:
                         MCPToolError(str(save_result.error), tool_name="ouroboros_interview")
                     )
 
-        advisory = question_advisory_wanted(arguments.get("question_advisory"))
-        advised = plugin_question_to_advise(arguments, plugin_state)
-        if advised is None and action == "resume" and arguments.get("question_advisory") is True:
-            return Result.err(
-                MCPToolError(ADVISED_QUESTION_MISSING, tool_name="ouroboros_interview")
-            )
         payload = build_interview_subagent(
             question_advisory=advisory,
             question_to_advise=advised,
