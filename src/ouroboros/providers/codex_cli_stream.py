@@ -192,12 +192,7 @@ async def deliver_runtime_prompt(
     except (BrokenPipeError, ConnectionResetError):
         # Vibe may have produced an answer before closing stdin. Keep the deadline.
         pass
-    except (TimeoutError, asyncio.CancelledError) as exc:
-        # A graceful close waits for buffered bytes even if the worker never reads.
-        # Discard pending input so cleanup can reach its own termination deadline.
-        stream.transport.abort()
-        if isinstance(exc, asyncio.CancelledError):
-            raise
+    except TimeoutError as exc:
         raise TimeoutError("Vibe startup deadline expired during prompt delivery") from exc
     finally:
         stream.close()

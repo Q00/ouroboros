@@ -432,26 +432,53 @@ print({json.dumps(ANSWER)!r})
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_blocked_input_is_discarded_before_worker_cleanup(cancel):
-    from unittest.mock import Mock
+@pytest.mark.parametrize("drained", [False, True])
+async def test_vibe_discards_pending_input_on_shutdown(tmp_path, monkeypatch, cancel, drained):
+    exe = tmp_path / "vibe"
+    exe.write_text(f"""#!{sys.executable}
+import signal, sys, time
+if sys.argv[1:] == ["--version"]:
+    print("vibe fixture")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("ready", file=sys.stderr, flush=True)
+time.sleep(4)
+""")
+    exe.chmod(0o700)
+    launch = asyncio.create_subprocess_exec
+    pending = asyncio.Event()
+    child = None
 
-    from ouroboros.providers.codex_cli_stream import deliver_runtime_prompt
+    async def capture(*args, **kwargs):
+        nonlocal child
+        child = await launch(*args, **kwargs)
+        assert await asyncio.wait_for(child.stderr.readline(), 3) == b"ready\n"
+        writer = child.stdin
+        # Force either side of the high-water mark regardless of host pipe size.
+        writer.transport.set_write_buffer_limits(high=2097152 if drained else 1)
+        drain = writer.drain
 
-    blocked = asyncio.Event()
-    writer = Mock(spec=asyncio.StreamWriter)
+        async def track():
+            assert writer.transport.get_write_buffer_size() > 0
+            pending.set()
+            await drain()
 
-    async def drain():
-        blocked.set()
-        await asyncio.Event().wait()
+        monkeypatch.setattr(writer, "drain", track)
+        return child
 
-    writer.drain.side_effect = drain
-    task = asyncio.create_task(
-        deliver_runtime_prompt(writer, "prompt", "vibe", 5 if cancel else 0.05)
-    )
-    await asyncio.wait_for(blocked.wait(), timeout=2)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path, startup_output_timeout_seconds=0.3)
+    runtime._process_shutdown_timeout_seconds = 0.25
+    stream = runtime.execute_task("x" * 1048576)
+    task = asyncio.create_task(anext(stream))
+    await asyncio.wait_for(pending.wait(), timeout=5)
+    assert child.stdin.is_closing() is drained
     if cancel:
         task.cancel()
-    with pytest.raises(asyncio.CancelledError if cancel else TimeoutError):
-        await task
-    writer.transport.abort.assert_called_once()
-    writer.close.assert_called_once()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await task
+        assert result.is_error and result.data["error_type"] == "TimeoutError"
+    await stream.aclose()
+    assert child.returncode == -signal.SIGKILL

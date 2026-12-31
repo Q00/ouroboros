@@ -121,6 +121,14 @@ class VibeCliRuntime(CodexCliRuntime):
             return None
         return error
 
+    async def _close_process_stdin(self, process: Any) -> None:
+        # drain() can return with bytes queued below the high-water mark.
+        # During shutdown a nonreading worker must not block wait_closed().
+        transport = getattr(getattr(process, "stdin", None), "transport", None)
+        if transport is not None and transport.get_write_buffer_size():
+            transport.abort()
+        await super()._close_process_stdin(process)
+
     def _build_child_env(self) -> dict[str, str]:
         return build_child_env(
             strip_keys=DEFAULT_OUROBOROS_STRIP_KEYS,
