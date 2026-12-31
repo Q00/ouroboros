@@ -594,6 +594,7 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
     claim_prepared = asyncio.Event()
     claim_cancelled = asyncio.Event()
     release_claim_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
     enqueue_started = asyncio.Event()
 
     class ControlledEvolveHandler:
@@ -608,6 +609,7 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
             except asyncio.CancelledError:
                 claim_cancelled.set()
                 await release_claim_cleanup.wait()
+                cleanup_finished.set()
                 raise
 
     async def block_before_acceptance(**_kwargs):  # type: ignore[no-untyped-def]
@@ -624,7 +626,8 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
     )
     pending = asyncio.create_task(start.handle({"lineage_id": lineage_id, "execute": False}))
     try:
-        await asyncio.wait_for(claim_prepared.wait(), timeout=1.0)
+        # Initial preparation time is not part of the cancellation contract.
+        await asyncio.wait_for(claim_prepared.wait(), timeout=5.0)
         await asyncio.wait_for(enqueue_started.wait(), timeout=1.0)
         pending.cancel()
         await asyncio.wait_for(claim_cancelled.wait(), timeout=1.0)
@@ -636,6 +639,7 @@ async def test_start_evolve_preacceptance_cancellation_aborts_prepared_claim(
         with pytest.raises(asyncio.CancelledError):
             await pending
 
+        assert cleanup_finished.is_set()
         assert manager._started_job_ids == set()
         assert manager._tasks == {}
         assert manager._runner_tasks == {}
@@ -757,7 +761,6 @@ def create_clean_git_project(path: Path) -> Path:
             cwd=path,
             check=True,
             capture_output=True,
-            text=True,
         )
     (path / "README.md").write_text("benchmark fixture\n", encoding="utf-8")
     for command in (("add", "README.md"), ("commit", "-m", "test baseline")):
@@ -766,7 +769,6 @@ def create_clean_git_project(path: Path) -> Path:
             cwd=path,
             check=True,
             capture_output=True,
-            text=True,
         )
     return path
 

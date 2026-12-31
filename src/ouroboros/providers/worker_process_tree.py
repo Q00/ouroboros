@@ -460,6 +460,10 @@ def terminate_frozen_tree(tree: WorkerTree) -> None:
     Signals go to the recorded pids without a new scan: a stopped process can
     only leave by SIGKILL, so its pid cannot have been reused meanwhile.
     """
+    # An empty capture needs no signals, and Windows has no SIGCONT.
+    if not tree.members:
+        return
+
     for sig in (signal.SIGTERM, signal.SIGCONT):
         for pid in tree.members:
             if pid != os.getpid():

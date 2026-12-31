@@ -255,9 +255,12 @@ def _checkout_is_dirty(repo_root: Path) -> bool:
 
 def _branch_is_merged(repo_root: Path, branch: str) -> bool:
     if not _branch_exists(repo_root, branch):
-        return True
+        return False
 
-    result = _run_git_process(["merge-base", "--is-ancestor", branch, "HEAD"], repo_root)
+    # A tag with the same short name can point to a different commit.
+    result = _run_git_process(
+        ["merge-base", "--is-ancestor", f"refs/heads/{branch}", "HEAD"], repo_root
+    )
     if result.returncode == 0:
         return True
     if result.returncode == 1:
@@ -592,26 +595,30 @@ def cleanup_task_workspace(
             # branch delete (git refuses to delete a branch a registered
             # worktree still claims).
             _run_git_process(["worktree", "prune"], repo_root)
-        if _branch_exists(repo_root, workspace.branch) and _branch_is_merged(
-            repo_root, workspace.branch
-        ):
+        if _branch_is_merged(repo_root, workspace.branch):
             if not dry_run:
                 _run_git(["branch", "-d", workspace.branch], repo_root)
         return True
 
     if _checkout_is_dirty(worktree_path):
         return False
-    if require_merged and not _branch_is_merged(repo_root, workspace.branch):
-        return False
+    if require_merged:
+        # A clean checkout may have switched branches or detached since creation.
+        head = _run_git_process(["symbolic-ref", "--quiet", "HEAD"], worktree_path)
+        if (
+            head.returncode != 0
+            or head.stdout.removesuffix("\n") != f"refs/heads/{workspace.branch}"
+        ):
+            return False
+        if not _branch_is_merged(repo_root, workspace.branch):
+            return False
 
     if dry_run:
         return True
 
     _run_git(["worktree", "remove", str(worktree_path)], repo_root)
 
-    if _branch_exists(repo_root, workspace.branch) and _branch_is_merged(
-        repo_root, workspace.branch
-    ):
+    if _branch_is_merged(repo_root, workspace.branch):
         _run_git(["branch", "-d", workspace.branch], repo_root)
     return True
 

@@ -13,6 +13,12 @@ Guided Ouroboros setup inside a Claude Code session.
 > `ouroboros setup --runtime copilot`. See
 > [Getting Started](https://github.com/Q00/ouroboros/blob/main/docs/getting-started.md).
 
+> In an Antigravity session, do not run the Claude-specific wizard below. Run
+> `ouroboros setup --runtime antigravity --non-interactive` instead. This
+> configures an execution runtime; it does not install Ouroboros skills or an
+> MCP integration in agy. A separate supported host and completion backend
+> may still be needed. See the Antigravity runtime guide.
+
 ## Usage
 
 ```

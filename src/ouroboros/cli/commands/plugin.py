@@ -13,9 +13,10 @@ Anti-patterns explicitly rejected:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -695,23 +696,22 @@ class CatalogRegistry:
 
     @contextmanager
     def _file_lock(self):
-        """Acquire an exclusive flock for concurrent-write safety.
+        """Lock a stable sibling because each save replaces the catalog itself."""
+        if os.name == "nt":
+            from ouroboros.core.file_lock import file_lock
 
-        Mirrors the POSIX flock pattern used by ``Lockfile`` and
-        ``TrustStore`` so two concurrent ``ooo plugin add`` /
-        ``ooo plugin install <name> --from ...`` calls cannot
-        clobber each other's catalog entries via a lost-update
-        race. The default ``ooo plugin install <name>`` resolution
-        path now depends on ``plugin-catalogs.json``, so persisted
-        catalog state must offer the same durability guarantee as
-        the lockfile and trust store.
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(file_lock(self.state_path))
+                except PermissionError as exc:
+                    # Another creator can lock byte zero before our initial flush.
+                    # Reopen once, without ever retrying the catalog write.
+                    if exc.errno != errno.EACCES:
+                        raise
+                    stack.enter_context(file_lock(self.state_path))
+                yield
+            return
 
-        Falls through gracefully on platforms without ``fcntl``
-        (the file is still atomically replaced via ``os.replace``,
-        which gives last-writer-wins semantics — acceptable for
-        non-concurrent single-user setups, the only case where
-        ``fcntl`` is unavailable).
-        """
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             import fcntl
@@ -735,7 +735,7 @@ class CatalogRegistry:
     ) -> None:
         """Idempotently record a (source, plugin) pair.
 
-        Read-modify-write is wrapped in an exclusive flock so two
+        Read-modify-write is wrapped in an exclusive file lock so two
         concurrent ``ooo plugin add`` / ``ooo plugin install`` calls
         cannot lose updates. Without the lock both processes would
         ``_load()`` the same prior payload, each merge in their own

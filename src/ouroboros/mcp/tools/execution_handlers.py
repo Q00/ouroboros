@@ -6,8 +6,8 @@ This module contains handlers for seed execution:
 """
 
 import asyncio
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -53,7 +53,11 @@ from ouroboros.evaluation.verification_artifacts import build_verification_artif
 from ouroboros.mcp.errors import MCPServerError, MCPToolError
 from ouroboros.mcp.job_manager import JobLinks, JobManager
 from ouroboros.mcp.tools._dashboard import resolve_dashboard_run_url
-from ouroboros.mcp.tools.background import job_work_error, start_background_tool_job
+from ouroboros.mcp.tools.background import (
+    BackgroundJobAcceptanceState,
+    job_work_error,
+    start_background_tool_job,
+)
 from ouroboros.mcp.tools.bridge_mixin import BridgeAwareMixin
 from ouroboros.mcp.tools.execution_preferences import persisted_execution_preferences
 from ouroboros.mcp.tools.job_observer import (
@@ -2396,13 +2400,8 @@ class StartExecuteSeedHandler:
         # ``_subagent`` envelope without triggering a second
         # subagent_dispatched event.  Keyed by idempotency_key.
         self._idempotency_plugin_payload: dict[str, dict[str, Any]] = {}
-        # Per-key serialization lock so two concurrent handle() calls with
-        # the same idempotency_key dedupe correctly. Without this, both
-        # callers can miss the cache (entries are written *after* dispatch)
-        # and each enqueues a fresh execution. ``dict.setdefault`` is
-        # atomic in single-threaded asyncio so the lock-creation path is
-        # race-free; the lock is held across the cache check + dispatch +
-        # cache write so the second caller observes a populated cache.
+        # Serialize calls sharing an idempotency key so only one dispatches on a cache miss.
+        # In single-threaded asyncio, setdefault creates or gets the lock without a yield.
         self._idempotency_locks: dict[str, asyncio.Lock] = {}
 
     @property
@@ -2440,25 +2439,24 @@ class StartExecuteSeedHandler:
     async def handle(
         self,
         arguments: dict[str, Any],
+        *,
+        on_job_allocated: Callable[[str], None] | None = None,
+        acceptance_state: BackgroundJobAcceptanceState | None = None,
     ) -> Result[MCPToolResult, MCPServerError]:
-        # Serialize concurrent calls with the same idempotency_key so the
-        # check-cache / dispatch / write-cache sequence is atomic per key.
-        # Without this, two in-flight requests can both miss the cache and
-        # each enqueue a fresh execution, breaking the "second call with
-        # the same key does not enqueue" contract. ``setdefault`` is
-        # atomic in single-threaded asyncio (no ``await`` between the
-        # ``in`` check and insert), so lock-creation is race-free.
+        # Hold the per-key lock across the lookup, dispatch, and receipt write.
         raw_key_outer = arguments.get("idempotency_key")
         idem_key_outer = raw_key_outer.strip() if isinstance(raw_key_outer, str) else ""
         if idem_key_outer:
             lock = self._idempotency_locks.setdefault(idem_key_outer, asyncio.Lock())
             async with lock:
-                return await self._handle_inner(arguments)
-        return await self._handle_inner(arguments)
+                return await self._handle_inner(arguments, on_job_allocated, acceptance_state)
+        return await self._handle_inner(arguments, on_job_allocated, acceptance_state)
 
     async def _handle_inner(
         self,
         arguments: dict[str, Any],
+        on_job_allocated: Callable[[str], None] | None,
+        acceptance_state: BackgroundJobAcceptanceState | None,
     ) -> Result[MCPToolResult, MCPServerError]:
         # Idempotency short-circuit: if this exact key was previously
         # served, return the same metadata without enqueuing another
@@ -2679,17 +2677,14 @@ class StartExecuteSeedHandler:
                     auto_evaluate=auto_evaluate,
                 ),
             }
-            # Cache for idempotent replay: a second handle() with the same
-            # key must NOT re-dispatch (no second subagent_dispatched event)
-            # but MUST return an identical response_shape — same contract as
+            # Cache identical replay responses without redispatch, matching
             # the non-plugin path's ``_idempotency_meta`` short-circuit.
             if idempotency_key:
                 self._idempotency_plugin_payload[idempotency_key] = {
                     "payload": payload,
                     "response_shape": dict(response_shape),
                 }
-            # The shared helper initializes the store first so the audit
-            # event persists, then emits and builds the envelope.
+            # Initialize the store, persist the audit event, then build the envelope.
             return await dispatch_plugin_terminal(
                 self._event_store,
                 session_id=plugin_session_id,
@@ -2697,8 +2692,7 @@ class StartExecuteSeedHandler:
                 response_shape=response_shape,
             )
 
-        # Background execution re-enters ExecuteSeedHandler through _runner
-        # in the owning process; only the plugin branch consumes a subagent payload.
+        # Only plugins consume subagent payloads; _runner re-enters ExecuteSeedHandler locally.
         await self._event_store.initialize()
 
         session_id = arguments.get("session_id")
@@ -2759,6 +2753,10 @@ class StartExecuteSeedHandler:
             )
             evaluable = run_evaluate_chain.is_evaluable_run_result(run_result)
             if auto_evaluate_enabled and run_session_id and evaluable:
+                if arguments.get("_auto_in_place") is True:
+                    run_result = replace(
+                        run_result, meta={**run_result.meta, "auto_in_place": True}
+                    )
                 return await run_evaluate_chain.enqueue_chained_evaluation(
                     run_result,
                     session_id=run_session_id,
@@ -2781,6 +2779,8 @@ class StartExecuteSeedHandler:
                 execution_id=execution_id,
                 preserve_runner_result=auto_evaluate_enabled or check_package.keeps_runner_result(),
             ),
+            on_job_allocated=on_job_allocated,
+            acceptance_state=acceptance_state,
             work_fn=_runner,
             cancelled_text="Seed execution cancelled before restart work began.",
             detached_tool_name="ouroboros_start_execute_seed",

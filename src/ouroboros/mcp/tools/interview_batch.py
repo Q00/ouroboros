@@ -100,6 +100,11 @@ def batch_view(state: InterviewState, page_size: int | None = None) -> MCPToolRe
         lines.append(
             f"\n{number}. {presentation['question']} [question_id={item['question_id']}; {label}]"
         )
+        lines.append(
+            "  Multiple choices allowed. Separate labels with commas or use '-' for none."
+            if presentation["multi_select"]
+            else "  Single choice."
+        )
         lines.extend(
             f"  {chr(97 + i)}. {choice}" for i, choice in enumerate(presentation["choices"])
         )
@@ -405,7 +410,8 @@ async def answer_batch(
         from ouroboros.bigbang.interview_closure import answer_source
         from ouroboros.events.interview import interview_response_recorded
 
-        for old_round, answer, _selected in normalized:
+        submission_id = uuid4().hex
+        for old_round, answer, selected in normalized:
             handler._emit_event_bg(
                 interview_response_recorded(
                     state.interview_id,
@@ -415,6 +421,8 @@ async def answer_batch(
                     question_id=old_round.question_id,
                     ambiguity_dimension=old_round.ambiguity_dimension,
                     answer_source=answer_source(answer, arguments),
+                    batch_submission_id=submission_id,
+                    selected_count=len(selected) if selected is not None else None,
                 )
             )
         if new_material:

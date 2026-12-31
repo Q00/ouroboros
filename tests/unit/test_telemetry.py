@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from typing import Any
+from unittest.mock import Mock
 import uuid
 
 import pytest
@@ -1998,6 +1999,23 @@ class TestUsageRollup:
         telemetry._record_usage({"cmd_acme_private": 1, "cmd_run": True, "cmd_seed": -1})
         assert not _rollup_path().exists()
 
+    def test_lock_timeout_drops_the_count_without_replaying_it(
+        self, monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]
+    ) -> None:
+        _on_day(monkeypatch, "2026-11-16")
+        assert telemetry_rollup.LOCK_TIMEOUT_SECONDS == 0.5
+        unavailable = Mock(side_effect=telemetry_rollup.LockUnavailable)
+        with monkeypatch.context() as busy:
+            busy.setattr(telemetry_rollup, "record", unavailable)
+            telemetry.capture_cli_command("status")  # timeout never escapes capture
+        unavailable.assert_called_once()
+        assert not _rollup_path().exists()
+
+        telemetry.capture_cli_command("status")
+        state = json.loads(_rollup_path().read_text(encoding="utf-8"))
+        assert state["days"]["2026-11-16"]["counts"]["cmd_status"] == 1
+        assert sent == []
+
     def test_nothing_is_recorded_or_sent_when_disabled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2289,7 +2307,10 @@ class TestUsageRollup:
         child_code = (
             "import json, os, sys\n"
             + _sentinel_wait_snippet(sentinel)
-            + "from ouroboros import telemetry\n"
+            + "from ouroboros import telemetry, telemetry_rollup\n"
+            # Test successful admission under contention; default-budget
+            # timeout/drop behavior is covered separately.
+            "telemetry_rollup.LOCK_TIMEOUT_SECONDS = 10.0\n"
             "telemetry._utc_day = lambda: '2026-11-17'\n"
             "out = Path(sys.argv[1])\n"
             "def post(batch):\n"

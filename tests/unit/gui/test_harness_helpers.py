@@ -37,13 +37,8 @@ def test_run_result_does_not_depend_on_the_code_page(tmp_path: Path, monkeypatch
     worktree = tmp_path / "문서" / "orch_1"
     _git(project, "worktree", "add", "-q", "-b", "ooo/run", str(worktree))
     (worktree / "a.txt").write_text("a")
-    real = subprocess.run
-
-    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        # Korean Windows decodes text output as CP949 unless an encoding is named.
-        return real(argv, **{"encoding": "cp949", **kwargs})  # type: ignore[call-overload]
-
-    monkeypatch.setattr(subprocess, "run", run)
+    # Exercise the shared workspace runner with Korean Windows defaults.
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp949")
 
     result = harness._run_result(str(project), "orch_1")
 

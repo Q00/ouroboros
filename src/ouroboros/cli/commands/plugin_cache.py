@@ -13,11 +13,13 @@ installs already follow.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 import hashlib
 import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import subprocess
 
 # `git clone` reaches the network, so it gets a generous ceiling; `git rev-parse`
@@ -124,6 +126,22 @@ def url_cache_destination(cache_root: Path, repo_url: str) -> Path:
     return cache_root / sanitized
 
 
+def _retry_readonly_unlink(func: Callable[..., object], path: str, exc: BaseException) -> None:
+    """Retry deletion once for a read-only Windows file with no other links."""
+    if os.name != "nt" or func is not os.unlink or not isinstance(exc, PermissionError):
+        return
+    with suppress(OSError):
+        info = os.lstat(path)
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+            and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            os.chmod(path, stat.S_IWRITE)
+            os.unlink(path)
+
+
 def stage_url_cache_refresh(clone: Callable[[Path], str], clone_dest: Path) -> str:
     """Refresh ``clone_dest`` from a staged clone; keep the old cache on failure.
 
@@ -186,6 +204,6 @@ def stage_url_cache_refresh(clone: Callable[[Path], str], clone_dest: Path) -> s
 
     # The old cache is gone from its live path; dropping the backup is
     # best-effort cleanup, not a correctness step.
-    if backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+    if backup_used:
+        shutil.rmtree(backup, onexc=_retry_readonly_unlink)
     return git_sha

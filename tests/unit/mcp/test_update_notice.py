@@ -389,6 +389,33 @@ class TestBackgroundRefresh:
 
 
 class TestAppendCachedUpdateNotice:
+    @pytest.mark.parametrize(
+        ("installed", "channel", "latest"),
+        [
+            ("0.65.10", "latest_version", "0.65.11"),
+            ("0.65.10rc1", "latest_version_pre", "0.65.10rc2"),
+        ],
+    )
+    def test_default_server_instructions_fit_with_the_complete_notice(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        installed: str,
+        channel: str,
+        latest: str,
+    ) -> None:
+        from ouroboros.backends import render_mcp_server_instructions
+
+        _pin_installed(monkeypatch, installed)
+        _write_cache(tmp_path, monkeypatch, {channel: latest, "timestamp": time.time()})
+        base = render_mcp_server_instructions()
+        combined = update_notice.append_cached_update_notice(base)
+
+        notice = update_notice.cached_update_notice()
+        assert notice is not None
+        assert combined == f"{base}\n\n{notice}\n"
+        assert len(combined.encode("utf-8")) < 2048
+
     def test_appends_notice_after_blank_line(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
