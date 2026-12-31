@@ -3760,14 +3760,6 @@ class CodexCliRuntime:
 
         process_group_id = self._process_group_id(process)
 
-        # Feed prompt via stdin to avoid OS ARG_MAX limits (~262KB on macOS).
-        # Runtimes that accept prompt as a CLI arg (e.g. opencode) skip this.
-        process_stdin = getattr(process, "stdin", None)
-        if composed_prompt and process_stdin is not None and self._feeds_prompt_via_stdin():
-            process_stdin.write(composed_prompt.encode("utf-8"))
-            await process_stdin.drain()
-            process_stdin.close()
-
         control_state = {
             "handle": current_handle,
             "process_id": getattr(process, "pid", None),
@@ -3790,6 +3782,14 @@ class CodexCliRuntime:
         )
 
         try:
+            stdin = getattr(process, "stdin", None)
+            if composed_prompt and stdin is not None and self._feeds_prompt_via_stdin():
+                # An early exit can close the pipe. Collect the child's actual outcome below.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    stdin.write(composed_prompt.encode("utf-8"))
+                    await stdin.drain()
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    stdin.close()
             if process.stdout is not None:
                 async for line in self._iter_stream_lines(
                     process.stdout,

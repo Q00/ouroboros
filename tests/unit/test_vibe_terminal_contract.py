@@ -158,3 +158,35 @@ async def test_vibe_interleaved_worker_answers(worker):
     completed = [assistant, *[m async for m in answered]]
     await _check_terminal(missing, 0, "MissingAssistantResponse")
     await _check_terminal(completed, 0, None)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resumed"])
+async def test_vibe_exit_before_reading_stdin(tmp_path, resume):
+    exe = tmp_path / "vibe"
+    exe.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("vibe fixture")
+elif "--resume=demo" in sys.argv or not {resume}:
+    sys.exit(3)
+else:
+    sys.stdin.read()
+    print({json.dumps(ANSWER)!r})
+""")
+    exe.chmod(0o700)
+    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path)
+    handle = None
+    if resume:
+        first = [m async for m in runtime.execute_task("first")]
+        handle = first[-1].resume_handle
+        assert handle.native_session_id == "demo"
+
+    (result,) = [m async for m in runtime.execute_task("x" * 524288, resume_handle=handle)]
+    assert result.is_final and result.is_error
+    assert result.data["error_type"] == "VibeCliError"
+    assert result.data["returncode"] == 3
+    if resume:
+        await _check_terminal([result], 3, "VibeCliError")
+        assert handle.runtime_event_type == "run.completed"
+    else:
+        assert result.resume_handle is None
