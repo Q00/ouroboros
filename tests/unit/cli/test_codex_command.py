@@ -1636,25 +1636,43 @@ class TestCodexDoctor:
 
         assert any(expected_failure in failure for failure in failures)
 
+    @pytest.mark.parametrize("native_windows", [True, False], ids=["windows", "posix"])
+    @pytest.mark.parametrize(
+        "command", ["ouroboros.exe", "ouroboros", "/home/user/.local/bin/ouroboros"]
+    )
     def test_check_auto_dispatch_surface_reports_direct_ouroboros_without_mcp_import(
         self,
         tmp_path: Path,
+        native_windows: bool,
+        command: str,
     ) -> None:
         codex_dir = tmp_path / ".codex"
         self._write_healthy_codex_surface(codex_dir)
         (codex_dir / "config.toml").write_text(
             "[mcp_servers.ouroboros]\n"
-            'command = "/home/user/.local/bin/ouroboros"\n'
+            f'command = "{command}"\n'
             'args = ["mcp", "serve", "--runtime", "codex", '
             '"--llm-backend", "codex"]\n',
             encoding="utf-8",
         )
 
-        with patch("ouroboros.cli.commands.codex.importlib.util.find_spec", return_value=None):
-            failures = _check_auto_dispatch_surface(codex_dir)
+        with (
+            patch("ouroboros.cli.windows_codex_mcp.is_native_windows", return_value=native_windows),
+            patch.object(codex_command, "_command_matches_path_program", return_value=True),
+            patch("ouroboros.cli.commands.codex.importlib.util.find_spec", return_value=None),
+        ):
+            (failure,) = _check_auto_dispatch_surface(codex_dir)
 
-        assert any("cannot import `mcp`" in failure for failure in failures)
-        assert any("--mcp-mode stdio" in failure for failure in failures)
+        assert "cannot import `mcp`" in failure
+        assert "ouroboros-ai[mcp]" in failure
+        if native_windows:
+            assert "ouroboros setup --runtime codex --mcp-mode http" in failure
+            assert "loopback server" in failure
+            assert "WSL 2" in failure
+            assert "--mcp-mode stdio" not in failure
+        else:
+            assert "ouroboros setup --runtime codex --mcp-mode stdio" in failure
+            assert "--mcp-mode http" not in failure
 
     def test_check_auto_dispatch_surface_accepts_direct_ouroboros_with_mcp_import(
         self,
