@@ -159,6 +159,25 @@ def test_codex_model_capacity_without_http_status_backs_off() -> None:
 
 
 @pytest.mark.parametrize(
+    ("content", "data", "delay"),
+    [
+        ("Selected model is at capacity.", {"error": "Tests failed"}, 0),
+        ("Tests failed", {"error": "Selected model is at capacity."}, 60),
+        ("Tests failed", {"error": {"message": "Selected model is at capacity."}}, 60),
+        ("Selected model is at capacity.", {}, 60),
+    ],
+)
+def test_capacity_is_read_from_the_error_not_the_workers_text(
+    content: str, data: dict[str, object], delay: int
+) -> None:
+    message = AgentMessage(type="result", content=content, data={"subtype": "error", **data})
+    result = ACExecutionResult(
+        ac_index=0, ac_content="ac", success=False, error=content, messages=(message,)
+    )
+    assert retry_hints.throttle_retry_delay(result, 1) == delay
+
+
+@pytest.mark.parametrize(
     ("kind", "subtype", "content"),
     [
         ("assistant", "error", "Selected model is at capacity."),

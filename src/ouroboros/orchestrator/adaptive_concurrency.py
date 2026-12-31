@@ -64,10 +64,11 @@ _CONCURRENCY_PRESSURE_PATTERN = re.compile(
     r"|(?:request\s+)?concurrenc(?:y|ies)\s+(?:limit|cap|maximum|exceeded|reached)"
     r"|(?:limit|cap|maximum)\s+(?:for\s+)?concurrent\s+requests?"
     r"|concurrent\s+requests?\s+(?:exceeded|rejected)"
-    r"|\Aselected\s+model\s+is\s+at\s+capacity"
     r"|rate\s*limit(?:ed|\s+(?:exceeded|reached))?)\b",
     re.IGNORECASE,
 )
+
+_MODEL_AT_CAPACITY = re.compile(r"\s*selected\s+model\s+is\s+at\s+capacity\b", re.IGNORECASE)
 
 log = get_logger(__name__)
 
@@ -142,7 +143,17 @@ def _is_concurrency_pressure_message(message: AgentMessage) -> bool:
         for metadata in metadata_rows
     ):
         return True
-    return _CONCURRENCY_PRESSURE_PATTERN.search(message.content) is not None
+    if _CONCURRENCY_PRESSURE_PATTERN.search(message.content) is not None:
+        return True
+    # A worker turn can carry its own text next to the error. Only the error says
+    # why it failed; the text stands in for it when a runtime reports no other.
+    errors = [
+        error
+        for field in ("error", "message")
+        for metadata in metadata_rows
+        if isinstance(error := metadata.get(field), str) and error.strip()
+    ]
+    return _MODEL_AT_CAPACITY.match(errors[0] if errors else message.content) is not None
 
 
 def classify_backend_pressure(
