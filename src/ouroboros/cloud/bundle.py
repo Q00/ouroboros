@@ -14,6 +14,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from ouroboros.cloud.limits import MAX_STATE_BYTES
 from ouroboros.cloud.state import CloudState, CloudStateStore, _reject_nonstandard_json
 from ouroboros.runtime.child_env import build_child_env
 
@@ -82,6 +83,9 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
     patch = files.get(_PATCH_NAME)
     state.execution_approved = False
     files[_STATE_NAME] = _json_bytes(state.to_dict())
+    # Revoking approval can grow the encoded checkpoint by one byte.
+    if len(files[_STATE_NAME]) > MAX_STATE_BYTES:
+        raise ValueError(f"cloud state exceeds the {MAX_STATE_BYTES}-byte resource ceiling")
 
     if destination.exists() and not destination.is_dir():
         raise ValueError("cloud import workspace must be a directory")
@@ -122,6 +126,8 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
                 target.mkdir(parents=True, exist_ok=True)
                 for path, payload in targets.items():
                     _write_regular_file(path, payload)
+                # Final validation is part of the import transaction.
+                store.load()
             except BaseException as exc:
                 if journal_path.is_file() or journal_path.is_symlink():
                     try:
@@ -141,8 +147,6 @@ def import_bundle(bundle: str | Path, workspace: str | Path) -> Path:
                 except BaseException as restore_error:
                     exc.add_note(f"cloud import target rollback failed: {restore_error}")
                 raise
-            # Re-read after the atomic state replacement as a final schema check.
-            store.load()
             if journal_path.exists():
                 journal_path.unlink()
                 _fsync_directory(journal_path.parent)
@@ -501,8 +505,6 @@ def _validate_patch_payload(patch: bytes) -> None:
                 raise ValueError("cloud patch cannot create or modify symbolic links")
             continue
         for path in _patch_header_paths(line):
-            if path in {"/dev/null", "nul", "NUL"}:
-                continue
             windows_path = PureWindowsPath(path)
             if (
                 Path(path).is_absolute()
@@ -512,7 +514,11 @@ def _validate_patch_payload(patch: bytes) -> None:
                 or ".." in Path(path).parts
                 or ".." in windows_path.parts
                 or any(":" in part for part in windows_path.parts)
-                or any(PureWindowsPath(part).is_reserved() for part in windows_path.parts)
+                or any(
+                    PureWindowsPath(part).is_reserved()
+                    and not (os.name == "posix" and part.casefold() == "nul")
+                    for part in windows_path.parts
+                )
             ):
                 raise ValueError("cloud patch contains an unsafe path")
             if windows_path.parts and windows_path.parts[0].casefold() == ".ouroboros-cloud":
@@ -536,7 +542,7 @@ def _patch_paths(patch: bytes) -> list[str]:
             fallback = ()
             paths.extend(names)
     paths.extend(fallback)  # Binary and mode-only changes lack ---/+++.
-    return list(dict.fromkeys(p for p in paths if p not in {"/dev/null", "nul", "NUL"}))
+    return list(dict.fromkeys(paths))
 
 
 def _patch_header_lines(patch: bytes) -> tuple[bytes, ...]:
@@ -578,7 +584,12 @@ def _patch_header_paths(line: bytes) -> tuple[str, ...]:
         tokens = _diff_path_pair(line.removeprefix(b"diff --git "))
     elif line.startswith((b"--- ", b"+++ ")):
         # Git terminates an unquoted filename containing spaces with a tab.
-        tokens = (line[4:].partition(b"\t")[0],)
+        token = line[4:].partition(b"\t")[0]
+        # Only the unprefixed Git sentinel denotes a missing file. On
+        # POSIX, a/nul and b/NUL are real entries that need pre-images.
+        if token == b"/dev/null":
+            return ()
+        tokens = (token,)
     else:
         for prefix in (b"rename from ", b"rename to ", b"copy from ", b"copy to "):
             if line.startswith(prefix):
@@ -831,7 +842,7 @@ def _write_regular_file(path: Path, payload: bytes, *, mode: int | None = None) 
         raise ValueError("bundle target must be a regular file")
     if mode is None:
         mode = 0o755 if path.name == _BOOTSTRAP_NAME else 0o600
-    fd, temporary = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".ooo-", suffix=".tmp", dir=path.parent)
     try:
         with open(fd, "wb", closefd=True) as stream:
             stream.write(payload)

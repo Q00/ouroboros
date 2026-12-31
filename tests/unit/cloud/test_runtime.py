@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import os
 from pathlib import Path
 import random
 import stat
@@ -625,7 +626,10 @@ def test_bundle_import_rolls_back_patch_when_apply_raises_after_mutation(
 
 @pytest.mark.parametrize("prefix_setting", ["diff.mnemonicPrefix", "diff.noprefix"])
 @pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "new-file"])
-@pytest.mark.parametrize("filename", ["é.txt", "report draft.txt"])
+@pytest.mark.parametrize(
+    "filename",
+    ["é.txt", "report draft.txt", "nul", "NUL", pytest.param("r" * 245, id="245-byte-name")],
+)
 def test_bundle_import_recovers_path_after_target_write_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -633,6 +637,15 @@ def test_bundle_import_recovers_path_after_target_write_failure(
     tracked: bool,
     filename: str,
 ) -> None:
+    if os.name == "nt" and filename.lower() == "nul":
+        pytest.skip("NUL is a reserved device on Windows")
+    if len(filename) == 245:
+        if os.name != "posix":
+            pytest.skip("Near-limit filename test requires POSIX path limits")
+        limit = os.pathconf(tmp_path, "PC_NAME_MAX")
+        if 0 < limit < len(filename):
+            pytest.skip("Filesystem does not support a 245-byte filename")
+
     cloud = tmp_path / "cloud"
     local = tmp_path / "local"
     _git_repo(cloud)
@@ -654,7 +667,9 @@ def test_bundle_import_recovers_path_after_target_write_failure(
     if filename == "é.txt":
         assert b'"a/\\303\\251.txt"' in patch
     else:
-        assert b"diff --git a/report draft.txt b/report draft.txt" in patch
+        assert f"diff --git a/{filename} b/{filename}".encode() in patch
+    if not tracked:
+        assert b"--- /dev/null" in patch
 
     original_write = bundle_module._write_regular_file
 
@@ -672,7 +687,8 @@ def test_bundle_import_recovers_path_after_target_write_failure(
         assert (local / filename).read_text(encoding="utf-8") == "base\n"
     else:
         assert not (local / filename).exists()
-    assert not (local / "Ã©.txt").exists()
+    if filename == "é.txt":
+        assert not (local / "Ã©.txt").exists()
     assert bundle_module._patch_paths(patch) == [filename]
 
 
