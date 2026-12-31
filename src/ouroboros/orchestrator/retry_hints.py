@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import re
@@ -285,7 +285,7 @@ _PYTEST_CLOCK = r"(?: \(\d+:\d{2}:\d{2}\))?"
 # value under test, and removing it would hide a worker's progress. That includes the
 # time after a listed test, a log line's timestamp and generated names in a temp
 # directory: a repeat that differs only there costs the remaining attempts, never a fix in progress.
-_RUN_NOISE = (
+_RUN_NOISE: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
     # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
     (
         re.compile(rf"(?m)^({_PYTEST_COUNTS}|Ran \d+ tests?) in \d+(?:\.\d+)?s{_PYTEST_CLOCK}$"),
@@ -314,10 +314,11 @@ _RUN_NOISE = (
     ),
     (
         re.compile(
-            r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}\n +Duration  \d+(?:\.\d+)?m?s \(transform \d+(?:\.\d+)?m?s"
-            r"(?:, (?:setup|collect|import|tests|environment|prepare|typecheck) \d+(?:\.\d+)?m?s)+\)$"
+            r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}\n +Duration  \d+(?:\.\d+)?m?s (?=\(transform \d+(?:\.\d+)?m?s"
+            r"(?:, (?:setup|collect|import|tests|environment|prepare|typecheck) \d+(?:\.\d+)?m?s)+\)$)(.*)"
         ),
-        "",
+        # Which phases ran is part of the result.
+        lambda summary: re.sub(r" \d+(?:\.\d+)?m?s", "", summary[1]),
     ),
     (re.compile(r"(?m)^( *(?:not )?ok \d+.*\n +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
     (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
@@ -398,13 +399,15 @@ class AttemptLog:
                 fingerprint = output_fingerprint(outcome.output_tail)
             reason = _sanitize_fragment(outcome.reason or "", criterion)
         else:
+            # A worker that ends without an error says in its last message what failed.
+            detail = result.error or result.final_message or ""
             if package_repair(result) is None:
                 verdict = result.atomic_verifier_verdict
                 observed = (
-                    _without_run_noise(result.error or ""),
+                    _without_run_noise(detail),
                     verdict.reasons if verdict is not None else (),
                 )
-            output = _sanitize_fragment(package_repair(result) or result.error or "", criterion)
+            output = _sanitize_fragment(package_repair(result) or detail, criterion)
             reason = ""
         # The output is redacted already: never cut it first.
         excerpt = output[-_MAX_LOG_ENTRY_CHARS:]

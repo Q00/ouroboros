@@ -160,6 +160,10 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "   Start at  10:00:00\n   Duration  200ms (logout 2ms)",
         ),
         ("got:\n=== login ===", "got:\nlogin"),
+        (
+            "   Start at  10:00:00\n   Duration  900ms (transform 9ms, setup 2ms)",
+            "   Start at  10:00:00\n   Duration  900ms (transform 9ms, tests 2ms)",
+        ),
         # Whole outputs of 2,000 characters: the time grew by one, the count lost one.
         (
             "12 mismatches\n" + "x" * 1965 + "\n1 failed in 9.90s\n\n\n",
@@ -682,6 +686,41 @@ def test_a_failure_named_before_a_long_removed_command_is_compared() -> None:
         log.record(0, failed("test_login"), spec)
         log.record(0, failed(second), spec)
         assert log.is_stuck(0) is stuck
+
+
+def test_a_last_message_stands_in_for_a_missing_error() -> None:
+    def failed(message: str) -> ACExecutionResult:
+        return ACExecutionResult(
+            ac_index=0,
+            ac_content="ac",
+            success=False,
+            final_message=message,
+            outcome=ACExecutionOutcome.FAILED,
+        )
+
+    messages = ("permission denied: a.csv", "permission denied: b.csv", "permission denied: b.csv")
+    log = AttemptLog()
+    log.record(0, failed(messages[0]))
+    log.record(0, failed(messages[1]))
+    assert not log.is_stuck(0)
+    assert "a.csv" in log.render_earlier(0)
+
+    log.record(0, failed(messages[2]))
+    assert log.is_stuck(0)
+
+
+def test_a_last_message_shows_no_hidden_value() -> None:
+    result = ACExecutionResult(
+        ac_index=0,
+        ac_content="ac",
+        success=False,
+        final_message=f"ran {SPEC.verify_command}",
+        outcome=ACExecutionOutcome.FAILED,
+    )
+    log = AttemptLog()
+    log.record(0, result, SPEC)
+    log.record(0, result, SPEC)
+    assert "run-hidden-check" not in log.render_earlier(0)
 
 
 def test_a_verifier_reason_that_changes_is_progress() -> None:
