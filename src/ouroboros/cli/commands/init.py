@@ -589,6 +589,13 @@ async def _run_interview(
         if has_pending_batch(state):
             print_error("This interview has a pending question batch; resume it in the MCP host.")
             raise typer.Exit(code=1)
+        # The free-text loop generates a new question. Saving it over a pending
+        # choice would leave the original presentation bound to different text.
+        if state.rounds:
+            last = state.rounds[-1]
+            if last.user_response is None and last.first_question_presentation is not None:
+                print_error("Answer the pending choice in the MCP host before resuming in the CLI.")
+                raise typer.Exit(code=1)
     else:
         print_info("Starting new interview session...")
         state_result = await engine.start_interview(initial_context)
