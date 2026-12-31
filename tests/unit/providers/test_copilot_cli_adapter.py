@@ -12,11 +12,20 @@ from unittest.mock import patch
 import pytest
 
 from ouroboros.config._model_defaults import DEFAULT_OPUS_MODEL
-from ouroboros.copilot.model_discovery import CopilotModel
+from ouroboros.copilot.model_discovery import _FALLBACK_MODELS, CopilotModel
 from ouroboros.core.errors import ProviderError
 from ouroboros.providers.base import CompletionConfig, Message, MessageRole
 from ouroboros.providers.codex_cli_stream import DEFAULT_CLI_COMPLETION_TIMEOUT_SECONDS
 from ouroboros.providers.copilot_cli_adapter import CopilotCliLLMAdapter
+
+
+@pytest.fixture(autouse=True)
+def _no_live_model_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Map model names without asking the catalog of whoever is logged in to ``gh``."""
+    monkeypatch.setattr(
+        "ouroboros.copilot.model_discovery.list_copilot_models",
+        lambda **_: list(_FALLBACK_MODELS),
+    )
 
 
 class _FakeStream:
