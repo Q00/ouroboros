@@ -1,6 +1,7 @@
 """Exercise the packaged interview through the configured Vibe worker."""
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -287,9 +288,9 @@ async def test_local_turn_after_exit_without_native_id(vibe):
 
 @pytest.mark.parametrize("backend", ["gemini", "codex"])
 @pytest.mark.parametrize("prior", [False, True])
-@pytest.mark.parametrize("result_only", [False, True])
+@pytest.mark.parametrize("shape", ["full", "final", "bare_retry", "bare"])
 async def test_saved_question_failure_and_retry_stay_local(
-    vibe_worker, tmp_path, monkeypatch, backend, prior, result_only
+    vibe_worker, tmp_path, monkeypatch, backend, prior, shape
 ):
     from tests.unit.mcp.tools.test_interview_persists_session_on_failure import _FakeInterviewEngine
 
@@ -297,11 +298,14 @@ async def test_saved_question_failure_and_retry_stay_local(
     runtime = create_agent_runtime(
         backend="vibe", cwd=tmp_path, cli_path=cli, llm_backend=backend, permission_mode="default"
     )
-    if result_only:
+    if shape != "full":
         dispatch = runtime._skill_dispatcher
 
         async def final_only(request, handle):
-            return (await dispatch(request, handle))[-1:]
+            final = (await dispatch(request, handle))[-1]
+            if shape == "bare" or (shape == "bare_retry" and not request.first_argument):
+                final = replace(final, resume_handle=None)
+            return (final,)
 
         runtime._skill_dispatcher = final_only
     handler = InterviewHandler(
@@ -324,7 +328,7 @@ async def test_saved_question_failure_and_retry_stay_local(
     assert (tmp_path / f"interview_{session}.json").exists()
     restored = RuntimeHandle.from_dict(first.resume_handle.to_session_state_dict())
     *calls, retry = [m async for m in runtime.execute_task("ooo interview", resume_handle=restored)]
-    if result_only:
+    if shape != "full":
         assert not calls
     else:
         assert calls[0].data["tool_input"]["session_id"] == session

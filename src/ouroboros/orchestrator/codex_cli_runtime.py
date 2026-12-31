@@ -1919,7 +1919,7 @@ class CodexCliRuntime:
         )
 
     def _settled_skill_result(
-        self, request: Resolved, messages: tuple[AgentMessage, ...]
+        self, request: Resolved, handle: RuntimeHandle | None, messages: tuple[AgentMessage, ...]
     ) -> tuple[AgentMessage, ...] | None:
         """Return a final local outcome when no recovery or fallback applies."""
         return None
@@ -1970,7 +1970,7 @@ class CodexCliRuntime:
             return None
 
         if dispatched_messages:
-            settled = self._settled_skill_result(intercept, dispatched_messages)
+            settled = self._settled_skill_result(intercept, current_handle, dispatched_messages)
             if settled is not None:
                 return settled
 

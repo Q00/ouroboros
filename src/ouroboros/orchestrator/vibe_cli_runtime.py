@@ -22,6 +22,7 @@ from ouroboros.orchestrator.codex_cli_runtime import (
     _CodexItemCorrelationScope,
     _CodexToolCall,
 )
+from ouroboros.orchestrator.interview_session import InterviewSessionTransition
 from ouroboros.orchestrator.runtime_drift import DRIFT_EPOCH_UNKNOWN
 from ouroboros.router import Resolved
 from ouroboros.runtime.child_env import DEFAULT_OUROBOROS_STRIP_KEYS, build_child_env
@@ -211,9 +212,22 @@ class VibeCliRuntime(CodexCliRuntime):
         return tuple(self._local_message(m) for m in messages)
 
     def _settled_skill_result(
-        self, request: Resolved, messages: tuple[AgentMessage, ...]
+        self, request: Resolved, handle: RuntimeHandle | None, messages: tuple[AgentMessage, ...]
     ) -> tuple[AgentMessage, ...] | None:
-        # A dispatcher may omit the tool call. Only the router identifies the command.
+        # A dispatcher may omit both the tool call and the outgoing handle.
+        if request.mcp_tool not in {"ouroboros_generate_seed", "ouroboros_interview"}:
+            return None
+        final = messages[-1]
+        if final.is_final and final.resume_handle is None:
+            restored = InterviewSessionTransition(request, handle).resume_handle(
+                final.data,
+                backend=self.runtime_backend,
+                cwd=self.working_directory,
+                approval_mode=self.permission_mode,
+            )
+            final = replace(final, resume_handle=restored)
+            messages = (*messages[:-1], final)
+
         if request.mcp_tool == "ouroboros_generate_seed":
             error = self._extract_recoverable_dispatch_error(messages)
             if error and error.data.get("error_type") == "MCPToolError":
@@ -221,14 +235,10 @@ class VibeCliRuntime(CodexCliRuntime):
                 if isinstance(meta, Mapping) and meta.get("provider") == "deferred":
                     return messages
             return None
-        if request.mcp_tool != "ouroboros_interview":
-            return None
         if self._llm_backend != "deferred":
             error = self._extract_recoverable_dispatch_error(messages)
             if error is None:
-                return None
-            # A saved interview can be retried. Rebuild the retry arguments from
-            # the returned handle when the dispatcher omitted the tool input.
+                return messages
             for source in (
                 error.data,
                 error.data.get("mcp_args"),
@@ -240,7 +250,6 @@ class VibeCliRuntime(CodexCliRuntime):
                     return messages
             return None
 
-        final = messages[-1]
         if final.is_final and self._is_unscored_close(final):
             final = replace(
                 final,
