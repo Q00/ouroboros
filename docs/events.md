@@ -301,6 +301,9 @@ missing field as unknown. `ouroboros init list --summary` reads them.
 | `interview.started` | `surface` | `string?` | `console`, `mcp`, `cli_init`, `auto`, or `unknown` |
 | `interview.started` | `host` | `string?` | For a start inside an MCP request: the host family the server normalized from `clientInfo.name` (`claude_code`, `codex`, `opencode`, `other_known`, `unknown`); absent otherwise |
 | `interview.response.recorded` | `answer_source` | `string?` | `from_user`, `from_code`, `auto_confirmed`, `from_research`, `from_auto`, or `unknown` |
+| `interview.response.recorded` | `batch_submission_id` | `string?` | Each submission groups newly saved batch answers under one ID. Distinct IDs count submissions with at least one recorded response. If an event write fails after the answers are saved, a group can be incomplete or missing. Retrying the same answers does not recreate missing events. |
+| `interview.response.recorded` | `selected_count` | `int?` | Number of selected indices in this batch answer, zero for free text. |
+| `interview.response.recorded` | `input_chars` | `int?` | Unicode code points in submitted batch answer text before preview truncation, zero for selections. This measures payload length, not keystrokes. Use `answer_source` for attribution. Missing fields mean unmeasured. |
 | `interview.response.recorded` | `closure` | `object?` | CLI `init` only: the closure snapshot after scoring this answer |
 | `interview.response.emitted` | `closure` | `object?` | `start` and `answer` responses: the snapshot that led to asking this question instead of closing |
 | `interview.completed` | `closure` | `object?` | The snapshot that closed the interview |
