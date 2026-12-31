@@ -18,6 +18,13 @@ CLAUDE_SDK_PROFILE = "claude-sdk"
 CLAUDE_CLI_RUNTIME_BACKEND = "claude_mcp"
 CLAUDE_SDK_RUNTIME_BACKEND = "claude"
 
+CLAUDE_SDK_NOT_INSTALLED_MESSAGE = (
+    "Claude Agent SDK is not installed for the 'claude' runtime. "
+    "Install the claude extra of ouroboros-ai (claude-agent-sdk) in an "
+    "MCP 1.x environment separate from the MCP 2 server. For the native worker, "
+    "use --runtime claude-cli with the Claude Code CLI installed."
+)
+
 UNSUPPORTED_CLAUDE_SDK_MCP_MESSAGE = (
     "Unsupported package profiles: ouroboros-ai[mcp] requires MCP 2, while "
     "ouroboros-ai[claude] and ouroboros-ai[claude-sdk] require MCP 1.x. "

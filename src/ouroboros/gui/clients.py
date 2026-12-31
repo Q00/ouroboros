@@ -9,6 +9,7 @@ here writes a file: connecting goes through ``ouroboros setup`` (see
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import json
 import os
@@ -472,9 +473,24 @@ def _detect_installed() -> dict[str, str | None]:
         return {}
 
 
-def build_cards() -> list[ClientCard]:
-    """Inspect every known tool and return its card (read-only)."""
+def _sign_ins(installed: dict[str, str | None]) -> dict[str, SignIn | None]:
+    """Ask every installed tool at once: each answer costs a CLI start."""
+    present = [spec.id for spec in CLIENTS if installed.get(spec.id)]
+    if not present:
+        return {}
+    with ThreadPoolExecutor(max_workers=len(present)) as pool:
+        return dict(
+            zip(present, pool.map(lambda cid: _sign_in(cid, installed[cid]), present), strict=True)
+        )
+
+
+def build_cards(*, sign_in: bool = True) -> list[ClientCard]:
+    """Inspect every known tool and return its card (read-only).
+
+    ``sign_in=False`` skips the tools' own status commands, which start a CLI each.
+    """
     installed = _detect_installed()
+    sign_ins = _sign_ins(installed) if sign_in else {}
     default, stages = _runtime_assignment()
     cards: list[ClientCard] = []
     for spec in CLIENTS:
@@ -498,7 +514,7 @@ def build_cards() -> list[ClientCard]:
                 integration=integration,
                 is_default=default == spec.id,
                 stages=sorted(stage for stage, backend in stages.items() if backend == spec.id),
-                sign_in=_sign_in(spec.id, cli_path),
+                sign_in=sign_ins.get(spec.id),
             )
         )
     return cards
@@ -520,6 +536,18 @@ def list_clients(*, fresh: bool = False) -> list[dict[str, Any]]:
     return cards
 
 
+def summary() -> dict[str, int]:
+    """Counts for the overview, which polls: files only, no tool is started."""
+    cards = build_cards(sign_in=False)
+    states = [card.integration.state for card in cards]
+    return {
+        "total": len(cards),
+        "installed": sum(card.installed for card in cards),
+        "connected": states.count("connected"),
+        "attention": states.count("partial"),
+    }
+
+
 def invalidate() -> None:
     """Drop the cache after a setup or settings change."""
     global _cache
@@ -527,4 +555,12 @@ def invalidate() -> None:
         _cache = None
 
 
-__all__ = ["CLIENTS", "CLIENT_IDS", "ClientCard", "Integration", "invalidate", "list_clients"]
+__all__ = [
+    "CLIENTS",
+    "CLIENT_IDS",
+    "ClientCard",
+    "Integration",
+    "invalidate",
+    "list_clients",
+    "summary",
+]

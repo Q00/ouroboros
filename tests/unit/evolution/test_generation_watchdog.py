@@ -15,6 +15,7 @@ from ouroboros.config.models import RuntimeControlsConfig
 from ouroboros.core.errors import PersistenceError
 from ouroboros.events.base import BaseEvent
 from ouroboros.events.lineage import lineage_generation_failed, lineage_generation_phase_changed
+from ouroboros.evolution.loop_support import cancellation_message
 import ouroboros.evolution.watchdog as watchdog_module
 from ouroboros.evolution.watchdog import (
     WATCHDOG_CANCELLATION_MODE,
@@ -149,7 +150,7 @@ def _watchdog(
     *,
     lineage_id: str = "lin-watch",
     generation_number: int = 1,
-    execution_id: str = "exec-watch",
+    execution_id: str | None = "exec-watch",
     **control_overrides: Any,
 ) -> GenerationProgressWatchdog:
     control_values = {
@@ -804,7 +805,14 @@ async def test_watchdog_decision_survives_for_resume() -> None:
 async def test_parent_cancellation_cancels_watched_generation() -> None:
     """Cancelling the watchdog wrapper cancels the child generation task."""
     event_store = await _store()
-    watchdog = _watchdog(event_store, generation_idle_timeout_seconds=10)
+    # This test exercises task cancellation only; avoid the optional
+    # execution-scoped session discovery so scheduler load cannot consume the
+    # short start-up budget before the child task is created.
+    watchdog = _watchdog(
+        event_store,
+        execution_id=None,
+        generation_idle_timeout_seconds=10,
+    )
     child_cancelled = asyncio.Event()
 
     async def long_work() -> str:
@@ -822,12 +830,31 @@ async def test_parent_cancellation_cancels_watched_generation() -> None:
         return await long_work()
 
     parent = asyncio.create_task(watchdog.watch(tracked_long_work()))
-    await asyncio.wait_for(child_started.wait(), timeout=1)
+    await asyncio.wait_for(child_started.wait(), timeout=5)
     parent.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await parent
-    await asyncio.wait_for(child_cancelled.wait(), timeout=1)
+    await asyncio.wait_for(child_cancelled.wait(), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_timed_out_generation_can_say_which_limit_expired() -> None:
+    """The cancelled task records the expired limit, not an outside disconnect."""
+    watchdog = _watchdog(await _store(), execution_id=None, generation_idle_timeout_seconds=0.05)
+    messages: list[str] = []
+
+    async def stuck() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            messages.append(cancellation_message())
+            raise
+
+    with pytest.raises(GenerationWatchdogTimeout) as timeout:
+        await watchdog.watch(stuck())
+
+    assert messages == [f"Generation cancelled ({timeout.value.message})"]
 
 
 @pytest.mark.asyncio

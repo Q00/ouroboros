@@ -191,9 +191,7 @@ def test_lookup_converts_only_the_requested_command(telemetry_calls: list[object
         convert.reset_mock()
         root_help = CliRunner().invoke(cli_main.app, ["--help"])
         assert root_help.exit_code == 0
-        assert sorted(call.args[0].name for call in convert.call_args_list) == sorted(
-            registration.name for registration in cli_main._COMMANDS
-        )
+        assert convert.call_count == 0
 
 
 def test_table_names_membership_and_length_do_not_convert() -> None:
@@ -280,7 +278,10 @@ def test_import_failure_of_a_registered_command_is_not_masked(
     monkeypatch.setattr(
         cli_main,
         "_COMMANDS",
-        (*cli_main._COMMANDS, cli_main._Group("broken", "ouroboros.cli.commands._missing_module")),
+        (
+            *cli_main._COMMANDS,
+            cli_main._Group("broken", "ouroboros.cli.commands._missing_module"),
+        ),
     )
     group = typer.main.get_command(cli_main.app)
     ctx = typer.Context(group, info_name="ouroboros")
@@ -352,6 +353,14 @@ def test_version_imports_no_command_module(tmp_path: Path) -> None:
     assert not [m for m in _HEAVY_MODULES if m in modules]
     # The config loader (and with it the ``.env`` files) still loads at startup.
     assert "ouroboros.config.loader" in modules
+
+
+def test_root_help_imports_no_command_module(tmp_path: Path) -> None:
+    modules, stdout = _startup_modules(["--help"], tmp_path)
+
+    assert "workflow-ir" in stdout
+    assert not [m for m in modules if m.startswith("ouroboros.cli.commands.")]
+    assert not [m for m in _HEAVY_MODULES if m in modules]
 
 
 def test_subcommand_imports_only_its_own_command_module(tmp_path: Path) -> None:

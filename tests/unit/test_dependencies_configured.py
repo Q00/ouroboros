@@ -164,8 +164,8 @@ def test_mcp_claude_cli_and_sdk_profiles_have_explicit_contracts():
 
     assert optional_deps["mcp"] == ["mcp==2.3.0"]
     sdk_pins = [
-        "claude-agent-sdk==0.2.176",
-        "anthropic==2.3.0",
+        "claude-agent-sdk==0.2.190",
+        "anthropic==2.17.0",
         # SDK 0.2.144 dropped its own MCP 1.x ceiling; the profile contract
         # keeps the 1.x graph through this explicit pin.
         "mcp==1.28.1",

@@ -6,7 +6,7 @@ This module contains handlers for seed execution:
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 import inspect
 from pathlib import Path
@@ -37,6 +37,7 @@ from ouroboros.core.execution_preferences import (
     ResolvedExecutionPreferences,
     resolve_execution_preferences,
 )
+from ouroboros.core.project_identity import ProjectIdentityUnavailableError
 from ouroboros.core.project_paths import resolve_seed_project_path
 from ouroboros.core.security import InputValidator
 from ouroboros.core.seed import Seed, ac_texts
@@ -52,7 +53,11 @@ from ouroboros.evaluation.verification_artifacts import build_verification_artif
 from ouroboros.mcp.errors import MCPServerError, MCPToolError
 from ouroboros.mcp.job_manager import JobLinks, JobManager
 from ouroboros.mcp.tools._dashboard import resolve_dashboard_run_url
-from ouroboros.mcp.tools.background import job_work_error, start_background_tool_job
+from ouroboros.mcp.tools.background import (
+    BackgroundJobAcceptanceState,
+    job_work_error,
+    start_background_tool_job,
+)
 from ouroboros.mcp.tools.bridge_mixin import BridgeAwareMixin
 from ouroboros.mcp.tools.execution_preferences import persisted_execution_preferences
 from ouroboros.mcp.tools.job_observer import (
@@ -1758,7 +1763,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                     background_started = True
                     try:
 
-                        async def _mark_background_failed(error_message: str) -> Any:
+                        async def _mark_background_failed(error: str | Exception) -> Any:
                             """Persist fallback failure through Foundation B's terminal plan."""
                             acceptance_finalizations: list[dict[str, Any]] | None = None
                             try:
@@ -1780,24 +1785,23 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                                     execution_id=_tracker.execution_id,
                                     error=str(exc),
                                 )
-                            mark_failed_kwargs: dict[str, Any] = {
-                                "error_message": error_message,
-                            }
+                            mark_failed_kwargs: dict[str, Any] = {"error_message": str(error)}
+                            cause = error.__cause__ if isinstance(error, Exception) else None
+                            if (
+                                isinstance(cause, ProjectIdentityUnavailableError)
+                                and cause.git_query
+                            ):
+                                mark_failed_kwargs["error_details"] = {"git_query": cause.git_query}
                             try:
-                                supports_plan = (
-                                    "acceptance_finalizations"
-                                    in inspect.signature(_session_repo.mark_failed).parameters
-                                )
+                                parameters = inspect.signature(_session_repo.mark_failed).parameters
+                                supports_plan = "acceptance_finalizations" in parameters
                             except (TypeError, ValueError):
                                 supports_plan = False
                             if supports_plan:
-                                # An explicit empty plan is valid for historical
-                                # zero-root sessions and is rejected by current
-                                # EventStore sessions whose durable roots differ.
+                                # Historical zero-root sessions accept an empty plan.
+                                # Current sessions reject one when durable roots differ.
                                 mark_failed_kwargs["acceptance_finalizations"] = (
-                                    acceptance_finalizations
-                                    if acceptance_finalizations is not None
-                                    else []
+                                    acceptance_finalizations or []
                                 )
                             return await _session_repo.mark_failed(
                                 _tracker.session_id,
@@ -1826,7 +1830,7 @@ class ExecuteSeedHandler(BridgeAwareMixin):
                                     resume_blocked=result.error.details.get("resume_blocked"),
                                 )
                                 return
-                            mark_result = await _mark_background_failed(str(result.error))
+                            mark_result = await _mark_background_failed(result.error)
                             if mark_result.is_err:
                                 log.error(
                                     "mcp.tool.execute_seed.background_mark_failed_error",
@@ -2396,13 +2400,8 @@ class StartExecuteSeedHandler:
         # ``_subagent`` envelope without triggering a second
         # subagent_dispatched event.  Keyed by idempotency_key.
         self._idempotency_plugin_payload: dict[str, dict[str, Any]] = {}
-        # Per-key serialization lock so two concurrent handle() calls with
-        # the same idempotency_key dedupe correctly. Without this, both
-        # callers can miss the cache (entries are written *after* dispatch)
-        # and each enqueues a fresh execution. ``dict.setdefault`` is
-        # atomic in single-threaded asyncio so the lock-creation path is
-        # race-free; the lock is held across the cache check + dispatch +
-        # cache write so the second caller observes a populated cache.
+        # Serialize calls sharing an idempotency key so only one dispatches on a cache miss.
+        # In single-threaded asyncio, setdefault creates or gets the lock without a yield.
         self._idempotency_locks: dict[str, asyncio.Lock] = {}
 
     @property
@@ -2440,25 +2439,24 @@ class StartExecuteSeedHandler:
     async def handle(
         self,
         arguments: dict[str, Any],
+        *,
+        on_job_allocated: Callable[[str], None] | None = None,
+        acceptance_state: BackgroundJobAcceptanceState | None = None,
     ) -> Result[MCPToolResult, MCPServerError]:
-        # Serialize concurrent calls with the same idempotency_key so the
-        # check-cache / dispatch / write-cache sequence is atomic per key.
-        # Without this, two in-flight requests can both miss the cache and
-        # each enqueue a fresh execution, breaking the "second call with
-        # the same key does not enqueue" contract. ``setdefault`` is
-        # atomic in single-threaded asyncio (no ``await`` between the
-        # ``in`` check and insert), so lock-creation is race-free.
+        # Hold the per-key lock across the lookup, dispatch, and receipt write.
         raw_key_outer = arguments.get("idempotency_key")
         idem_key_outer = raw_key_outer.strip() if isinstance(raw_key_outer, str) else ""
         if idem_key_outer:
             lock = self._idempotency_locks.setdefault(idem_key_outer, asyncio.Lock())
             async with lock:
-                return await self._handle_inner(arguments)
-        return await self._handle_inner(arguments)
+                return await self._handle_inner(arguments, on_job_allocated, acceptance_state)
+        return await self._handle_inner(arguments, on_job_allocated, acceptance_state)
 
     async def _handle_inner(
         self,
         arguments: dict[str, Any],
+        on_job_allocated: Callable[[str], None] | None,
+        acceptance_state: BackgroundJobAcceptanceState | None,
     ) -> Result[MCPToolResult, MCPServerError]:
         # Idempotency short-circuit: if this exact key was previously
         # served, return the same metadata without enqueuing another
@@ -2781,6 +2779,8 @@ class StartExecuteSeedHandler:
                 execution_id=execution_id,
                 preserve_runner_result=auto_evaluate_enabled or check_package.keeps_runner_result(),
             ),
+            on_job_allocated=on_job_allocated,
+            acceptance_state=acceptance_state,
             work_fn=_runner,
             cancelled_text="Seed execution cancelled before restart work began.",
             detached_tool_name="ouroboros_start_execute_seed",

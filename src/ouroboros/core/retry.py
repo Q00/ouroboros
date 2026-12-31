@@ -48,6 +48,7 @@ BASE_TRANSIENT_PATTERNS: tuple[str, ...] = (
     "timeout",
     "timed out",
     "overloaded",  # Anthropic 529 overloaded_error
+    "model is at capacity",  # Codex: "Selected model is at capacity. Please try ..."
     "temporarily",  # "temporarily unavailable"
     "try again",
     "connection",  # connection reset / aborted / error
