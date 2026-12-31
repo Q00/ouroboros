@@ -506,6 +506,8 @@ def test_mcp_server_instructions_are_provider_neutral_and_budget_safe() -> None:
     assert "stuck" in text
     assert "consequential choice" in text
     assert "`ouroboros_generate_seed`" in text
+    assert "`ouroboros_pm_interview`" in text
+    assert "`ouroboros_start_evaluate`" in text
     assert 'Do not wait for the literal word "ooo"' in text
     # Guardrail: trivial work must not be force-routed through Ouroboros.
     assert "Do not route simple questions or small unambiguous edits" in text
