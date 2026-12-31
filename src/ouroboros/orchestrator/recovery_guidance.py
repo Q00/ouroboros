@@ -14,6 +14,10 @@ import json
 from typing import Any
 
 from ouroboros.events.base import BaseEvent
+from ouroboros.orchestrator.evidence.common import (
+    AttemptJudgmentContract,
+    validate_attempt_judgment_payload,
+)
 
 _STOP_HINTS = {
     "budget_exhausted": "Retry limit reached. Review the last attempt before retrying.",
@@ -89,6 +93,27 @@ def _final_failures(
     }
 
 
+def _judgment(
+    event: BaseEvent, session_id: str, execution_id: str
+) -> AttemptJudgmentContract | None:
+    """Read the verdict on one whole task, in the current or the historical form."""
+    if (
+        event.type not in ("execution.ac.attempt_judged", "execution.ac.outcome_finalized")
+        or event.aggregate_id != execution_id
+        or event.data.get("session_id", session_id) != session_id
+    ):
+        return None
+    try:
+        return validate_attempt_judgment_payload(
+            event.data,
+            event_type=event.type,
+            aggregate_id=execution_id,
+            expected_execution_id=execution_id,
+        )
+    except ValueError:
+        return None
+
+
 def recovery_guidance(
     events: Iterable[BaseEvent], *, session_id: str, execution_id: str
 ) -> str | None:
@@ -97,7 +122,8 @@ def recovery_guidance(
         return None
     terminal: BaseEvent | None = None
     stops: dict[int, BaseEvent] = {}
-    judgements: dict[int, BaseEvent] = {}
+    judgements: dict[int, tuple[BaseEvent, AttemptJudgmentContract]] = {}
+    attempted: set[int] = set()
     workers: dict[tuple[int, int], BaseEvent] = {}
     for event in events:
         if (
@@ -111,6 +137,19 @@ def recovery_guidance(
         data = event.data
         if event.aggregate_type != "execution" or data.get("execution_id") != execution_id:
             continue
+        judged = _judgment(event, session_id, execution_id)
+        if judged is not None:
+            known = judgements.get(judged.root_ac_index)
+            if known is None or _order(event) > _order(known[0]):
+                judgements[judged.root_ac_index] = event, judged
+            if judged.is_decomposed:
+                attempted.add(judged.root_ac_index)
+            continue
+        if event.type == "execution.verify.unverifiable" and data.get("session_id") == session_id:
+            checked = data.get("ac_index")
+            if type(checked) is int:
+                attempted.add(checked)
+            continue
         index = data.get("root_ac_index")
         attempt = data.get("retry_attempt")
         if type(index) is not int or not 0 <= index < 1_000_000:
@@ -118,17 +157,11 @@ def recovery_guidance(
         if type(attempt) is not int or attempt < 0:
             continue
         if event.aggregate_id == execution_id and data.get("session_id") == session_id:
-            if event.type == "execution.ac.recovery_exhausted" and data.get("success") is False:
-                target = stops
-            elif event.type == "execution.ac.attempt_judged" and not data.get(
-                "is_decomposed_child"
-            ):
-                target = judgements
-            else:
+            if event.type != "execution.ac.recovery_exhausted" or data.get("success") is not False:
                 continue
-            previous = target.get(index)
+            previous = stops.get(index)
             if previous is None or _order(event) > _order(previous):
-                target[index] = event
+                stops[index] = event
         elif (
             event.type in ("execution.session.failed", "execution.session.completed")
             and data.get("orchestrator_session_id") == session_id
@@ -141,6 +174,7 @@ def recovery_guidance(
             and type(data.get("ac_index")) is int
             and data.get("ac_index") == index
         ):
+            attempted.add(index)
             key = index, attempt
             previous = workers.get(key)
             if previous is None or _order(event) > _order(previous):
@@ -152,12 +186,12 @@ def recovery_guidance(
         key = index, stop.data["retry_attempt"]
         if final is not None and key not in final:
             continue
-        # A skipped dependent or a task that later succeeded is not a cause.
-        judgement = judgements.get(index)
+        # A dependent that never ran or a task that later succeeded is not a cause.
+        judgement = judgements[index][1] if index in judgements else None
         if judgement is not None and (
-            judgement.data.get("outcome") == "blocked"
-            or judgement.data.get("success") is True
-            or judgement.data["retry_attempt"] > stop.data["retry_attempt"]
+            (judgement.outcome == "blocked" and index not in attempted)
+            or judgement.success
+            or judgement.retry_attempt > stop.data["retry_attempt"]
         ):
             continue
         worker = workers.get(key)

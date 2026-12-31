@@ -122,15 +122,66 @@ def test_terminal_outcome_supersedes_attempts_reconciled_by_siblings() -> None:
     assert _hint(terminal, _worker(), *(_stop(i) for i in range(4))) == _hint(_stop(1))
 
 
-def test_blocked_dependent_and_recovered_attempt_are_not_causes() -> None:
-    failed = _stop()
-    judgement = failed.model_copy(update={"type": "execution.ac.attempt_judged"})
-    assert not _hint(
-        failed, judgement.model_copy(update={"data": {**judgement.data, "outcome": "blocked"}})
+def _judged(outcome: str, *, historical: bool = False, **metadata: object) -> BaseEvent:
+    data: dict[str, object] = {
+        "execution_id": _EXEC,
+        "session_id": _SESSION,
+        "root_ac_index": 0,
+        "retry_attempt": 2,
+        "success": outcome == "succeeded",
+        "outcome": outcome,
+    }
+    if not historical:
+        data |= {"attempt_number": 3, "is_decomposed": False, "is_decomposed_child": False}
+    return BaseEvent(
+        type="execution.ac." + ("outcome_finalized" if historical else "attempt_judged"),
+        aggregate_type="execution",
+        aggregate_id=_EXEC,
+        timestamp=_NOW + timedelta(seconds=1),
+        data={**data, **metadata},
     )
-    assert not _hint(
-        failed, judgement.model_copy(update={"data": {**judgement.data, "success": True}})
+
+
+def test_a_dependent_that_never_ran_is_not_a_cause() -> None:
+    assert not _hint(_stop(), _judged("blocked"))
+
+
+def test_a_task_that_ran_and_was_blocked_keeps_its_review_instruction() -> None:
+    stop = _stop(retry_termination_reason="not_retryable", human_handoff_required=True)
+    unverifiable = BaseEvent(
+        type="execution.verify.unverifiable",
+        aggregate_type="execution",
+        aggregate_id=_EXEC,
+        timestamp=_NOW,
+        data={"execution_id": _EXEC, "session_id": _SESSION, "ac_index": 0},
     )
+    composite = _judged("blocked", is_decomposed=True, is_decomposed_child=True)
+
+    for events in ((_worker(error="?"), _judged("blocked")), (unverifiable, _judged("blocked"))):
+        assert _hint(stop, *events).startswith("Task 1 — Review required.")
+    assert _hint(stop, composite).startswith("Task 1 — Review required.")
+
+
+@pytest.mark.parametrize(
+    "judged",
+    [
+        _judged("succeeded"),
+        _judged("succeeded", is_decomposed=True, is_decomposed_child=True),
+        _judged("succeeded", historical=True),
+    ],
+)
+def test_a_task_that_later_succeeded_is_not_a_cause(judged: BaseEvent) -> None:
+    assert not _hint(_stop(), judged)
+
+
+def test_an_invalid_or_foreign_judgment_does_not_hide_a_failure() -> None:
+    for judged in (
+        _judged("failed", success=True),
+        _judged("succeeded", attempt_number=9),
+        _judged("succeeded", session_id="previous"),
+        _judged("succeeded", execution_id="other"),
+    ):
+        assert _hint(_stop(), judged) == _hint(_stop())
 
 
 def test_stops_from_another_run_and_malformed_fields_do_not_become_guidance() -> None:
