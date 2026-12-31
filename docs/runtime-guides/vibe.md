@@ -124,8 +124,8 @@ the same Seed in both places. Suppose the Seed YAML sets
 `brownfield_context.target_dir` to `/work/app` and its only context reference
 is an existing directory with `role: primary` and `path: src`. Desktop
 requires `/work/app`, while a fresh CLI workflow defaults to `/work/app/src`.
-An expected artifact named `src/hello.py` would then be checked at
-`/work/app/src/src/hello.py`. To resolve `verify_cwd` and `expected_artifacts`
+A root-relative artifact path for `/work/app/src/hello.py` would then resolve
+to `/work/app/src/src/hello.py`. To resolve `verify_cwd` and `expected_artifacts`
 from the project root, run the workflow from `/work/app` and add
 `--project-dir .` to `ouroboros run workflow`. The Desktop handoff uses the
 open workspace and has no `--project-dir` option.
