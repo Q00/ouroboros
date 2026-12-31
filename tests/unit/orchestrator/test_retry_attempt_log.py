@@ -89,8 +89,10 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
         ),
         ("# todo 0\n# duration_ms 41.2", "# todo 0\n# duration_ms 39.8"),
         (
-            "   × adds\n   Start at  10:00:00\n   Duration  310ms (transform 20ms)",
-            "   × adds\n   Start at  10:00:09\n   Duration  402ms (transform 31ms)",
+            "   × adds\n   Start at  10:00:00\n   Duration  310ms "
+            "(transform 20ms, setup 0ms, collect 15ms, tests 3ms, environment 0ms, prepare 50ms)",
+            "   × adds\n   Start at  10:00:09\n   Duration  402ms "
+            "(transform 31ms, setup 0ms, collect 15ms, tests 4ms, environment 0ms, prepare 50ms)",
         ),
         (
             "not ok 1 - adds\n  ---\n  duration_ms: 1.23\n  type: 'test'",
@@ -143,6 +145,16 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
         ("FAILED suites/pytest-7/test.py", "FAILED suites/pytest-8/test.py"),
         ("diff /project/tmp/tmp.expected", "diff /project/tmp/tmp.received"),
         ("diff /tmp/tmp.expected", "diff /tmp/tmp.received"),
+        (
+            "   Duration  900ms (login 9ms)",
+            "   Duration  200ms (logout 2ms)",
+        ),
+        (
+            "   Start at  10:00:00\n   Duration  900ms (login 9ms)",
+            "   Start at  10:00:00\n   Duration  200ms (logout 2ms)",
+        ),
+        ("FAIL\tlatency\t0.900s", "FAIL\tlatency\t0.200s"),
+        ("Snapshots: 9 taken\nTime:  9 s", "Snapshots: 9 taken\nTime:  2 s"),
         (
             "   Duration  900ms (transform 9ms) (FAILED login)",
             "   Duration  900ms (transform 9ms) (FAILED logout)",
@@ -436,6 +448,21 @@ def test_two_ways_to_read_a_cut_are_both_searched(printed: str, layers: int) -> 
         printed = json.dumps(printed)
 
     assert "ECRET" not in worker_output_tail(f"{printed}\n", spec)
+
+
+@pytest.mark.parametrize("change", [str, str.lower, str.upper, str.swapcase])
+@pytest.mark.parametrize(
+    "colon", ["&colon;", "&nbsp;&colon;", "&nbsp:", "&co\nE   lon;", "&amp;colon;"]
+)
+def test_a_named_character_in_any_letter_case_leaks_nothing(colon: str, change: Any) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="check.py", output_assertion="expected:SECRET_42"
+    )
+    printed = change(f"expected{colon}SECRET_42")
+
+    for padding in (0, *range(1_975, 1_995)):
+        shown = worker_output_tail(f"{printed}\n" + "x" * padding, spec)
+        assert "SECRET" not in shown.upper()
 
 
 def test_every_reading_of_line_prefixes_is_searched() -> None:

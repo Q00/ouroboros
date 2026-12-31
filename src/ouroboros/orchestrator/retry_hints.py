@@ -291,7 +291,7 @@ _RUN_NOISE = (
         r"\1",
     ),
     # Go: "--- FAIL: TestX (0.01s)", and "FAIL example.com/x 0.312s" set with tabs.
-    (re.compile(r"(?m)^((?:FAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
+    (re.compile(r"(?m)^((?:(?:FAIL|exit status \d+)\nFAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
     (
         re.compile(
             r"(?m)^( *--- (?:FAIL|PASS|SKIP): (?:Test|Example|Fuzz|Benchmark)\S*) \(\d+\.\d{2}s\)$"
@@ -302,12 +302,17 @@ _RUN_NOISE = (
     # a program can report a measurement of its own under the same name.
     (
         re.compile(
-            r"(?m)^(Snapshots: +\d.*\n)Time: {2,}\d+(?:\.\d+)? m?s(?:, estimated \d+(?:\.\d+)? m?s)?$"
+            r"(?m)^(Snapshots: +(?:\d+ [a-z]+, )*\d+ total\n)Time: {2,}\d+(?:\.\d+)? m?s(?:, estimated \d+(?:\.\d+)? m?s)?$"
         ),
         r"\1",
     ),
-    (re.compile(r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}(?=\n +Duration  )"), ""),
-    (re.compile(r"(?m)^ +Duration  \d+(?:\.\d+)?m?s \((?:[a-z]+ \d+(?:\.\d+)?m?s(?:, )?)+\)$"), ""),
+    (
+        re.compile(
+            r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}\n +Duration  \d+(?:\.\d+)?m?s \(transform \d+(?:\.\d+)?m?s"
+            r"(?:, (?:setup|collect|import|tests|environment|prepare|typecheck) \d+(?:\.\d+)?m?s)+\)$"
+        ),
+        "",
+    ),
     (re.compile(r"(?m)^( *(?:not )?ok \d+.*\n +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
     (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
     # Object addresses.

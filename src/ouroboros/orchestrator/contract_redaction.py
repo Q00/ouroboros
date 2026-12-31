@@ -5,7 +5,9 @@ from __future__ import annotations
 import bisect
 from collections.abc import Callable, Iterable
 from enum import Enum
+import functools
 import html
+from html.entities import html5
 import itertools
 import json
 import re
@@ -53,6 +55,7 @@ _ESCAPED_SURROGATE_PAIR_RE = re.compile(
     r"\\u(?P<high>[dD][89aAbB][0-9a-fA-F]{2})\\u(?P<low>[dD][c-fC-F][0-9a-fA-F]{2})"
 )
 _NUMERIC_ENTITY_RE = re.compile(r"&#(?:(?P<decimal>\d+)|[xX](?P<hex>[0-9a-fA-F]+));?")
+_NAMED_ENTITY_RE = re.compile(r"&([a-zA-Z][a-zA-Z0-9]{1,31};?)")
 _ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\[xX][0-9a-fA-F]{2})+")
 _ESCAPED_OCTAL_RUN_RE = re.compile(r"(?:\\[0-7]{1,3})+")
 _PERCENT_BYTE_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
@@ -112,6 +115,30 @@ _UNSUPPORTED_TERMINAL_CONTROL_RE = re.compile(
 _MAX_HTML_ENTITY_DECODE_PASSES = 64
 
 
+@functools.cache
+def _entities_in_any_case() -> dict[str, str]:
+    """HTML's named characters by case-folded name, such as ``colon;`` for ``&COLON;``.
+
+    Where two names differ in case only, both stand for one letter in either case or
+    for marks. ``edot;`` is the exception, and there the letter is kept.
+    """
+    entities: dict[str, str] = {}
+    for name, char in html5.items():
+        known = entities.setdefault(name.casefold(), char)
+        if char.isalnum() and not known.isalnum():
+            entities[name.casefold()] = char
+    return entities
+
+
+def _decode_recased_entity(match: re.Match[str]) -> str:
+    """Decode a name as ``html.unescape`` does, whatever its letter case."""
+    entities, name = _entities_in_any_case(), match.group(1).casefold()
+    for end in range(len(name), 1, -1):
+        if name[:end] in entities:
+            return entities[name[:end]] + match.group(1)[end:]
+    return match.group(0)
+
+
 def _decode_html_entities(text: str) -> str | None:
     invalid = False
 
@@ -135,7 +162,7 @@ def _decode_html_entities(text: str) -> str | None:
         numeric_decoded = _NUMERIC_ENTITY_RE.sub(decode_numeric, decoded_text)
         if invalid:
             return None
-        decoded = html.unescape(numeric_decoded)
+        decoded = _NAMED_ENTITY_RE.sub(_decode_recased_entity, html.unescape(numeric_decoded))
         if decoded == decoded_text:
             return decoded_text
         decoded_text = decoded
