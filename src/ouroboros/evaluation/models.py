@@ -74,6 +74,8 @@ class CheckType(StrEnum):
     """The controller's recorded check package decision for one criterion, not a command."""
     SEED_COMMAND = "seed_command"
     """The verification command the Seed declares for one criterion."""
+    AUTHORED_CHECK = "evaluator_check"
+    """A check the evaluator wrote and Ouroboros ran, when nothing else checked a criterion."""
 
 
 COMMAND_CHECK_TYPES: tuple[CheckType, ...] = (
@@ -85,7 +87,9 @@ COMMAND_CHECK_TYPES: tuple[CheckType, ...] = (
 )
 """The checks Stage 1 runs as project commands; the same for every criterion."""
 
-CRITERION_CHECK_TYPES = frozenset({CheckType.CHECK_PACKAGE, CheckType.SEED_COMMAND})
+CRITERION_CHECK_TYPES = frozenset(
+    {CheckType.CHECK_PACKAGE, CheckType.SEED_COMMAND, CheckType.AUTHORED_CHECK}
+)
 """Evidence for one criterion only; never shared with the others."""
 
 
@@ -507,6 +511,22 @@ class EvaluationContext:
     # package decision, ``CheckType.CHECK_PACKAGE``). Stage 1 adds them to the
     # project command checks for this criterion only.
     recorded_checks: tuple[CheckResult, ...] = ()
+    # The product's other criteria, evaluated separately. A judge that sees only
+    # ``current_ac`` reads behavior another criterion requires as a violation.
+    other_criteria: tuple[str, ...] = ()
+
+
+def render_other_criteria(context: EvaluationContext) -> str:
+    """Name the criteria this one has to be read together with."""
+    if not context.other_criteria:
+        return ""
+    listed = "\n".join(f"- {text}" for text in context.other_criteria)
+    return (
+        "\n## Other Criteria of the Same Product (judged separately)\n"
+        f"{listed}\n"
+        "All criteria hold together. Behavior one of these requires is not a violation of "
+        "the criterion under review, and a gap in one of these is not a reason to fail it."
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -14,9 +14,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ouroboros.config import load_config
+from ouroboros.config.models import ExecutionConfig
 from ouroboros.core.errors import ConfigError
 from ouroboros.core.seed import AcceptanceCriterionSpec
 from ouroboros.evaluation.models import CheckResult, CheckType
+from ouroboros.orchestrator.verify_command_runner import VerifyRun, run_with_shell
 
 _OUTPUT_TAIL_CHARS = 500
 # Beyond this the output is not shown; the verdict still counts.
@@ -35,8 +37,8 @@ def _undecided(reason: str) -> CheckResult:
     )
 
 
-def _readable_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
-    """The end of the output without the hidden values, which are removed before the cut."""
+def _readable_tail(output: str, hidden: Sequence[str]) -> str:
+    """The end of the output without any hidden value of the Seed, removed before the cut."""
     from ouroboros.orchestrator.contract_redaction import (
         contains_transformed_hidden_contract_value,
         contains_unsupported_terminal_control,
@@ -44,7 +46,6 @@ def _readable_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
     )
     from ouroboros.orchestrator.decomposition_policy import redact_and_truncate_text
 
-    hidden = (spec.verify_command, spec.output_assertion)
     if (
         len(output) > _MAX_REDACTED_CHARS
         or contains_unsupported_terminal_control(output)
@@ -57,26 +58,27 @@ def _readable_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
     return readable[-_OUTPUT_TAIL_CHARS:]
 
 
-async def _run(
-    spec: AcceptanceCriterionSpec, root: str, shell: str, timeout_seconds: int
-) -> CheckResult:
+async def _observe(
+    spec: AcceptanceCriterionSpec,
+    root: str,
+    shell: str,
+    timeout_seconds: int,
+    artifacts: tuple[str, ...],
+) -> VerifyRun | str:
+    """Run one declared command, or return why it decided nothing."""
     from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
-    from ouroboros.orchestrator.verify_command_runner import run_with_shell
     from ouroboros.orchestrator.verify_cwd import bind_verify_command_cwd
-    from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
     from ouroboros.orchestrator.verify_shell import project_verify_environment
 
     assert spec.verify_command is not None
 
     def digest() -> str | None:
-        return ParallelACExecutor._workspace_content_digest(
-            root, expected_artifacts=spec.expected_artifacts
-        )
+        return ParallelACExecutor._workspace_content_digest(root, expected_artifacts=artifacts)
 
     before = digest()
     bound = bind_verify_command_cwd(root, spec)
     if bound.error is not None:
-        return _undecided(bound.error)
+        return bound.error
     try:
         run = await run_with_shell(
             (shell, "-c", spec.verify_command),
@@ -88,31 +90,42 @@ async def _run(
     finally:
         bound.close()
     if run.start_error is not None:
-        return _undecided("it could not start")
+        return "it could not start"
     if run.timed_out:
-        return _undecided(f"it did not finish in {timeout_seconds} seconds")
+        return f"it did not finish in {timeout_seconds} seconds"
     if run.returncode in _NOT_RUNNABLE:
-        return _undecided("the shell could not run it")
+        return "the shell could not run it"
     if before is None or digest() != before:
-        return _undecided("it changed the workspace, or the workspace could not be compared")
-    unmatched = bool(spec.output_assertion) and spec.output_assertion not in run.output
+        return "it changed the workspace, or the workspace could not be compared"
+    return run
+
+
+def _judge(
+    spec: AcceptanceCriterionSpec, observed: VerifyRun | str, root: str, hidden: Sequence[str]
+) -> CheckResult:
+    """Hold one observed run against what this criterion declares."""
+    from ouroboros.orchestrator.verify_gate_outcome import _missing_expected_artifacts
+
+    if isinstance(observed, str):
+        return _undecided(observed)
+    unmatched = bool(spec.output_assertion) and spec.output_assertion not in observed.output
     missing = _missing_expected_artifacts(spec.expected_artifacts, root)
-    passed = run.returncode == 0 and not unmatched and not missing
+    passed = observed.returncode == 0 and not unmatched and not missing
     outcome = "passed" if passed else "failed"
     reason = ""
-    if run.returncode == 0 and unmatched:
+    if observed.returncode == 0 and unmatched:
         reason = "without the declared output"
-    elif run.returncode == 0 and missing:
+    elif observed.returncode == 0 and missing:
         reason = "because declared artifacts are missing: " + ", ".join(missing)
     return CheckResult(
         check_type=CheckType.SEED_COMMAND,
         passed=passed,
         message=f"Seed verification command {outcome} {reason}".rstrip(),
-        # The command and its expected output stay out: this report can reach a
+        # Commands and expected outputs stay out: this report can reach a
         # worker, and a worker must not see the values it is graded against.
         details={
-            "return_code": run.returncode,
-            "stdout_tail": _readable_tail(run.output, spec),
+            "return_code": observed.returncode,
+            "stdout_tail": _readable_tail(observed.output, hidden),
         },
         executed=True,
     )
@@ -121,42 +134,46 @@ async def _run(
 async def seed_command_evidence(
     contracts: Sequence[AcceptanceCriterionSpec | None], working_dir: Path
 ) -> tuple[tuple[CheckResult, ...], ...]:
-    """Run each criterion's declared command once, in order; aligned with ``contracts``."""
+    """Run each declared command once, in order; aligned with ``contracts``."""
+    from ouroboros.orchestrator.verify_cwd import resolve_verify_command_cwd
     from ouroboros.orchestrator.verify_shell import resolve_verify_shell
 
-    if not any(spec and spec.verify_command for spec in contracts):
+    declared = [spec for spec in contracts if spec is not None and spec.verify_command]
+    if not declared:
         return tuple(() for _ in contracts)
     try:
         execution = load_config().execution
     except ConfigError:
-        from ouroboros.config.models import ExecutionConfig
-
         execution = ExecutionConfig()
     if not execution.run_verify_commands:
         return tuple(() for _ in contracts)
     route = resolve_verify_shell()
+    root = str(working_dir)
+    hidden = tuple(
+        value
+        for spec in declared
+        for value in (spec.verify_command, spec.output_assertion)
+        if value
+    )
+    artifacts = tuple(dict.fromkeys(path for spec in declared for path in spec.expected_artifacts))
+    observed: dict[tuple[str | None, str], VerifyRun | str] = {}
     evidence: list[tuple[CheckResult, ...]] = []
-    done: dict[tuple[object, ...], CheckResult] = {}
     for spec in contracts:
         if spec is None or not spec.verify_command:
             evidence.append(())
             continue
-        key = (
-            spec.verify_command,
-            spec.verify_cwd,
-            spec.output_assertion,
-            spec.expected_artifacts,
-        )
-        if key not in done:
-            done[key] = (
-                await _run(
+        key = (spec.verify_command, resolve_verify_command_cwd(root, spec)[0])
+        if key not in observed:
+            observed[key] = (
+                await _observe(
                     spec,
-                    str(working_dir),
+                    root,
                     route.shell_path,
                     execution.verify_command_timeout_seconds,
+                    artifacts,
                 )
                 if route is not None
-                else _undecided("this machine has no POSIX shell")
+                else "this machine has no POSIX shell"
             )
-        evidence.append((done[key],))
+        evidence.append((_judge(spec, observed[key], root, hidden),))
     return tuple(evidence)

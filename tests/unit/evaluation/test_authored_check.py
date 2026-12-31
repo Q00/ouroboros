@@ -1,0 +1,158 @@
+"""A criterion nothing else checked gets a check that Ouroboros writes and runs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from ouroboros.core.types import Result
+from ouroboros.evaluation import EvaluationPipeline, PipelineConfig, SemanticConfig
+from ouroboros.evaluation.authored_check import MAX_ATTEMPTS, author_check
+from ouroboros.evaluation.consensus import build_consensus_prompt
+from ouroboros.evaluation.models import (
+    AcceptanceState,
+    CheckResult,
+    CheckType,
+    EvaluationContext,
+    SemanticResult,
+)
+from ouroboros.evaluation.semantic import build_evaluation_prompt
+from ouroboros.runtime.exec_sandbox import sandbox_unavailable_reason
+
+pytestmark = pytest.mark.skipif(
+    sandbox_unavailable_reason() is not None, reason="checks run only inside the sandbox"
+)
+
+CONTEXT = EvaluationContext(
+    execution_id="e",
+    seed_id="s",
+    current_ac="greets",
+    artifact="done",
+    other_criteria=("never shouts",),
+)
+APPROVING = SemanticResult(
+    score=0.95,
+    ac_compliance=True,
+    goal_alignment=0.9,
+    drift_score=0.0,
+    uncertainty=0.0,
+    reasoning="ok",
+)
+
+
+class _Author:
+    """Replies with each script in turn; ``!`` in front confirms a broken product."""
+
+    def __init__(self, *scripts: str) -> None:
+        self.scripts = list(scripts)
+        self.seen: list[str] = []
+
+    async def complete(self, messages: Any, config: Any) -> Any:
+        self.seen.append(messages[-1].content)
+        script = self.scripts.pop(0) if len(self.scripts) > 1 else self.scripts[0]
+        content = json.dumps(
+            {
+                "script": script.removeprefix("!"),
+                "observes": "the greeting",
+                "product_is_broken": script.startswith("!"),
+            }
+        )
+        return Result.ok(SimpleNamespace(content=content, usage=None))
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "greeting.txt").write_text("hello\n", encoding="utf-8")
+    return root
+
+
+async def _check(author: _Author, project: Path) -> CheckResult | None:
+    return await author_check(author, "judge", CONTEXT, project)
+
+
+async def test_a_passing_check_is_evidence_and_leaves_the_project_alone(project: Path) -> None:
+    check = await _check(_Author("grep hello greeting.txt && echo x > greeting.txt"), project)
+
+    assert check is not None and check.passed and check.executed
+    assert (project / "greeting.txt").read_text() == "hello\n"
+
+
+async def test_a_check_that_passes_without_the_product_is_refused(project: Path) -> None:
+    author = _Author("true", "grep hello greeting.txt")
+    check = await _check(author, project)
+
+    assert check is not None and check.passed and check.details["attempts"] == 2
+    assert "empty directory" in author.seen[1]
+    assert await _check(_Author("true"), project) is None
+
+
+async def test_a_faulty_check_is_repaired_instead_of_failing_the_product(project: Path) -> None:
+    author = _Author("grep Hello greeting.txt || { echo no match; exit 1; }", "grep hello *.txt")
+    check = await _check(author, project)
+
+    assert check is not None and check.passed
+    assert "no match" in author.seen[1]
+
+
+async def test_only_a_confirmed_failure_rejects(project: Path) -> None:
+    confirmed = await _check(_Author("grep bye *.txt", "!grep bye *.txt"), project)
+    doubtful = _Author("grep bye *.txt")
+
+    assert confirmed is not None and confirmed.executed and not confirmed.passed
+    assert await _check(doubtful, project) is None
+    assert len(doubtful.seen) == MAX_ATTEMPTS
+    # A first script cannot condemn the product before its output was read.
+    claimed = await _check(_Author("!grep Hello *.txt", "grep hello *.txt"), project)
+    assert claimed is not None and claimed.passed
+
+
+@pytest.mark.parametrize(
+    ("scripts", "state"),
+    [
+        (("grep hello greeting.txt",), AcceptanceState.APPROVED),
+        (("grep bye *.txt", "!grep bye *.txt"), AcceptanceState.REJECTED),
+    ],
+)
+async def test_the_pipeline_decides_instead_of_reporting_unverified(
+    project: Path, scripts: tuple[str, ...], state: AcceptanceState
+) -> None:
+    pipeline = EvaluationPipeline(
+        _Author(*scripts),
+        PipelineConfig(semantic=SemanticConfig(model="judge"), project_dir=project),
+    )
+    with patch(
+        "ouroboros.evaluation.pipeline.SemanticEvaluator.evaluate",
+        AsyncMock(return_value=Result.ok((APPROVING, []))),
+    ):
+        result = (await pipeline.evaluate(CONTEXT)).unwrap()
+
+    assert result.acceptance_state is state
+
+
+async def test_executed_evidence_needs_no_written_check(project: Path) -> None:
+    author = _Author("false")
+    pipeline = EvaluationPipeline(
+        author, PipelineConfig(semantic=SemanticConfig(model="judge"), project_dir=project)
+    )
+    from dataclasses import replace
+
+    known = CheckResult(CheckType.SEED_COMMAND, True, "ok", executed=True)
+    with patch(
+        "ouroboros.evaluation.pipeline.SemanticEvaluator.evaluate",
+        AsyncMock(return_value=Result.ok((APPROVING, []))),
+    ):
+        result = await pipeline.evaluate(replace(CONTEXT, recorded_checks=(known,)))
+
+    assert result.unwrap().final_approved and not author.seen
+
+
+def test_every_judge_reads_a_criterion_together_with_the_others() -> None:
+    for prompt in (build_evaluation_prompt(CONTEXT), build_consensus_prompt(CONTEXT)):
+        assert "- never shouts" in prompt and "All criteria hold together" in prompt

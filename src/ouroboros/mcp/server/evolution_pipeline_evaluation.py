@@ -222,6 +222,7 @@ async def evaluate_generation_with_pipeline(
             stage3_enabled=False,
             mechanical=mechanical,
             semantic=SemanticConfig(model=semantic_model),
+            project_dir=Path(project_dir) if run_stage1 and project_dir else None,
         ),
     )
 
@@ -303,6 +304,7 @@ async def evaluate_criteria_with_pipeline(
             stage3_enabled=False,
             mechanical=mechanical,
             semantic=SemanticConfig(model=semantic_model),
+            project_dir=Path(project_dir) if run_stage1 and project_dir else None,
         ),
     )
     goal, constraints = review_scope(seed)
@@ -319,6 +321,7 @@ async def evaluate_criteria_with_pipeline(
             execution_id=f"eval_{seed.metadata.seed_id}_ac{index}",
             seed_id=seed.metadata.seed_id,
             current_ac=texts[index],
+            other_criteria=tuple(text for i, text in enumerate(texts) if i != index),
             current_ac_spec=criterion if isinstance(criterion, AcceptanceCriterionSpec) else None,
             artifact=artifact,
             artifact_type="code",

@@ -80,6 +80,22 @@ async def test_a_command_that_cannot_judge_leaves_other_evidence_alone(
     assert beside_tests.disposition is MechanicalDisposition.EXECUTED_PASS
 
 
+async def test_one_run_answers_every_criterion_and_shows_none_of_their_values(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "log"
+    root = tmp_path / "project"
+    root.mkdir()
+    command = f"echo run >> {log}; echo total-42 count-19"
+    specs = [_spec(command, output_assertion=text) for text in ("total-42", "count-19", "lost-7")]
+
+    checks = [check for (check,) in await seed_command_evidence(specs, root)]
+
+    assert log.read_text() == "run\n"
+    assert [check.passed for check in checks] == [True, True, False]
+    assert not any(value in repr(checks) for value in ("total-42", "count-19", "lost-7"))
+
+
 async def test_criteria_that_share_a_command_run_it_once(tmp_path: Path) -> None:
     log = tmp_path / "log"
     root = tmp_path / "project"

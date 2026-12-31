@@ -7,6 +7,7 @@ Contains handlers for drift measurement, evaluation, and lateral thinking tools:
 """
 
 import asyncio
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,7 @@ from ouroboros.core.project_paths import resolve_path_against_base, resolve_seed
 from ouroboros.core.seed import AcceptanceCriterionSpec, Seed, ac_text
 from ouroboros.core.types import Result
 from ouroboros.evaluation.models import (
+    CRITERION_CHECK_TYPES,
     AcceptanceState,
     CheckResult,
     MechanicalDisposition,
@@ -865,6 +867,7 @@ class EvaluateHandler:
                 semantic=SemanticConfig(
                     model=get_llm_model_for_role("semantic_evaluation", backend=backend)
                 ),
+                project_dir=working_dir,
             )
             pipeline = EvaluationPipeline(llm_adapter, config)
 
@@ -890,6 +893,7 @@ class EvaluateHandler:
                     contracts=contracts,
                     emit_terminal_telemetry=emit_terminal_telemetry,
                     recorded_checks=recorded_checks,
+                    shares_stage1=mechanical_config.has_commands,
                 )
 
             context = EvaluationContext(
@@ -1055,6 +1059,7 @@ class EvaluateHandler:
         contracts: tuple[AcceptanceCriterionSpec | None, ...] = (),
         emit_terminal_telemetry: bool = True,
         recorded_checks: tuple[tuple[CheckResult, ...], ...] = (),
+        shares_stage1: bool = True,
     ) -> Result[MCPToolResult, MCPServerError]:
         """Evaluate each AC individually and return an aggregated checklist (#366).
 
@@ -1088,6 +1093,37 @@ class EvaluateHandler:
             ac_count=len(acceptance_criteria),
         )
 
+        # --- Stage 2+: parallelize remaining ACs (Stage 1 injected) ---
+        async def _run_one(
+            index: int, ac_text: str, shared_stage1: MechanicalResult | None
+        ) -> Result[object, object]:
+            context = EvaluationContext(
+                execution_id=session_id,
+                seed_id=seed_id,
+                current_ac=ac_text,
+                current_ac_spec=contracts[index],
+                artifact=artifact,
+                artifact_type=artifact_type,
+                goal=goal,
+                constraints=constraints,
+                trigger_consensus=trigger_consensus,
+                artifact_bundle=artifact_bundle,
+                executor_backend=executor_backend,
+                recorded_checks=recorded[index],
+                other_criteria=(*acceptance_criteria[:index], *acceptance_criteria[index + 1 :]),
+            )
+            return await pipeline.evaluate(  # type: ignore[attr-defined]
+                context,
+                stage1_result=shared_stage1,
+            )
+
+        def _rest(shared: MechanicalResult | None) -> list[Coroutine[Any, Any, Result]]:
+            return [
+                _run_one(index, text, shared)
+                for index, text in enumerate(acceptance_criteria)
+                if index
+            ]
+
         # --- Stage 1: run once via the first AC's full pipeline call ---
         first_context = EvaluationContext(
             execution_id=session_id,
@@ -1102,9 +1138,20 @@ class EvaluateHandler:
             artifact_bundle=artifact_bundle,
             executor_backend=executor_backend,
             recorded_checks=recorded[0],
+            other_criteria=acceptance_criteria[1:],
         )
-        first_result = await pipeline.evaluate(first_context)  # type: ignore[attr-defined]
+        # With no project command there is nothing to run once and share, so
+        # the first criterion does not have to finish before the others start.
+        rest = None if shares_stage1 else asyncio.gather(*_rest(None), return_exceptions=True)
+        try:
+            first_result = await pipeline.evaluate(first_context)  # type: ignore[attr-defined]
+        except BaseException:
+            if rest is not None:
+                rest.cancel()
+            raise
         if first_result.is_err:
+            if rest is not None:
+                rest.cancel()
             err = first_result.error
             rendered = err.format_details() if hasattr(err, "format_details") else str(err)
             if emit_terminal_telemetry:
@@ -1126,30 +1173,8 @@ class EvaluateHandler:
         first_stage1 = first_result.value.stage1_result
         shared_stage1 = first_stage1.command_checks() if first_stage1 is not None else None
 
-        # --- Stage 2+: parallelize remaining ACs (Stage 1 injected) ---
-        async def _run_one(index: int, ac_text: str) -> Result[object, object]:
-            context = EvaluationContext(
-                execution_id=session_id,
-                seed_id=seed_id,
-                current_ac=ac_text,
-                current_ac_spec=contracts[index],
-                artifact=artifact,
-                artifact_type=artifact_type,
-                goal=goal,
-                constraints=constraints,
-                trigger_consensus=trigger_consensus,
-                artifact_bundle=artifact_bundle,
-                executor_backend=executor_backend,
-                recorded_checks=recorded[index],
-            )
-            return await pipeline.evaluate(  # type: ignore[attr-defined]
-                context,
-                stage1_result=shared_stage1,
-            )
-
-        remaining_gathered = await asyncio.gather(
-            *(_run_one(index, ac) for index, ac in enumerate(acceptance_criteria) if index),
-            return_exceptions=True,
+        remaining_gathered = await (
+            rest or asyncio.gather(*_rest(shared_stage1), return_exceptions=True)
         )
         gathered = (first_result, *remaining_gathered)
 
@@ -1213,8 +1238,13 @@ class EvaluateHandler:
             code_changes = await self._has_code_changes(working_dir)
 
         # The run's Stage 1: the shared command checks plus every criterion's
-        # recorded check package evidence, decided by the one classifier.
-        run_recorded = tuple(check for checks in recorded for check in checks)
+        # own evidence, decided by the one classifier.
+        run_recorded = tuple(
+            check
+            for result in eval_results
+            for check in (result.stage1_result.checks if result.stage1_result else ())
+            if check.check_type in CRITERION_CHECK_TYPES
+        )
         run_stage1 = shared_stage1
         if run_recorded:
             run_stage1 = (shared_stage1 or MechanicalResult(passed=True, checks=())).with_recorded(
