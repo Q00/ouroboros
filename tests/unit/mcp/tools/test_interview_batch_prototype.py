@@ -367,13 +367,17 @@ async def test_dangling_invalid_numeric_selection_does_not_save_an_answer(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("answers", "last_answer"),
+    ("answers", "first_selection", "last_answer"),
     [
-        ('1: a / 2: b / 3: "fast / 2: must not split"', "fast / 2: must not split"),
-        ("1: 1 / 2: 2 / 3: fast enough", "fast enough"),
+        ('1: a / 2: b / 3: "fast / 2: must not split"', (1,), "fast / 2: must not split"),
+        ("1: 1 / 2: 2 / 3: fast enough", (1,), "fast enough"),
+        ("1: a,b / 2: b / 3: fast enough", (1, 2), "fast enough"),
+        ("1: - / 2: b / 3: fast enough", (), "fast enough"),
     ],
 )
-async def test_sdk_batch_text_transport_and_explicit_independence(tmp_path, answers, last_answer):
+async def test_sdk_batch_text_transport_and_explicit_independence(
+    tmp_path, answers, first_selection, last_answer
+):
     from unittest.mock import patch
 
     from mcp import Client
@@ -417,7 +421,7 @@ async def test_sdk_batch_text_transport_and_explicit_independence(tmp_path, answ
         assert not result.is_error
         assert result.meta["batch_complete"] is True
     state = (await engine.load_state(sid)).value
-    assert state.rounds[0].batch_selected_indices == (1,)
+    assert state.rounds[0].batch_selected_indices == first_selection
     assert state.rounds[1].batch_selected_indices == (2,)
     assert state.rounds[2].user_response == last_answer
 
@@ -692,6 +696,13 @@ async def test_text_only_host_can_recover_ids_and_answer(tmp_path):
     digest = re.search(r"Batch digest: ([0-9a-f]{64})", text).group(1)
     ids = re.findall(r"question_id=([0-9a-f]{32})", text)
     assert len(ids) == 3
+    multi, *singles = re.split(r"(?m)^\d+\. ", text)[1:]
+    assert "Multiple choices" in multi and "commas" in multi and "'-' for none" in multi
+    assert "Single choice" not in multi
+    assert len(singles) == 2
+    for single in singles:
+        assert "Single choice" in single
+        assert "Multiple choices" not in single and "'-' for none" not in single
     answered = await handler.handle(
         {
             "session_id": sid,
