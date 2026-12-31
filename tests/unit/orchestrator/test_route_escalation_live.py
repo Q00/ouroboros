@@ -522,11 +522,13 @@ def _durable_first_failure(
 async def test_live_loop_walks_each_route_once_then_succeeds() -> None:
     executor, _store, events = _executor()
     calls: list[str] = []
+    prompts: list[str] = []
 
     async def fake_batch(**kwargs: Any) -> list[ACExecutionResult]:
         expected = kwargs.get("route_overrides", {}).get(0)
         route_id = expected.route_id if expected is not None else "compat:claude:frugal"
         calls.append(route_id)
+        prompts.append((kwargs.get("retry_prompts") or {}).get(0, ""))
         if route_id == "compat:claude:frontier":
             return [
                 ACExecutionResult(
@@ -536,7 +538,7 @@ async def test_live_loop_walks_each_route_once_then_succeeds() -> None:
                     route_candidate=_candidate(executor, route_id),
                 )
             ]
-        return [_failed(executor, route_id)]
+        return [replace(_failed(executor, route_id), error=f"failure on {route_id}")]
 
     executor._execute_ac_batch = fake_batch  # type: ignore[method-assign]
     results = await executor._run_batch_with_bounded_route_escalation(
@@ -557,6 +559,9 @@ async def test_live_loop_walks_each_route_once_then_succeeds() -> None:
         "compat:claude:standard",
         "compat:claude:frontier",
     ]
+    assert "### Earlier attempts" not in prompts[1]
+    assert "failure on compat:claude:frugal" in prompts[2]
+    assert "failure on compat:claude:standard" in prompts[2]
     assert isinstance(results[0], ACExecutionResult) and results[0].success is True
     route_events = [event for event in events if event.type == "execution.ac.route_observed"]
     assert [event.data["observation"]["route_id"] for event in route_events] == calls

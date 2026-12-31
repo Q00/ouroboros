@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import dataclass
+import re
 from typing import TYPE_CHECKING, Any
 
 from ouroboros.core.seed import AcceptanceCriterionSpec
@@ -25,6 +27,7 @@ from ouroboros.orchestrator.parallel_executor_models import (
     package_failure_class,
     package_repair,
 )
+from ouroboros.orchestrator.verify_gate_outcome import _VERIFY_OUTPUT_TAIL_CHARS
 from ouroboros.resilience.lateral import build_lateral_change_of_approach_directive
 
 if TYPE_CHECKING:
@@ -36,18 +39,48 @@ _MAX_TRACE_FACTS = 12
 log = get_logger(__name__)
 
 
-def _sanitize_fragment(text: str, spec: AcceptanceCriterionSpec | None) -> str:
+def _sanitize_fragment(
+    text: str, spec: AcceptanceCriterionSpec | None, *, max_chars: int = _MAX_HINT_CHARS
+) -> str:
     """Redact exact values and drop fragments carrying transformed variants."""
 
     if spec is None:
-        return redact_and_truncate_text(text, max_chars=_MAX_HINT_CHARS)
+        return redact_and_truncate_text(text, max_chars=max_chars)
     if contains_unsupported_terminal_control(text):
         return ""
     hidden_values = (spec.verify_command, spec.output_assertion)
     if contains_transformed_hidden_contract_value(text, hidden_values):
         return ""
     sanitized = redact_hidden_contract_values(text, hidden_values)
-    return redact_and_truncate_text(sanitized, max_chars=_MAX_HINT_CHARS)
+    return redact_and_truncate_text(sanitized, max_chars=max_chars)
+
+
+def worker_output_tail(output: str, spec: AcceptanceCriterionSpec) -> str:
+    """Return the tail of a check's whole output that a worker may read.
+
+    Hidden values are removed before the cut. Afterwards, part of a quoted or
+    prefixed value can remain that no detector recognises.
+    """
+    longest = max(len(spec.verify_command or ""), len(spec.output_assertion or ""))
+    # No copy of a value, however it is escaped, is longer than this.
+    margin = 16 * longest
+    window = output[-(2 * _VERIFY_OUTPUT_TAIL_CHARS + margin) :]
+    text = _sanitize_fragment(window, spec, max_chars=len(window))
+    if len(window) < len(output):
+        # The window may start inside a copy, and redaction can shrink the rest
+        # enough to bring that fragment into the tail.
+        text = text[margin:]
+    return text[-_VERIFY_OUTPUT_TAIL_CHARS:]
+
+
+def _worker_output(outcome: Any, spec: AcceptanceCriterionSpec | None) -> str:
+    if outcome.worker_output_tail is not None:
+        return _sanitize_fragment(outcome.worker_output_tail, spec)
+    if spec is not None and len(outcome.output_tail) >= _VERIFY_OUTPUT_TAIL_CHARS:
+        # Restored from a checkpoint: the whole output is gone, so the cut end of
+        # a hidden value cannot be ruled out.
+        return ""
+    return _sanitize_fragment(outcome.output_tail, spec)
 
 
 def _entry_fact(entry: Any) -> str | None:
@@ -119,7 +152,7 @@ def build_assertion_safe_retry_hint(
                 + "\n".join(f"- {_sanitize_fragment(item, spec)}" for item in observations)
             )
         if outcome.output_tail:
-            output_tail = _sanitize_fragment(outcome.output_tail, spec)
+            output_tail = _worker_output(outcome, spec)
             if output_tail:
                 sections.append("### Harness verification output (tail)\n" + output_tail)
 
@@ -146,6 +179,7 @@ def build_ac_retry_prompt(
     is_final_attempt: bool,
     manifest: EvidenceManifest | None = None,
     spec: AcceptanceCriterionSpec | None = None,
+    earlier_attempts: str = "",
 ) -> str:
     """Build assertion-safe retry coaching for one re-dispatched AC."""
 
@@ -153,7 +187,7 @@ def build_ac_retry_prompt(
     # The Seed's raw criterion can be hidden, or just one of a shared attempt's
     # criteria. Repeating it as the retry objective would change the assignment.
     del ac_content
-    parts: list[str] = []
+    parts: list[str] = [earlier_attempts] if earlier_attempts else []
     if failure_class:
         parts.append(f"### Prior failure classification\n{failure_class}")
     if repair := package_repair(result):
@@ -215,6 +249,142 @@ def _has_terminal_hermes_configuration_error(result: ACExecutionResult) -> bool:
         if message.is_final:
             return message.is_error and message.data.get("error_type") == "HermesConfigurationError"
     return False
+
+
+# Text a check runner prints differently on every run of the same failure. Only
+# recognised forms are listed: a bare time, path or hex number can be the very
+# value under test, and removing it would hide a worker's progress.
+_RUN_NOISE = (
+    # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
+    (
+        re.compile(
+            r"(?m)^(.*(?:\b\d+ (?:passed|failed|errors?|skipped)\b|\bRan \d+ tests?\b).*?) in "
+            r"\d+(?:\.\d+)?s(?: \(\d+:\d{2}:\d{2}\))?"
+        ),
+        r"\1",
+    ),
+    # Go: "--- FAIL: TestX (0.01s)", "FAIL example.com/x 0.312s".
+    (re.compile(r"(?m)^((?:FAIL|ok)\s+\S+)\s+\d+(?:\.\d+)?s$"), r"\1"),
+    (re.compile(r"(?m)^(\s*--- (?:FAIL|PASS|SKIP): \S+) \(\d+(?:\.\d+)?s\)"), r"\1"),
+    # Jest, Vitest and Node: "Time: 1.2 s", "Duration 310ms", "duration_ms: 1.23", and
+    # the time after each listed test.
+    (re.compile(r"(?m)^\s*(?:Time:|Start at|Duration)\s+\d.*$"), ""),
+    (re.compile(r"\bduration_ms:? [\d.]+"), ""),
+    (re.compile(r"(?m)^(\s*[✓✔✕✖×√] .*?) \(?\d+(?:\.\d+)?\s?m?s\)?$"), r"\1"),
+    # Object addresses and the random directory a temp helper creates.
+    (re.compile(r"(<[^<>\n]*) at 0x[0-9a-fA-F]+"), r"\1"),
+    (
+        re.compile(
+            r"/tmp[._]?[A-Za-z0-9_]{6,}(?=[/\s'\":]|$)|/tmp\.[A-Za-z0-9_]+|/pytest-\d+(?=/)"
+        ),
+        "",
+    ),
+    # A log line's leading timestamp.
+    (re.compile(r"(?m)^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,\dZ+:-]*\]?"), ""),
+    # Rules padded to the terminal width.
+    (re.compile(r"([=_-])\1{2,}"), r"\1"),
+)
+_MAX_LOG_ENTRY_CHARS = 600
+
+
+def _comparable_output(output_tail: str) -> str:
+    """Return the check output without what varies between runs of one failure."""
+    text = output_tail
+    if len(output_tail) >= _VERIFY_OUTPUT_TAIL_CHARS:
+        # A longer duration shifts where the gate cut the first line.
+        rest = output_tail.partition("\n")[2]
+        # A long line is the report itself, not a cut remainder.
+        text = rest if len(rest) >= len(output_tail) // 2 else output_tail
+    return _without_run_noise(text)
+
+
+def _without_run_noise(text: str) -> str:
+    for pattern, replacement in _RUN_NOISE:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+@dataclass(frozen=True, slots=True)
+class _FailedAttempt:
+    failure_class: str | None
+    # What the harness check observed, or None when no check output owns the failure.
+    observed: tuple[object, ...] | None
+    summary: str
+
+
+class AttemptLog:
+    """What each attempt at a criterion failed on.
+
+    The retry loop reads it to tell a stuck worker from one whose failure is
+    changing, and the next worker reads it to see what was already tried. It lives
+    as long as the loop: a run resumed after a restart begins a new log.
+    """
+
+    def __init__(self) -> None:
+        self._attempts: dict[int, list[_FailedAttempt]] = {}
+
+    def record(
+        self, ac_index: int, result: ACExecutionResult | BaseException, spec: object = None
+    ) -> None:
+        """Add one failed attempt."""
+        if not isinstance(result, ACExecutionResult):
+            return
+        criterion = spec if isinstance(spec, AcceptanceCriterionSpec) else None
+        failure_class = failure_class_for_result(result)
+        outcome: Any = result.verify_gate_outcome
+        observed = None
+        # A package-owned class already names its counterexample.
+        if outcome is not None and not outcome.passed and package_repair(result) is None:
+            output = _worker_output(outcome, criterion)
+            observed = (
+                outcome.reason,
+                outcome.missing_artifacts,
+                outcome.workspace_mutated,
+                _comparable_output(outcome.output_tail),
+            )
+            reason = _sanitize_fragment(outcome.reason or "", criterion)
+        else:
+            output = _sanitize_fragment(package_repair(result) or result.error or "", criterion)
+            reason = ""
+        # The output is redacted already: never cut it first.
+        excerpt = output[-_MAX_LOG_ENTRY_CHARS:]
+        self._attempts.setdefault(ac_index, []).append(
+            _FailedAttempt(failure_class, observed, f"{reason}\n{excerpt}".strip())
+        )
+
+    def is_stuck(self, ac_index: int) -> bool:
+        """Return whether the last two attempts failed the same way.
+
+        Every rejection by the verify gate has one class, so the class alone
+        cannot tell ten failing tests from one. When the check's own output is
+        known for either attempt, it has to repeat as well.
+        """
+        attempts = self._attempts.get(ac_index, [])
+        if len(attempts) < 2:
+            return False
+        previous, latest = attempts[-2:]
+        return (
+            latest.failure_class is not None
+            and latest.failure_class == previous.failure_class
+            and latest.observed == previous.observed
+        )
+
+    def render_earlier(self, ac_index: int) -> str:
+        """Render every attempt before the last, whose details the retry hint carries."""
+        earlier = self._attempts.get(ac_index, [])[:-1]
+        if not earlier:
+            return ""
+        entries = "\n".join(
+            f"- Attempt {number} ({attempt.failure_class or 'unclassified'}): "
+            + (attempt.summary.replace("\n", "\n  ") or "no details recorded")
+            for number, attempt in enumerate(earlier, 1)
+        )
+        return (
+            "### Earlier attempts\n"
+            f"{entries}\n"
+            "Compare these with the latest failure below. Keep what already works, and do "
+            "not repeat a fix this log shows failing."
+        )
 
 
 def is_retryable_failure(result: ACExecutionResult | BaseException) -> bool:

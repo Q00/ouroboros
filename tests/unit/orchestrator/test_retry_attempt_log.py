@@ -1,0 +1,246 @@
+"""The retry loop continues while a failure changes and stops when it repeats."""
+
+from __future__ import annotations
+
+import json
+import shlex
+import textwrap
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from ouroboros.core.seed import AcceptanceCriterionSpec
+from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
+from ouroboros.orchestrator.parallel_executor_models import ACExecutionOutcome, ACExecutionResult
+from ouroboros.orchestrator.retry_hints import (
+    AttemptLog,
+    build_assertion_safe_retry_hint,
+    worker_output_tail,
+)
+from ouroboros.orchestrator.verifier import VerifierVerdict
+from ouroboros.orchestrator.verify_gate_outcome import _VerifyGateOutcome
+from tests.unit.orchestrator.test_parallel_executor_verify_by_default import (
+    _seed_with_specs,
+    _StubAdapter,
+)
+
+SPEC = AcceptanceCriterionSpec(description="ac", verify_command="run-hidden-check --strict")
+
+
+def _rejected(
+    output_tail: str,
+    reason: str = "verify_command exited 1",
+    worker_output_tail: str | None = None,
+) -> ACExecutionResult:
+    """A result as the verify gate returns it: one failure class for every rejection."""
+    return ACExecutionResult(
+        ac_index=0,
+        ac_content="ac",
+        success=False,
+        error=reason,
+        outcome=ACExecutionOutcome.FAILED,
+        atomic_verifier_verdict=VerifierVerdict(
+            passed=False, reasons=(reason,), failure_class="EVIDENCE_MISSING"
+        ),
+        verify_gate_outcome=_VerifyGateOutcome(
+            passed=False,
+            reason=reason,
+            output_tail=output_tail,
+            worker_output_tail=worker_output_tail,
+        ),
+    )
+
+
+def _log(*outputs: str) -> AttemptLog:
+    log = AttemptLog()
+    for output in outputs:
+        log.record(0, _rejected(output), SPEC)
+    return log
+
+
+def test_a_changing_failure_is_not_stuck() -> None:
+    assert not _log("10 failed, 2 passed", "1 failed, 11 passed").is_stuck(0)
+
+
+def _pytest_tail(duration: str, name: str = "test_login") -> str:
+    """Pytest's last lines: the padding shrinks as the duration grows."""
+    failure = f"FAILED tests/test_a.py::{name} - assert 0"
+    return f"{' FAILURES ':=^80}\n{failure}\n{f' 1 failed in {duration} ':=^80}\n"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (_pytest_tail("0.31s"), _pytest_tail("12.04s")),
+        (_pytest_tail("59.90s"), _pytest_tail("61.20s (0:01:01)")),
+        ("x" * 1990 + "\n" + _pytest_tail("9.99s"), "x" * 1989 + "\n" + _pytest_tail("10.01s")),
+        (
+            "--- FAIL: TestX (0.01s)\nFAIL\nFAIL\texample.com/x\t0.312s\nFAIL",
+            "--- FAIL: TestX (0.20s)\nFAIL\nFAIL\texample.com/x\t0.518s\nFAIL",
+        ),
+        ("  ✕ adds (5 ms)\nTime:        1.2 s", "  ✕ adds (7 ms)\nTime:        2.4 s"),
+        (
+            "   × adds 5ms\n   Start at  10:00:00\n   Duration  310ms (transform 20ms)",
+            "   × adds 9ms\n   Start at  10:00:09\n   Duration  402ms (transform 31ms)",
+        ),
+        ("not ok 1 - adds\n  duration_ms: 1.23", "not ok 1 - adds\n  duration_ms: 4.5"),
+        ("no file /tmp/tmp.aB1/x.json", "no file /tmp/tmp.zZ9/x.json"),
+        ("no file /tmp/tmpab12cd34/x.json", "no file /tmp/tmpzz98yy76/x.json"),
+        ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
+        ("2027-01-01T10:00:00Z boom", "2027-01-01T10:04:31Z boom"),
+    ],
+)
+def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> None:
+    assert _log(first[-2000:], second[-2000:]).is_stuck(0)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("p95 latency 9.2s, limit 1s", "p95 latency 1.3s, limit 1s"),
+        ("render finished in 9.2s", "render finished in 1.3s"),
+        ("expected 0xff got 0x01", "expected 0xff got 0x02"),
+        ("mismatch at 0x10", "mismatch at 0x80"),
+        ("x" * 2100 + " 10 wrong", "x" * 2100 + " 1 wrong"),
+        ("x" * 2100 + " 10 wrong\nexit status 1", "x" * 2100 + " 1 wrong\nexit status 1"),
+        ("expected 09:00:00 got 10:00:00", "expected 09:00:00 got 09:30:00"),
+        ("/private/tmp/ws/tests/test_a.py::test_x", "/private/tmp/ws/tests/test_b.py::test_y"),
+        (_pytest_tail("0.31s"), _pytest_tail("0.31s", "test_logout")),
+    ],
+)
+def test_a_value_under_test_is_not_noise(first: str, second: str) -> None:
+    assert not _log(first[-2000:], second[-2000:]).is_stuck(0)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -m checker --token-order alpha,beta,gamma --expect SECRET_ANSWER_42",
+        "python - <<'PY'\n"
+        + "\n".join(f"assert run({i}) == SECRET_{i}" for i in range(110))
+        + "\nPY",
+    ],
+)
+@pytest.mark.parametrize(
+    "shown",
+    [str, json.dumps, repr, shlex.quote, lambda text: textwrap.indent(text, "E   ")],
+    ids=["raw", "json", "repr", "shell", "prefixed"],
+)
+@pytest.mark.parametrize("after", [560, 1950, 1990])
+def test_a_cut_through_an_echoed_check_leaks_nothing(command: str, after: int, shown: Any) -> None:
+    spec = AcceptanceCriterionSpec(description="ac", verify_command=command)
+    output = "start\n" * 400 + shown(command) + "\n" + ("detail line\n" * 200)[:after]
+    result = _rejected(output[-2000:], worker_output_tail=worker_output_tail(output, spec))
+    restored = _rejected(output[-2000:])
+
+    for attempt in (result, restored):
+        log = AttemptLog()
+        log.record(0, attempt, spec)
+        log.record(0, attempt, spec)
+        hint = build_assertion_safe_retry_hint(
+            outcome=attempt.verify_gate_outcome, result=attempt, manifest=None, spec=spec
+        )
+        for text in (log.render_earlier(0), hint):
+            assert "SECRET" not in text
+
+
+@pytest.mark.parametrize("size", [50, 98, 308, 2508])
+def test_a_check_echoed_many_times_leaks_nothing(size: int) -> None:
+    command = f"check {'a b ' * size}"[: size - 25] + " --expect SECRET_ANSWER_42"
+    spec = AcceptanceCriterionSpec(description="ac", verify_command=command)
+
+    for repeats in range(1, 140):
+        assert "SECRET" not in worker_output_tail(f"{command}\n" * repeats + "failed\n", spec)
+
+
+def test_an_echo_far_before_the_tail_does_not_withhold_the_output() -> None:
+    output = repr(SPEC.verify_command) + "\n" + "detail line\n" * 2000
+
+    assert worker_output_tail(output, SPEC).count("detail line") > 100
+
+
+@pytest.mark.asyncio
+async def test_the_gate_redacts_the_output_before_it_cuts_it(tmp_path: Any) -> None:
+    command = "python3 -c \"import sys; print(sys.argv[1] + chr(10) + 'x' * 1980); sys.exit(1)\" "
+    command += "'--expect SECRET_ANSWER_42'"
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command=command, output_assertion="--expect SECRET_ANSWER_42"
+    )
+    executor = ParallelACExecutor(
+        adapter=_StubAdapter(str(tmp_path)),
+        event_store=AsyncMock(),
+        console=MagicMock(),
+        enable_decomposition=False,
+    )
+    outcome = await executor._run_ac_verify_gate(spec=spec, cwd=str(tmp_path))
+
+    assert "ANSWER_42" in outcome.output_tail
+    assert outcome.worker_output_tail is not None
+    assert "ANSWER_42" not in outcome.worker_output_tail
+    assert "xxxx" in outcome.worker_output_tail
+
+
+def test_only_the_last_two_attempts_decide() -> None:
+    assert not _log("same", "same", "different").is_stuck(0)
+    assert not _log("only one").is_stuck(0)
+
+
+def test_the_log_shows_earlier_attempts_without_the_hidden_check() -> None:
+    log = _log("run-hidden-check --strict: 10 failed", "3 failed", "1 failed")
+    rendered = log.render_earlier(0)
+
+    assert "Attempt 1 (EVIDENCE_MISSING)" in rendered
+    assert "10 failed" in rendered
+    assert "Attempt 2" in rendered and "3 failed" in rendered
+    assert "Attempt 3" not in rendered
+    assert "run-hidden-check" not in rendered
+    assert _log("first").render_earlier(0) == ""
+
+
+async def _dispatches(tmp_path: Any, outputs: list[str]) -> list[str]:
+    executor = ParallelACExecutor(
+        adapter=_StubAdapter(str(tmp_path)),
+        event_store=AsyncMock(),
+        console=MagicMock(),
+        enable_decomposition=False,
+        run_verify_commands=False,
+        ac_retry_attempts=3,
+    )
+    prompts: list[str] = []
+
+    async def fake_batch(**kwargs: Any) -> list[ACExecutionResult]:
+        prompts.append((kwargs.get("retry_prompts") or {}).get(0, ""))
+        return [_rejected(outputs[len(prompts) - 1])]
+
+    executor._execute_ac_batch = fake_batch  # type: ignore[method-assign]
+    await executor._run_batch_with_verify_and_retry(
+        seed=_seed_with_specs(SPEC),
+        batch_executable=[0],
+        session_id="s",
+        execution_id="e",
+        tools=[],
+        tool_catalog=None,
+        system_prompt="sys",
+        level_contexts=[],
+        ac_retry_attempts={0: 0},
+        execution_counters=None,
+    )
+    return prompts
+
+
+@pytest.mark.asyncio
+async def test_a_worker_making_progress_keeps_its_whole_budget(tmp_path: Any) -> None:
+    prompts = await _dispatches(tmp_path, ["9 failed", "5 failed", "2 failed", "1 failed"])
+
+    assert len(prompts) == 4
+    assert "### Earlier attempts" not in prompts[1]
+    assert "9 failed" in prompts[2] and "5 failed" in prompts[2]
+    assert "9 failed" in prompts[3] and "5 failed" in prompts[3]
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_worker_still_stops_early(tmp_path: Any) -> None:
+    prompts = await _dispatches(tmp_path, ["9 failed in 1.2s", "9 failed in 3.4s"])
+
+    assert len(prompts) == 2

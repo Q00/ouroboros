@@ -12,7 +12,7 @@ module owns what a gate outcome *is* and how it survives a checkpoint.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ouroboros.core.seed import (
@@ -128,6 +128,10 @@ class _VerifyGateOutcome:
     # the outcome does not pass and is also environment_unverifiable, so the
     # criterion is reported as unverified instead of rejected or accepted.
     no_signal: bool = False
+    # What a retried worker may read of the output: hidden contract values were
+    # removed from it before it was cut to a tail. Not persisted, so an outcome
+    # restored from a checkpoint has None.
+    worker_output_tail: str | None = field(default=None, compare=False)
 
 
 def _serialize_verify_gate_outcome(outcome: object) -> dict[str, object] | None:
