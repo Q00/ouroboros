@@ -19,8 +19,10 @@ from ouroboros.orchestrator.interview_session import (
 )
 from ouroboros.orchestrator.runtime_factory import create_agent_runtime
 from ouroboros.orchestrator.runtime_message_projection import project_runtime_message
+from ouroboros.orchestrator.session import SessionRepository
 from ouroboros.orchestrator.vibe_cli_runtime import VibeCliRuntime
 from ouroboros.orchestrator.workflow_state import WorkflowStateTracker
+from ouroboros.persistence.event_store import EventStore
 
 
 @pytest.fixture
@@ -238,3 +240,46 @@ async def test_explicit_provider_interview_after_worker(
     args = spawn.await_args.args
     assert "--resume=worker" in args and args[args.index("--approval-policy") + 1] == "ask"
     assert messages[-1].content == "worker" and not messages[-1].is_error
+
+
+async def test_local_status_after_failed_worker(vibe):
+    runtime, spawn = vibe
+    store = EventStore()
+    await store.initialize()
+    try:
+        session = (await SessionRepository(store).create_session("exec_one", "seed_one")).unwrap()
+    finally:
+        await store.close()
+    spawn.return_value = _worker(3)
+    old = [m async for m in runtime.execute_task("work")][-1].resume_handle
+    task = (
+        await runtime.execute_task_to_result(f"ooo status {session.session_id}", resume_handle=old)
+    ).unwrap()
+    call, final = task.messages
+    assert project_runtime_message(call).is_tool_call
+    assert final.data["seed_id"] == session.seed_id
+    assert final.resume_handle.lifecycle_state == "completed"
+    assert await final.resume_handle.observe() == final.resume_handle.snapshot()
+    assert old.lifecycle_state == "failed" and (await old.observe())["returncode"] == 3
+    spawn.assert_awaited_once()
+
+
+async def test_local_turn_after_exit_without_native_id(vibe):
+    runtime, spawn = vibe
+    handle = (
+        (await runtime.execute_task_to_result("ooo idk Explain retries")).unwrap().resume_handle
+    )
+    worker = _worker(3)
+    worker.stdout = asyncio.StreamReader()
+    worker.stdout.feed_eof()
+    spawn.return_value = worker
+    old = [m async for m in runtime.execute_task("work", resume_handle=handle)][-1].resume_handle
+    assert old.native_session_id is None
+    task = (
+        await runtime.execute_task_to_result("ooo idk Explain queues", resume_handle=old)
+    ).unwrap()
+    assert project_runtime_message(task.messages[0]).is_tool_call
+    assert task.resume_handle.lifecycle_state == "completed"
+    assert "returncode" not in await task.resume_handle.observe()
+    assert (await old.observe())["returncode"] == 3
+    spawn.assert_awaited_once()

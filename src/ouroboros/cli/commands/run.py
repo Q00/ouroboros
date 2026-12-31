@@ -216,6 +216,15 @@ def _resolve_raw_metadata_project_dir(
         enforce_containment=True,
     )
     if resolved is None:
+        if reject_malformed:
+            print_error(
+                f"Seed metadata escapes the project directory ({stable_base}). "
+                "Verify the intended project and open its root in Vibe Desktop. "
+                "Retry there using the absolute Seed file path. If the path still escapes, "
+                "correct the project path in a local Seed copy first.",
+                markup=False,
+            )
+            raise typer.Exit(1)
         print_error(
             "Seed metadata encodes a project_dir/working_directory path that escapes "
             f"the seed stable project directory ({stable_base}). Refusing to fall back "
@@ -362,6 +371,13 @@ def _resolve_cli_project_dir(
     stable_base = target_dir or project_root or seed_base
     resolution = resolve_seed_project_path(seed, stable_base=stable_base)
     if resolution.rejected:
+        if reject_unavailable_target:
+            print_error(
+                f"A Seed path escapes the project directory ({stable_base}). "
+                "Correct the reference in a local Seed copy and retry from the project root.",
+                markup=False,
+            )
+            raise typer.Exit(1)
         print_error(
             "Seed encodes a project_dir/brownfield path that escapes the seed "
             f"stable project directory ({stable_base}). Refusing to fall back silently — "

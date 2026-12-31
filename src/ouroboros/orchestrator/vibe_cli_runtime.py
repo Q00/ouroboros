@@ -81,10 +81,10 @@ class VibeCliRuntime(CodexCliRuntime):
         self, dispatched_messages: tuple[AgentMessage, ...] | None
     ) -> AgentMessage | None:
         error = super()._extract_recoverable_dispatch_error(dispatched_messages)
-        if error is None or not dispatched_messages or self.llm_backend != "deferred":
+        if error is None or not dispatched_messages:
             return error
 
-        # Keep the local setup error. A worker answer cannot complete Seed extraction.
+        # Only the provider that actually declined scoring or extraction marks this error.
         meta = error.data.get("meta")
         if (
             dispatched_messages[0].tool_name == "ouroboros_generate_seed"
@@ -188,18 +188,9 @@ class VibeCliRuntime(CodexCliRuntime):
         self, prompt: str, current_handle: RuntimeHandle | None
     ) -> tuple[AgentMessage, ...] | None:
         messages = await super()._maybe_dispatch_skill_intercept(prompt, current_handle)
-        if (
-            not messages
-            or current_handle is None
-            or not current_handle.native_session_id
-            or not any(
-                m.tool_name == "ouroboros_interview"
-                or (self.llm_backend == "deferred" and m.tool_name == "ouroboros_generate_seed")
-                for m in messages
-            )
-        ):
+        if not messages or not messages[-1].is_final:
             return messages
-        # Keep the dispatcher's session state, but give this turn its own lifecycle.
+        # Dispatch settled this turn locally. Only fallthrough starts a worker.
         return tuple(self._local_message(m) for m in messages)
 
     def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:

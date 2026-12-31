@@ -105,7 +105,13 @@ async def ready_interview(offline, tmp_path):
 
 
 @pytest.mark.parametrize("direct", [False, True], ids=["factory", "direct"])
-async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, direct):
+@pytest.mark.parametrize("stage", ["ambiguity", "seed_generation"])
+async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, direct, stage):
+    if stage == "ambiguity":
+        engine = InterviewEngine()
+        state = (await engine.load_state(ready_interview)).unwrap()
+        unscored = state.model_copy(update={"ambiguity_score": None, "ambiguity_breakdown": None})
+        (await engine.save_state(unscored)).unwrap()
     spawn, stdin = offline
     if direct:
         runtime = VibeCliRuntime(cwd=tmp_path, cli_path=tmp_path / "vibe")
@@ -116,7 +122,7 @@ async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, dir
     assert result.is_err, (result.value.final_message, stdin.write.call_args)
     spawn.assert_not_called()
     stdin.write.assert_not_called()
-    assert "seed_generation requires a separate completion provider" in result.error.message
+    assert f"{stage} requires a separate completion provider" in result.error.message
     assert "llm.backend" in result.error.message
 
 
@@ -144,7 +150,16 @@ async def test_slash_seed_preserves_local_tool_error(offline, tmp_path, ready_in
 async def test_explicit_completion_generates_seed(offline, tmp_path, ready_interview):
     spawn, stdin = offline
     runtime = create_agent_runtime(cwd=tmp_path, llm_backend="gemini")
-    task = (await runtime.execute_task_to_result(f"ooo seed {ready_interview}")).unwrap()
+    old = (await runtime.execute_task_to_result("work")).unwrap().resume_handle
+    spawn.reset_mock()
+    stdin.reset_mock()
+    task = (
+        await runtime.execute_task_to_result(f"ooo seed {ready_interview}", resume_handle=old)
+    ).unwrap()
+    assert task.messages[0].resume_handle.runtime_event_type == "tool.started"
+    assert task.resume_handle.lifecycle_state == "completed"
+    assert "returncode" not in await task.resume_handle.observe()
+    assert (await old.observe())["returncode"] == 0
     spawn.assert_awaited_once()
     assert spawn.await_args.args[0] == str(tmp_path / "gemini")
     assert CRITERION in spawn.await_args.args[-1]

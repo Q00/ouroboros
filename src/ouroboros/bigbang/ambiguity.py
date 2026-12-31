@@ -533,6 +533,9 @@ class AmbiguityScorer:
 
             # Retry on provider errors (rate limits, transient failures)
             if result.is_err:
+                # Deferral needs configuration. Retrying would mask it as a parse failure.
+                if result.error.provider == "deferred":
+                    return Result.err(result.error)
                 last_error = result.error
                 log.warning(
                     "ambiguity.scoring.provider_error_retrying",

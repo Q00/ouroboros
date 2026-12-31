@@ -135,6 +135,7 @@ def test_desktop_still_checks_project_references(directory_seed, reference, erro
         context["context_references"][0]["path"] = reference
     result = _handoff(directory_seed)
     assert result.exit_code != 0
+    assert "--project-dir" not in result.output
     assert error in result.output
     assert "Execute this Ouroboros Seed" not in result.stdout
 
@@ -207,3 +208,22 @@ def test_relative_brownfield_recovery(seed_data, monkeypatch, path, nested):
     recovered = _handoff(seed_data, Path("../local.yaml"))
     assert recovered.exit_code == 0, recovered.output
     assert json.loads(recovered.stdout.split("\n", 1)[1])["workspace"] == str(project)
+
+
+@pytest.mark.parametrize("layout", ["sibling", "store", "out_of_tree"])
+def test_desktop_retry_from_another_project(seed_data, monkeypatch, layout):
+    other = Path.cwd().parent / "work-a"
+    other.mkdir()
+    seed = other / "seed.yaml"
+    if layout == "store":
+        seed = other / ".ouroboros/seeds/seed.yaml"
+    elif layout == "out_of_tree":
+        seed = Path.cwd() / "seed.yaml"
+    seed_data["metadata"]["project_dir"] = str(other)
+    first = _handoff(seed_data, seed)
+    assert first.exit_code != 0 and "Execute this Ouroboros Seed" not in first.stdout
+    assert "--project-dir" not in first.output and "Vibe Desktop" in first.output
+    monkeypatch.chdir(other)
+    retry = CliRunner().invoke(app, ["run", "vibe-desktop", str(seed)])
+    assert retry.exit_code == 0, retry.output
+    assert json.loads(retry.stdout.split("\n", 1)[1])["workspace"] == str(other)
