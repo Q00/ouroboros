@@ -91,6 +91,20 @@ def tracked_evidence_paths(
 def is_untracked_top_level_evidence_path(
     relative: Path,
     *,
+    tracked_paths: frozenset[Path] | None,
+    is_directory: bool,
+) -> bool:
+    """Classify one path; a caller with many paths indexes the tracked set once."""
+    return is_untracked_evidence_path(
+        relative,
+        tracked_evidence=tracked_evidence_paths(tracked_paths),
+        is_directory=is_directory,
+    )
+
+
+def is_untracked_evidence_path(
+    relative: Path,
+    *,
     tracked_evidence: tuple[frozenset[Path], frozenset[Path]] | None,
     is_directory: bool,
 ) -> bool:
@@ -156,7 +170,7 @@ def collect_bounded_workspace_paths(
             relative = path.relative_to(root)
             declared = is_declared_contract_path(relative, declared_paths)
             ignored = (
-                is_untracked_top_level_evidence_path(
+                is_untracked_evidence_path(
                     relative, tracked_evidence=tracked_evidence, is_directory=is_directory
                 )
                 or is_git_ignored_path(relative, ignored_paths=ignored_paths)
@@ -175,6 +189,7 @@ def collect_bounded_workspace_paths(
 
 __all__ = [
     "is_git_ignored_path",
+    "is_untracked_evidence_path",
     "is_untracked_top_level_evidence_path",
     "is_declared_contract_path",
     "collect_bounded_workspace_paths",

@@ -16,6 +16,7 @@ import pytest
 
 from ouroboros.orchestrator import contract_redaction as redaction
 from ouroboros.orchestrator.workspace_evidence_paths import (
+    is_untracked_evidence_path,
     is_untracked_top_level_evidence_path,
     tracked_evidence_paths,
 )
@@ -152,10 +153,13 @@ def test_evidence_lookup_equals_comparison_with_every_tracked_path(
             and (len(relative.parts) > 1 or is_directory)
             and not any(_related(relative, item) for item in tracked)
         )
-        actual = is_untracked_top_level_evidence_path(
+        actual = is_untracked_evidence_path(
             relative, tracked_evidence=tracked_evidence_paths(tracked), is_directory=is_directory
         )
         assert actual == expected, (relative, tracked)
+        assert actual == is_untracked_top_level_evidence_path(
+            relative, tracked_paths=tracked, is_directory=is_directory
+        )
         seen.add(actual)
     assert seen == {True, False}
 
@@ -163,5 +167,5 @@ def test_evidence_lookup_equals_comparison_with_every_tracked_path(
 def test_unknown_tracked_set_never_hides_evidence() -> None:
     assert tracked_evidence_paths(None) is None
     assert not is_untracked_top_level_evidence_path(
-        Path("evidence/a"), tracked_evidence=None, is_directory=False
+        Path("evidence/a"), tracked_paths=None, is_directory=False
     )
