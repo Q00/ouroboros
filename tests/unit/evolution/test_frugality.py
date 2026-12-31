@@ -1,5 +1,6 @@
 """Focused-evolution frugality is paired, measured, and quality-vetoed."""
 
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -27,6 +28,8 @@ from ouroboros.evolution.frugality import (
 )
 from ouroboros.evolution.provider_usage import ProviderUsageSummary
 from ouroboros.persistence.event_store import EventStore
+
+_POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="CR in filenames requires POSIX")
 
 
 def _observation(
@@ -164,7 +167,16 @@ def _evaluation(*passed: bool, seed: Seed | None = None) -> EvaluationSummary:
     )
 
 
-@pytest.mark.parametrize("name", ["한글", "문서", "문서\u3000"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "한글",
+        "문서",
+        "문서\u3000",
+        pytest.param("repo\r", marks=_POSIX_ONLY, id="trailing-cr"),
+        pytest.param("repo\rname", marks=_POSIX_ONLY, id="embedded-cr"),
+    ],
+)
 def test_project_baseline_preserves_utf8_git_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
