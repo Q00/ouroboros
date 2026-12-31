@@ -43,9 +43,9 @@ def eval_artifact_path(project_dir: Path) -> Path:
 def with_artifact_file(bundle: ArtifactBundle, path: Path, text: str) -> ArtifactBundle:
     """Put the artifact text first among ``bundle``'s files.
 
-    The evaluation prompt omits the inline artifact text whenever file
-    artifacts are present, so the artifact must be one of the files. A bundle
-    without files keeps the inline text and is returned unchanged.
+    The semantic evaluator recognizes the saved summary by name and content
+    and shows it separately from the source files. A bundle without files
+    keeps the inline text and is returned unchanged.
     """
     if not bundle.files or any(item.file_path == str(path) for item in bundle.files):
         return bundle
