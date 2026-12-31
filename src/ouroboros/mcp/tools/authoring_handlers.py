@@ -80,6 +80,7 @@ from ouroboros.mcp.tools.interview_advisory import (
     _attach_question_assist_requests,
     _maybe_record_lateral_review_advisory,
     _milestone_for_score,
+    adopt_displayed_question,
     plugin_question_advisory_meta,
     plugin_question_to_advise,
     question_advisory_wanted,
@@ -3247,7 +3248,8 @@ class InterviewHandler:
                         MCPToolError("Invalid batch session", tool_name="ouroboros_interview")
                     )
                 return Result.ok(batch_view(state, arguments.get("batch_page_size")))
-            if state.merge_turn_context(_normalized_turn_context(arguments)):
+            merged = state.merge_turn_context(_normalized_turn_context(arguments))
+            if adopt_displayed_question(arguments, state) or merged:
                 merge_save_result = await engine.save_state(state)
                 if merge_save_result.is_err:
                     return Result.err(

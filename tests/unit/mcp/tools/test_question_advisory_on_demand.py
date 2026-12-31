@@ -129,6 +129,32 @@ def test_the_environment_selects_the_mode(
 
 
 @pytest.mark.asyncio
+async def test_a_question_the_host_asked_itself_gets_the_panel(tmp_path: Path) -> None:
+    """A ``parent_question_required`` hand-off leaves the question unrecorded."""
+    handler = _handler(tmp_path)
+    engine = handler.interview_engine
+    state = (await engine.load_state("interview_on_demand")).unwrap()
+    state.rounds.clear()
+    engine.ask_next_question = AsyncMock(return_value=Result.ok("Which operating system?"))
+    request = {
+        "session_id": "interview_on_demand",
+        "question_advisory": True,
+        "last_question": "Which output format?",
+    }
+
+    response = (await handler.handle(request)).unwrap()
+    later = (await handler.handle({"session_id": "interview_on_demand"})).unwrap()
+
+    engine.ask_next_question.assert_not_awaited()
+    engine.save_state.assert_awaited()
+    assert response.meta["question_advisory_subagents"]
+    assert "Which output format?" in response.content[0].text
+    assert [entry.question for entry in state.rounds] == ["Which output format?"]
+    assert "Which output format?" in later.content[0].text
+    assert "question_advisory_subagents" not in later.meta
+
+
+@pytest.mark.asyncio
 async def test_a_plugin_child_advises_on_the_question_the_user_sees(tmp_path: Path) -> None:
     engine = MagicMock()
     engine.state_dir = tmp_path

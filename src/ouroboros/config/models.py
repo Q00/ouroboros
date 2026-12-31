@@ -233,8 +233,9 @@ class ClarificationConfig(BaseModel, frozen=True):
         question_advisory: When an interview question carries the advisory
             subagent panel. ``on_demand`` (the default) returns the question
             at once and attaches the panel only to a call that asks for it with
-            ``question_advisory: true``; ``every_question`` attaches it, and the
-            milestone lateral review, to every question.
+            ``question_advisory: true``; ``every_question`` attaches it to every
+            eligible question and restores the lateral review the first time the
+            interview reaches each milestone.
     """
 
     ambiguity_threshold: float = Field(default=0.2, ge=0.0, le=1.0)

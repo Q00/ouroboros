@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ouroboros.bigbang.ambiguity import AmbiguityScore, get_milestone
-from ouroboros.bigbang.interview import InterviewState
+from ouroboros.bigbang.interview import InterviewRound, InterviewState
 from ouroboros.config import get_question_advisory_mode
 from ouroboros.mcp.host_context import QuestionDeliveryCapability, current_mcp_host_context
 from ouroboros.mcp.tools.advisory_dispatch import strip_bridge_notice
@@ -173,6 +173,27 @@ def plugin_question_to_advise(
         return state.rounds[-1].question
     question = strip_bridge_notice(arguments.get("last_question"))
     return question if isinstance(question, str) and question.strip() else None
+
+
+def adopt_displayed_question(arguments: Mapping[str, Any], state: InterviewState) -> bool:
+    """Record the question on screen as pending when advice is asked for it.
+
+    After a ``parent_question_required`` hand-off the caller asked its own
+    question, which the interview has not recorded. Without this, asking for
+    help with it would generate a different question.
+    """
+    if state.is_complete or (state.rounds and state.rounds[-1].user_response is None):
+        return False
+    question = plugin_question_to_advise(arguments, state)
+    if question is None:
+        return False
+    state.rounds.append(
+        InterviewRound(
+            round_number=state.current_round_number, question=question, user_response=None
+        )
+    )
+    state.mark_updated()
+    return True
 
 
 def _attach_question_assist_requests(
