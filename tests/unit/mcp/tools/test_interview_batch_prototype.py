@@ -367,13 +367,17 @@ async def test_dangling_invalid_numeric_selection_does_not_save_an_answer(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("answers", "last_answer"),
+    ("answers", "first_selection", "last_answer"),
     [
-        ('1: a / 2: b / 3: "fast / 2: must not split"', "fast / 2: must not split"),
-        ("1: 1 / 2: 2 / 3: fast enough", "fast enough"),
+        ('1: a / 2: b / 3: "fast / 2: must not split"', (1,), "fast / 2: must not split"),
+        ("1: 1 / 2: 2 / 3: fast enough", (1,), "fast enough"),
+        ("1: a,b / 2: b / 3: fast enough", (1, 2), "fast enough"),
+        ("1: - / 2: b / 3: fast enough", (), "fast enough"),
     ],
 )
-async def test_sdk_batch_text_transport_and_explicit_independence(tmp_path, answers, last_answer):
+async def test_sdk_batch_text_transport_and_explicit_independence(
+    tmp_path, answers, first_selection, last_answer
+):
     from unittest.mock import patch
 
     from mcp import Client
@@ -417,7 +421,7 @@ async def test_sdk_batch_text_transport_and_explicit_independence(tmp_path, answ
         assert not result.is_error
         assert result.meta["batch_complete"] is True
     state = (await engine.load_state(sid)).value
-    assert state.rounds[0].batch_selected_indices == (1,)
+    assert state.rounds[0].batch_selected_indices == first_selection
     assert state.rounds[1].batch_selected_indices == (2,)
     assert state.rounds[2].user_response == last_answer
 
@@ -692,6 +696,13 @@ async def test_text_only_host_can_recover_ids_and_answer(tmp_path):
     digest = re.search(r"Batch digest: ([0-9a-f]{64})", text).group(1)
     ids = re.findall(r"question_id=([0-9a-f]{32})", text)
     assert len(ids) == 3
+    multi, *singles = re.split(r"(?m)^\d+\. ", text)[1:]
+    assert "Multiple choices" in multi and "commas" in multi and "'-' for none" in multi
+    assert "Single choice" not in multi
+    assert len(singles) == 2
+    for single in singles:
+        assert "Single choice" in single
+        assert "Multiple choices" not in single and "'-' for none" not in single
     answered = await handler.handle(
         {
             "session_id": sid,
@@ -702,3 +713,63 @@ async def test_text_only_host_can_recover_ids_and_answer(tmp_path):
     )
     assert answered.is_ok
     assert (await engine.load_state(sid)).value.rounds[0].question_id == ids[0]
+
+
+@pytest.mark.asyncio
+async def test_batch_effort_survives_replay_without_counting_generated_labels(tmp_path):
+    from ouroboros.persistence.event_store import EventStore
+
+    adapter = SimpleNamespace(
+        complete=AsyncMock(return_value=Result.ok(SimpleNamespace(content=_proposal())))
+    )
+    engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path, model="synthetic")
+    store = EventStore(f"sqlite+aiosqlite:///{tmp_path / 'effort.sqlite'}")
+    handler = InterviewHandler(
+        interview_engine=engine, llm_adapter=adapter, data_dir=tmp_path, event_store=store
+    )
+    handler._create_interview_engine = lambda: (engine, adapter)
+    try:
+        # Finish schema setup before timing background event writes.
+        await handler._ensure_initialized()
+        started = await handler.handle(
+            {
+                "initial_context": "Build a useful tool",
+                "structured_first_batch": True,
+                "cwd": str(tmp_path),
+            }
+        )
+        meta = started.value.meta
+        sid = meta["session_id"]
+        ids = [q["question_id"] for q in meta["questions"]]
+        text = "한글" * 110
+        payload = {
+            "session_id": sid,
+            "batch_confirm_digest": meta["batch_digest"],
+            "batch_independence_confirmed": True,
+            "batch_answers": [
+                {"question_id": ids[0], "selected_choices": [1, 2]},
+                {"question_id": ids[1], "answer": text},
+            ],
+        }
+        assert (await handler.handle(payload)).is_ok
+        assert (await handler.handle(payload)).is_ok
+        last = {**payload, "batch_answers": [{"question_id": ids[2], "selected_choices": [1]}]}
+        assert (await handler.handle(last)).is_ok
+        await handler._drain_bg_tasks()
+        rows = [
+            e.data
+            for e in await store.replay("interview", sid)
+            if e.type == "interview.response.recorded"
+        ]
+        assert len(rows) == 3
+        by_id = {row["question_id"]: row for row in rows}
+        first, second, third = (by_id[q] for q in ids)
+        assert first["batch_submission_id"] == second["batch_submission_id"]
+        assert third["batch_submission_id"] != first["batch_submission_id"]
+        assert [by_id[q]["selected_count"] for q in ids] == [2, 0, 1]
+        assert [by_id[q]["input_chars"] for q in ids] == [0, len(text), 0]
+        assert len(second["response_preview"]) == 200
+        assert text not in json.dumps(rows, ensure_ascii=False)
+    finally:
+        await handler._drain_bg_tasks()
+        await store.close()

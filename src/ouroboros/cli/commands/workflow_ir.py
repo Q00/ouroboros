@@ -36,7 +36,7 @@ def inspect_seed(
         spec = workflow_spec_from_seed(seed)
         validation = WorkflowValidationResult(ok=True)
     except Exception as exc:
-        print_error(f"Workflow IR inspection failed: {exc}")
+        print_error(f"Workflow IR inspection failed: {exc}", markup=False)
         raise typer.Exit(1) from exc
 
     payload = {
@@ -57,6 +57,9 @@ def inspect_seed(
 def _load_seed(seed_file: Path) -> Seed:
     try:
         raw = yaml.safe_load(seed_file.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        msg = f"Cannot read {seed_file}: save the file as UTF-8 and try again."
+        raise ValueError(msg) from exc
     except Exception as exc:  # pragma: no cover - exact yaml/os subclass varies
         msg = f"failed to read seed file: {exc}"
         raise ValueError(msg) from exc

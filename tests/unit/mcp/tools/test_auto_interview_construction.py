@@ -1397,7 +1397,9 @@ def test_auto_sub_interview_prompt_omits_code_exploration_and_tool_use_cues(
     assert adapter.messages
 
     prompt = adapter.messages[0].content
-    assert "Your ONLY job is to ask questions that reduce ambiguity" in prompt
+    assert "emit exactly ONE question and end with it" in prompt
+    assert "Never announce implementation work" in prompt
+    assert "Offer new options within the user's goal, constraints and non-goals" in prompt
     forbidden_cues = (
         "read the actual source code",
         "search for similar issues",

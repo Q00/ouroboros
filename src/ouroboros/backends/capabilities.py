@@ -647,8 +647,8 @@ _CAPABILITIES: tuple[BackendCapability, ...] = (
         # Antigravity is Google's successor to the Gemini CLI (the ``agy``
         # binary). Gemini CLI stops serving the Pro/Ultra/free consumer tiers
         # on 2026-06-18 and migrates those users to Antigravity. Runtime-only:
-        # ``agy -p`` prints a plain-text response (no ``--output-format``), so
-        # it drives the agentic orchestrator runtime but does not back
+        # ``agy -p`` supports structured runtime events, but this adapter
+        # drives the agentic orchestrator runtime and does not back
         # structured LLM completions or auto-interview answering.
         name="antigravity",
         aliases=("agy",),
@@ -780,23 +780,20 @@ def render_mcp_server_instructions() -> str:
         "Ouroboros turns a coding request into a spec with acceptance criteria, "
         "then builds and verifies it.\n"
         "\n"
-        "WHEN TO USE OUROBOROS: when the user's request matches a case below, "
-        "make the Ouroboros call your FIRST step, BEFORE reading code or "
-        'implementing it yourself. Do not wait for the literal word "ooo".\n'
-        '- Unsure what to build, a vague ask ("add notifications", "make it '
-        'production-ready", "build me X"), or no clear done: '
-        "`ouroboros_interview`.\n"
-        "- Work that spans several files or replaces a framework, language, "
-        "auth, storage, or API layer, and should end up working and tested: "
-        "`ouroboros_start_auto`.\n"
-        "- A Seed spec already exists: `ouroboros_start_execute_seed`.\n"
-        "- Goal, constraints, and success criteria already settled: "
+        "WHEN TO USE OUROBOROS\n"
+        "Call the matching tool FIRST, BEFORE reading or writing code. "
+        'Do not wait for the literal word "ooo".\n'
+        '- Vague goal or unclear criteria ("add notifications", '
+        '"make it production-ready", "build me X") -> `ouroboros_interview`.\n'
+        "- Build and test a multi-file change or a framework, language, "
+        "auth, storage or API layer replacement -> `ouroboros_start_auto`.\n"
+        "- Existing Seed spec -> `ouroboros_start_execute_seed`.\n"
+        "- Settled goal, constraints and success criteria -> "
         "`ouroboros_generate_seed` (no interview).\n"
-        "- The user is stuck after several failed fixes, or faces a "
-        "consequential choice with no clear winner (hard to undo, team split): "
-        "`ouroboros_lateral_think`.\n"
-        "- A PRD: `ouroboros_pm_interview`. Prove done work meets its "
-        "criteria: `ouroboros_start_evaluate`.\n"
+        "- User stuck after several failed fixes, or a consequential choice "
+        "with no clear winner (hard to undo, team split) -> `ouroboros_lateral_think`.\n"
+        "- Write a PRD -> `ouroboros_pm_interview`.\n"
+        "- Verify finished work against its criteria -> `ouroboros_start_evaluate`.\n"
         "Do not route simple questions or small unambiguous edits.\n"
         "\n"
         "TOOL DISCOVERY: tools may be DEFERRED (absent until loaded); absence "

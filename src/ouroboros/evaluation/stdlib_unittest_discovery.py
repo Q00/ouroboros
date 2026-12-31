@@ -65,14 +65,13 @@ def manifest_free_unittest_proposal(working_dir: Path) -> dict[str, str] | None:
                         return None
                     importable = package and path.name.isidentifier()
                     pending.append((path, next_depth, importable))
-                elif (
-                    entry.is_file(follow_symlinks=False)
-                    and fnmatch.fnmatchcase(entry.name, "test*.py")
-                    and path.stem.isidentifier()
+                elif entry.is_file(follow_symlinks=False) and fnmatch.fnmatchcase(
+                    entry.name, "test*.py"
                 ):
                     if not discoverable:
                         return None
-                    test_files.append(path)
+                    if path.stem.isidentifier():
+                        test_files.append(path)
             except OSError:
                 return None
 

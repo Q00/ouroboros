@@ -146,6 +146,14 @@ def test_recommended_minimax_models_preserve_availability_and_other_routes(prefi
     assert mc.recommended_cli_models("other", models) == models
 
 
+@pytest.mark.parametrize("prefix", ["minimax/", "minimax-cn/"])
+def test_recommended_minimax_models_keep_m4_when_listed(prefix):
+    m4 = prefix + "MiniMax-M4"
+    flash = prefix + "MiniMax-M3.1-Flash"
+    assert mc.recommended_cli_models("opencode", (flash, m4)) == (m4, flash)
+    assert mc.recommended_cli_models("opencode", (flash,)) == (flash,)
+
+
 def test_gateway_flash_ids_are_not_interchangeable():
     models = (
         "openrouter/minimax/minimax-m3.1-flash",

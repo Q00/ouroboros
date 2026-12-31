@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -1690,12 +1691,23 @@ class TestSpecVerifier:
         )
 
         try:
+            source_root = Path(__file__).resolve().parents[2] / "src"
+            # The host test process may carry a PYTHONHOME/PYTHONPATH pair from
+            # a project venv or an xdist worker. Letting those startup knobs
+            # reach this proof can make CPython load a stdlib ``re`` module
+            # beside a different ``_sre`` extension (``SRE module mismatch``).
+            # ``-I`` ignores Python startup environment variables; the explicit
+            # bootstrap keeps this child on the checkout under test.
+            bootstrap = f"import sys; sys.path.insert(0, {str(source_root)!r})\n"
+            child_env = os.environ.copy()
+            child_env["PYTHONHOME"] = "/definitely/not/python"
+            child_env["PYTHONPATH"] = "/definitely/not/python"
             completed = subprocess.run(
-                [sys.executable, "-c", script],
+                [sys.executable, "-I", "-c", bootstrap + script],
                 capture_output=True,
                 text=True,
                 timeout=60,
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+                env=child_env,
             )
         except subprocess.TimeoutExpired:
             pytest.fail("hostile patterns did not finish — nullability is being decided by running")

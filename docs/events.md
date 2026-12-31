@@ -139,9 +139,15 @@ the execution.
 
 ### auto.expectations.researched
 
-Written once per `ooo auto` session after the interview, by
-`auto/expectations.py`, with the outcome of the research on what a typical
-current product of the requested kind includes.
+When the Auto pipeline collects the research result after the interview,
+`auto/expectations.py` emits the outcome once. Reading the same result again
+produces no additional event. A blocked interview skips collection. If the
+interview backend dispatches through a host plugin, Auto creates no
+researcher. Neither path emits this event.
+
+With a researcher configured, a zero timeout records `disabled`. Otherwise,
+a workspace with existing code records `skipped_brownfield`. In both cases
+the pipeline makes no research call.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -149,7 +155,7 @@ current product of the requested kind includes.
 | `outcome` | `string` | `ok`, `timeout`, `failed`, `skipped_brownfield` or `disabled` |
 | `line_count` | `integer` | Lines the Seed carries as `SourcedScope.expected_experience` |
 | `elapsed_seconds` | `number` | Time the research took |
-| `timeout_seconds` | `number` | The bound it ran under |
+| `timeout_seconds` | `number` | The smaller of the research timeout and the interview budget, or `0` for `disabled` and `skipped_brownfield` |
 
 ### mcp.job.acceptance_pending_observed
 
@@ -301,6 +307,9 @@ missing field as unknown. `ouroboros init list --summary` reads them.
 | `interview.started` | `surface` | `string?` | `console`, `mcp`, `cli_init`, `auto`, or `unknown` |
 | `interview.started` | `host` | `string?` | For a start inside an MCP request: the host family the server normalized from `clientInfo.name` (`claude_code`, `codex`, `opencode`, `other_known`, `unknown`); absent otherwise |
 | `interview.response.recorded` | `answer_source` | `string?` | `from_user`, `from_code`, `auto_confirmed`, `from_research`, `from_auto`, or `unknown` |
+| `interview.response.recorded` | `batch_submission_id` | `string?` | Each submission groups newly saved batch answers under one ID. Distinct IDs count submissions with at least one recorded response. If an event write fails after the answers are saved, a group can be incomplete or missing. Retrying the same answers does not recreate missing events. |
+| `interview.response.recorded` | `selected_count` | `int?` | Number of selected indices in this batch answer, zero for free text. |
+| `interview.response.recorded` | `input_chars` | `int?` | Unicode code points in submitted batch answer text before preview truncation, zero for selections. This measures payload length, not keystrokes. Use `answer_source` for attribution. Missing fields mean unmeasured. |
 | `interview.response.recorded` | `closure` | `object?` | CLI `init` only: the closure snapshot after scoring this answer |
 | `interview.response.emitted` | `closure` | `object?` | `start` and `answer` responses: the snapshot that led to asking this question instead of closing |
 | `interview.completed` | `closure` | `object?` | The snapshot that closed the interview |

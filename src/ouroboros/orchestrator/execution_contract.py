@@ -25,6 +25,7 @@ from ouroboros.orchestrator.execution_authority import (
 from ouroboros.orchestrator.execution_guidance import ExecutionGuidanceBundle
 from ouroboros.orchestrator.execution_semantics import (
     ExecutionSemanticsRejection,
+    migrated_pre_integration_execution_semantics,
 )
 from ouroboros.orchestrator.legacy_identity import note_legacy_identity_path
 from ouroboros.orchestrator.mcp_tools import SessionToolCatalog, serialize_tool_catalog
@@ -186,7 +187,7 @@ class ContractStateCell[T]:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionContractState:
-    """Nine callback-backed fields whose partial restore mutations are observable."""
+    """Callback-backed fields whose partial restore mutations are observable."""
 
     _execution_contract: ContractStateCell[dict[str, Any] | None]
     _execution_guidance: ContractStateCell[ExecutionGuidanceBundle | None]
@@ -196,6 +197,7 @@ class ExecutionContractState:
     _route_economics: ContractStateCell[EconomicsConfig]
     _shadow_replay_enabled: ContractStateCell[bool]
     _transcript_verifier: ContractStateCell[Literal["decide", "record"]]
+    _enable_integration_ownership: ContractStateCell[bool]
     _verify_shell_identity: ContractStateCell[dict[str, str] | None]
 
 
@@ -1097,6 +1099,25 @@ class ExecutionContract:
             )
             raw_execution_semantics = migrated_verifier_semantics
 
+        migrated_integration_semantics = migrated_pre_integration_execution_semantics(
+            raw_execution_semantics
+        )
+        if migrated_integration_semantics is not None:
+            if raw_proof.get("execution_semantics_fingerprint") != (
+                self._dependencies._execution_semantics_fingerprint(raw_execution_semantics)
+            ):
+                raise self._dependencies.error_type(
+                    message="Cannot resume with an invalid pre-integration contract",
+                    details={"invalid": "execution_semantics_fingerprint"},
+                )
+            raw_contract = deepcopy(dict(raw_contract))
+            raw_proof = raw_contract["frugality_proof"]
+            raw_contract["execution_semantics"] = migrated_integration_semantics
+            raw_proof["execution_semantics_fingerprint"] = (
+                self._dependencies._execution_semantics_fingerprint(migrated_integration_semantics)
+            )
+            raw_execution_semantics = migrated_integration_semantics
+
         migrate_preflight_contract = (
             self._dependencies._valid_legacy_preflight_execution_semantics_contract(
                 raw_execution_semantics
@@ -1690,6 +1711,11 @@ class ExecutionContract:
             # started deciding (every run sealed before the setting existed)
             # resumes deciding, one that started recording keeps recording.
             self._state._transcript_verifier.value = persisted_verifier
+        if isinstance(raw_execution_semantics, Mapping):
+            # Restore the run's sealed decision before comparing other live policy.
+            self._state._enable_integration_ownership.value = raw_execution_semantics[
+                "enable_integration_ownership"
+            ]
         current_execution_semantics = self._dependencies._execution_semantics_contract()
         if (
             not migrate_legacy_contract
@@ -1768,4 +1794,10 @@ class ExecutionContract:
             )
             self._state._execution_contract.value["frugality_proof"] = migrated_proof
             return True
-        return False
+        # v4/v5 lack a sealed shell identity. Keep their original resume path:
+        # persisting the temporary None would cause drift on the next resume.
+        return (
+            migrated_sandbox_semantics is not None
+            or migrated_verifier_semantics is not None
+            or migrated_integration_semantics is not None
+        )

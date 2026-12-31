@@ -130,6 +130,7 @@ agent host. The full command list is in
 [GJC](./docs/runtime-guides/gjc.md) ·
 [Antigravity CLI](./docs/runtime-guides/antigravity.md) ·
 [Grok Build CLI](./docs/runtime-guides/grok.md) ·
+[Grok Bot host](./docs/runtime-guides/grok-bot.md) ·
 [DeepSeek Harness](./docs/guides/deepseek-harness.md)
 
 The installer connects the ones you have; the console's **Connect** page
