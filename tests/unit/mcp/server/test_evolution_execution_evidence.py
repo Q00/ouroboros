@@ -308,6 +308,7 @@ async def test_execution_scope_without_executed_checks_cannot_approve(
             AsyncMock(return_value=MechanicalConfig(working_dir=tmp_path)),
         ),
         patch("ouroboros.evaluation.semantic.SemanticEvaluator.evaluate", semantic),
+        patch("ouroboros.evaluation.pipeline.author_check", AsyncMock(return_value=None)),
     ):
         decided = await GenerationCheckPackages(
             event_store=None, evaluate_criteria=evaluate

@@ -13,10 +13,12 @@ feedback, never grant it. Without executed evidence the result is
 unverified (see ``AcceptanceState``).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 from ouroboros.core.errors import ProviderError, ValidationError
 from ouroboros.core.types import Result
+from ouroboros.evaluation.authored_check import author_check
 from ouroboros.evaluation.consensus import ConsensusConfig, ConsensusEvaluator
 from ouroboros.evaluation.mechanical import (
     MechanicalConfig,
@@ -57,6 +59,8 @@ class PipelineConfig:
         semantic: Stage 2 configuration
         consensus: Stage 3 configuration
         trigger: Trigger matrix configuration
+        project_dir: Project in which a criterion without executed evidence gets
+            a check the evaluator writes (``authored_check``); ``None`` writes none
     """
 
     stage1_enabled: bool = True
@@ -66,6 +70,7 @@ class PipelineConfig:
     semantic: SemanticConfig | None = None
     consensus: ConsensusConfig | None = None
     trigger: TriggerConfig | None = None
+    project_dir: Path | None = None
 
 
 class EvaluationPipeline:
@@ -166,6 +171,18 @@ class EvaluationPipeline:
         if context.recorded_checks:
             base = stage1_result or MechanicalResult(passed=True, checks=())
             stage1_result = base.with_recorded(context.recorded_checks)
+
+        # Nothing executed decided this criterion: write a check for it and run it.
+        if self._config.project_dir is not None and (
+            stage1_result is None or stage1_result.disposition is MechanicalDisposition.NO_EVIDENCE
+        ):
+            semantic = self._config.semantic or SemanticConfig()
+            assert semantic.model is not None
+            check = await author_check(self._llm, semantic.model, context, self._config.project_dir)
+            if check is not None:
+                context = replace(context, recorded_checks=(*context.recorded_checks, check))
+                base = stage1_result or MechanicalResult(passed=True, checks=())
+                stage1_result = base.with_recorded(context.recorded_checks)
 
         # Only an executed failure stops here. A result with no executed
         # evidence continues so the advisory review can supply feedback;

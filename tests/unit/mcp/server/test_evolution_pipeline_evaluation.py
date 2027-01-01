@@ -341,3 +341,49 @@ async def test_report_projection_keeps_incomplete_collection_guard(
             rows = await module.evaluate_criteria_with_pipeline(_seed(), (0, 1), **kwargs)
             assert rows == {}
     semantic.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_each_criterion_is_decided_by_its_own_seed_command(tmp_path: Path) -> None:
+    """A favorable review and written check must not replace a failing declared command."""
+    from ouroboros.core.seed import AcceptanceCriterionSpec
+    from ouroboros.evaluation.models import CheckResult, CheckType
+
+    seed = _seed()
+    seed.acceptance_criteria = (
+        AcceptanceCriterionSpec(description="broken", verify_command="exit 1"),
+        AcceptanceCriterionSpec(description="works", verify_command="exit 0"),
+        "has no command",
+    )
+    author = AsyncMock(
+        return_value=CheckResult(CheckType.AUTHORED_CHECK, True, "ok", executed=True)
+    )
+    kwargs = {
+        "artifact": "done",
+        "project_dir": str(tmp_path),
+        "llm_adapter": AsyncMock(),
+        "semantic_model": "semantic-model",
+        "detector_backend": None,
+    }
+    with (
+        patch.object(
+            module, "_project_mechanical_config", AsyncMock(return_value=_config(None, tmp_path))
+        ),
+        patch(SEMANTIC_PATH, AsyncMock(return_value=Result.ok((_semantic(approve=True), [])))),
+        patch("ouroboros.evaluation.pipeline.author_check", author),
+    ):
+        rows = await module.evaluate_criteria_with_pipeline(
+            seed, (0, 1, 2), stage1_enabled=True, **kwargs
+        )
+        assert author.await_count == 1
+        whole = await module.evaluate_generation_with_pipeline(
+            seed=seed, stage1_enabled=True, **kwargs
+        )
+        off = await module.evaluate_criteria_with_pipeline(
+            seed, (0, 1, 2), stage1_enabled=False, **kwargs
+        )
+
+    assert [rows[index].rendered_verdict for index in range(3)] == ["FAIL", "PASS", "PASS"]
+    # The generation as a whole gets no written check, and a disabled Stage 1 runs nothing.
+    assert not whole.final_approved and author.await_count == 1
+    assert {row.rendered_verdict for row in off.values()} == {"NOT_EVALUATED"}

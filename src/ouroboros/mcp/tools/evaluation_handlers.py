@@ -7,6 +7,7 @@ Contains handlers for drift measurement, evaluation, and lateral thinking tools:
 """
 
 import asyncio
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,7 @@ from ouroboros.core.project_paths import resolve_path_against_base, resolve_seed
 from ouroboros.core.seed import AcceptanceCriterionSpec, Seed, ac_text
 from ouroboros.core.types import Result
 from ouroboros.evaluation.models import (
+    CRITERION_CHECK_TYPES,
     AcceptanceState,
     CheckResult,
     MechanicalDisposition,
@@ -33,6 +35,7 @@ from ouroboros.evaluation.models import (
     derive_acceptance_state,
     review_scope,
 )
+from ouroboros.evaluation.seed_redaction import hidden_seed_values
 from ouroboros.mcp.errors import MCPAuthError, MCPServerError, MCPTimeoutError, MCPToolError
 from ouroboros.mcp.job_manager import JobLinks, JobManager
 from ouroboros.mcp.telemetry_boundary import (
@@ -43,6 +46,7 @@ from ouroboros.mcp.tools.evaluation_package_evidence import (
     evidence_for_criteria,
     recorded_checks_by_position,
 )
+from ouroboros.mcp.tools.evaluation_seed_commands import seed_command_evidence
 from ouroboros.mcp.tools.evaluation_stage1_report import (
     format_stage1_result,
     serialize_stage1_result,
@@ -174,6 +178,18 @@ def _contracts_for_criteria(
         )
     by_text = _seed_ac_spec_map(seed)
     return tuple(by_text.get(text) for text in criteria)
+
+
+def _siblings_of_criteria(
+    criteria: tuple[str, ...], seed: Seed | None
+) -> tuple[tuple[str, ...], ...]:
+    """The product's other criteria for each one, evaluated in this call or not."""
+    declared = tuple(ac_text(ac).strip() for ac in seed.acceptance_criteria) if seed else ()
+    siblings = []
+    for index, text in enumerate(criteria):
+        known, at = (declared, declared.index(text)) if text in declared else (criteria, index)
+        siblings.append((*known[:at], *known[at + 1 :]))
+    return tuple(siblings)
 
 
 async def _default_brownfield_project_dir() -> Path | None:
@@ -780,6 +796,7 @@ class EvaluateHandler:
             )
 
             contracts = _contracts_for_criteria(acceptance_criteria, seed)
+            siblings = _siblings_of_criteria(acceptance_criteria, seed)
 
             # Evaluation reads multiple spec files (one Read call per AC).
             # Use a dedicated adapter with a higher turn budget — the shared
@@ -853,12 +870,20 @@ class EvaluateHandler:
                         working_dir=str(working_dir),
                         error=str(exc),
                     )
+            hidden = hidden_seed_values(seed.acceptance_criteria if seed is not None else ())
+            seed_checks = await seed_command_evidence(contracts, working_dir, hidden=hidden)
+            recorded_checks = tuple(
+                recorded + declared
+                for recorded, declared in zip(recorded_checks, seed_checks, strict=True)
+            )
             mechanical_config = build_mechanical_config(working_dir)
             config = PipelineConfig(
                 mechanical=mechanical_config,
                 semantic=SemanticConfig(
                     model=get_llm_model_for_role("semantic_evaluation", backend=backend)
                 ),
+                # Without a criterion there is nothing a written check could decide.
+                project_dir=working_dir if acceptance_criteria else None,
             )
             pipeline = EvaluationPipeline(llm_adapter, config)
 
@@ -884,6 +909,9 @@ class EvaluateHandler:
                     contracts=contracts,
                     emit_terminal_telemetry=emit_terminal_telemetry,
                     recorded_checks=recorded_checks,
+                    hidden_values=hidden,
+                    other_criteria=siblings,
+                    shares_stage1=mechanical_config.has_commands,
                 )
 
             context = EvaluationContext(
@@ -899,6 +927,8 @@ class EvaluateHandler:
                 artifact_bundle=artifact_bundle,
                 executor_backend=executor_backend,
                 recorded_checks=recorded_checks[0] if acceptance_criteria else (),
+                hidden_values=hidden,
+                other_criteria=siblings[0] if siblings else (),
             )
             result = await pipeline.evaluate(context)
 
@@ -1049,6 +1079,9 @@ class EvaluateHandler:
         contracts: tuple[AcceptanceCriterionSpec | None, ...] = (),
         emit_terminal_telemetry: bool = True,
         recorded_checks: tuple[tuple[CheckResult, ...], ...] = (),
+        shares_stage1: bool = True,
+        hidden_values: tuple[str, ...] = (),
+        other_criteria: tuple[tuple[str, ...], ...] = (),
     ) -> Result[MCPToolResult, MCPServerError]:
         """Evaluate each AC individually and return an aggregated checklist (#366).
 
@@ -1075,12 +1108,45 @@ class EvaluateHandler:
         contracts = contracts or (None,) * len(acceptance_criteria)
         # Each criterion's own recorded evidence, by position.
         recorded = recorded_checks or tuple(() for _ in acceptance_criteria)
+        siblings = other_criteria or _siblings_of_criteria(acceptance_criteria, None)
 
         log.info(
             "mcp.tool.evaluate.multi_ac_started",
             session_id=session_id,
             ac_count=len(acceptance_criteria),
         )
+
+        # --- Stage 2+: parallelize remaining ACs (Stage 1 injected) ---
+        async def _run_one(
+            index: int, ac_text: str, shared_stage1: MechanicalResult | None
+        ) -> Result[object, object]:
+            context = EvaluationContext(
+                execution_id=session_id,
+                seed_id=seed_id,
+                current_ac=ac_text,
+                current_ac_spec=contracts[index],
+                artifact=artifact,
+                artifact_type=artifact_type,
+                goal=goal,
+                constraints=constraints,
+                trigger_consensus=trigger_consensus,
+                artifact_bundle=artifact_bundle,
+                executor_backend=executor_backend,
+                recorded_checks=recorded[index],
+                hidden_values=hidden_values,
+                other_criteria=siblings[index],
+            )
+            return await pipeline.evaluate(  # type: ignore[attr-defined]
+                context,
+                stage1_result=shared_stage1,
+            )
+
+        def _rest(shared: MechanicalResult | None) -> list[Coroutine[Any, Any, Result]]:
+            return [
+                _run_one(index, text, shared)
+                for index, text in enumerate(acceptance_criteria)
+                if index
+            ]
 
         # --- Stage 1: run once via the first AC's full pipeline call ---
         first_context = EvaluationContext(
@@ -1096,9 +1162,21 @@ class EvaluateHandler:
             artifact_bundle=artifact_bundle,
             executor_backend=executor_backend,
             recorded_checks=recorded[0],
+            hidden_values=hidden_values,
+            other_criteria=siblings[0],
         )
-        first_result = await pipeline.evaluate(first_context)  # type: ignore[attr-defined]
+        # With no project command there is nothing to run once and share, so
+        # the first criterion does not have to finish before the others start.
+        rest = None if shares_stage1 else asyncio.gather(*_rest(None), return_exceptions=True)
+        try:
+            first_result = await pipeline.evaluate(first_context)  # type: ignore[attr-defined]
+        except BaseException:
+            if rest is not None:
+                rest.cancel()
+            raise
         if first_result.is_err:
+            if rest is not None:
+                rest.cancel()
             err = first_result.error
             rendered = err.format_details() if hasattr(err, "format_details") else str(err)
             if emit_terminal_telemetry:
@@ -1120,30 +1198,8 @@ class EvaluateHandler:
         first_stage1 = first_result.value.stage1_result
         shared_stage1 = first_stage1.command_checks() if first_stage1 is not None else None
 
-        # --- Stage 2+: parallelize remaining ACs (Stage 1 injected) ---
-        async def _run_one(index: int, ac_text: str) -> Result[object, object]:
-            context = EvaluationContext(
-                execution_id=session_id,
-                seed_id=seed_id,
-                current_ac=ac_text,
-                current_ac_spec=contracts[index],
-                artifact=artifact,
-                artifact_type=artifact_type,
-                goal=goal,
-                constraints=constraints,
-                trigger_consensus=trigger_consensus,
-                artifact_bundle=artifact_bundle,
-                executor_backend=executor_backend,
-                recorded_checks=recorded[index],
-            )
-            return await pipeline.evaluate(  # type: ignore[attr-defined]
-                context,
-                stage1_result=shared_stage1,
-            )
-
-        remaining_gathered = await asyncio.gather(
-            *(_run_one(index, ac) for index, ac in enumerate(acceptance_criteria) if index),
-            return_exceptions=True,
+        remaining_gathered = await (
+            rest or asyncio.gather(*_rest(shared_stage1), return_exceptions=True)
         )
         gathered = (first_result, *remaining_gathered)
 
@@ -1207,8 +1263,13 @@ class EvaluateHandler:
             code_changes = await self._has_code_changes(working_dir)
 
         # The run's Stage 1: the shared command checks plus every criterion's
-        # recorded check package evidence, decided by the one classifier.
-        run_recorded = tuple(check for checks in recorded for check in checks)
+        # own evidence, decided by the one classifier.
+        run_recorded = tuple(
+            check
+            for result in eval_results
+            for check in (result.stage1_result.checks if result.stage1_result else ())
+            if check.check_type in CRITERION_CHECK_TYPES
+        )
         run_stage1 = shared_stage1
         if run_recorded:
             run_stage1 = (shared_stage1 or MechanicalResult(passed=True, checks=())).with_recorded(

@@ -89,7 +89,9 @@ def _rejected_result() -> MCPToolResult:
 
 
 async def _wait_terminal(manager: JobManager, job_id: str):
-    for _ in range(200):
+    # A real chain of several jobs: the bound only stops a hang.
+    deadline = asyncio.get_running_loop().time() + 60
+    while asyncio.get_running_loop().time() < deadline:
         snapshot = await manager.get_snapshot(job_id)
         if snapshot.is_terminal:
             return snapshot

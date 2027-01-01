@@ -11,6 +11,7 @@ feedback that Wonder and Reflect render for the next generation.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import os
 from pathlib import Path
@@ -18,11 +19,15 @@ from typing import Any
 
 import structlog
 
+from ouroboros.core.errors import ProviderError, ValidationError
 from ouroboros.core.lineage import ACResult, EvaluationSummary, FeedbackMetadata
 from ouroboros.core.seed import ac_texts
+from ouroboros.core.types import Result
 from ouroboros.evaluation.models import (
     AcceptanceState,
+    CheckResult,
     EvaluationResult,
+    MechanicalResult,
     model_review_withhold_reason,
     review_scope,
 )
@@ -269,7 +274,8 @@ async def evaluate_criteria_with_pipeline(
     A criterion no check package and no verifier decided (for example a
     preservation criterion, which has no reproduction check on any base) is
     evaluated by the pipeline: the project's command checks run once in
-    ``project_dir`` and are shared, then each criterion gets the advisory
+    ``project_dir`` and are shared, then each criterion gets its declared
+    Seed command, a written check when nothing else executed, and the advisory
     review, which sees those executed checks. Approval still needs executed
     evidence and the review can only withhold. A criterion the pipeline
     leaves unverified, or could not evaluate, is returned not evaluated.
@@ -286,6 +292,8 @@ async def evaluate_criteria_with_pipeline(
         eval_artifact_path,
         with_artifact_file,
     )
+    from ouroboros.evaluation.seed_redaction import hidden_seed_values
+    from ouroboros.mcp.tools.evaluation_seed_commands import seed_command_evidence
 
     criteria = tuple(getattr(seed, "acceptance_criteria", ()) or ())
     texts = ac_texts(criteria)
@@ -303,45 +311,69 @@ async def evaluate_criteria_with_pipeline(
             stage3_enabled=False,
             mechanical=mechanical,
             semantic=SemanticConfig(model=semantic_model),
+            project_dir=Path(project_dir) if run_stage1 and project_dir else None,
         ),
     )
     goal, constraints = review_scope(seed)
     bundle = ArtifactCollector().collect(artifact, project_dir)
     if project_dir:
         bundle = with_artifact_file(bundle, eval_artifact_path(Path(project_dir)), artifact)
-    stage1 = None
-    rows: dict[int, ACResult] = {}
-    for index in indices:
-        if not 0 <= index < len(criteria):
-            continue
-        criterion = criteria[index]
+    selected = [index for index in indices if 0 <= index < len(criteria)]
+    specs = [spec if isinstance(spec, AcceptanceCriterionSpec) else None for spec in criteria]
+    hidden = hidden_seed_values(criteria)
+    declared: dict[int, tuple[CheckResult, ...]] = {}
+    if run_stage1 and project_dir is not None:
+        evidence = await seed_command_evidence(
+            [specs[index] for index in selected], Path(project_dir), hidden=hidden
+        )
+        declared = dict(zip(selected, evidence, strict=True))
+
+    async def evaluate(
+        index: int, shared: MechanicalResult | None
+    ) -> Result[EvaluationResult, ProviderError | ValidationError]:
         context = EvaluationContext(
             execution_id=f"eval_{seed.metadata.seed_id}_ac{index}",
             seed_id=seed.metadata.seed_id,
             current_ac=texts[index],
-            current_ac_spec=criterion if isinstance(criterion, AcceptanceCriterionSpec) else None,
+            other_criteria=tuple(text for i, text in enumerate(texts) if i != index),
+            current_ac_spec=specs[index],
+            recorded_checks=declared.get(index, ()),
+            hidden_values=hidden,
             artifact=artifact,
             artifact_type="code",
             goal=goal,
             constraints=constraints,
             artifact_bundle=bundle,
         )
-        outcome = await pipeline.evaluate(context, stage1_result=stage1)
+        return await pipeline.evaluate(context, stage1_result=shared)
+
+    # Project commands run once, with the first criterion. Without any there is
+    # nothing to share and no reason to wait for it.
+    outcomes = {}
+    stage1 = None
+    if mechanical is not None and mechanical.has_commands:
+        for index in selected:
+            outcomes[index] = outcome = await evaluate(index, stage1)
+            if stage1 is None and outcome.is_ok and outcome.value.stage1_result is not None:
+                stage1 = outcome.value.stage1_result.command_checks()
+    else:
+        found = await asyncio.gather(*(evaluate(index, None) for index in selected))
+        outcomes = dict(zip(selected, found, strict=True))
+    rows: dict[int, ACResult] = {}
+    for index, outcome in outcomes.items():
         if outcome.is_err:
             log.warning(
                 "evolution.evaluation.criterion_failed", ac_index=index, error=str(outcome.error)
             )
             continue
         result = outcome.value
-        if stage1 is None and result.stage1_result is not None:
-            stage1 = result.stage1_result.command_checks()
         state = result.acceptance_state
         verdict = {AcceptanceState.APPROVED: "pass", AcceptanceState.REJECTED: "fail"}.get(state)
         stage2 = result.stage2_result
         rows[index] = ACResult(
             ac_index=index,
             ac_content=texts[index],
-            semantic_ac_key=getattr(criterion, "semantic_ac_key", None),
+            semantic_ac_key=getattr(criteria[index], "semantic_ac_key", None),
             passed=verdict == "pass",
             score=stage2.score if stage2 is not None else None,
             evidence=(
