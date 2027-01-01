@@ -423,7 +423,12 @@ input and output the journal stores.
 |-------|------------------|
 | `on` (default when unset) | Retains a size-limited excerpt. It may contain sensitive text. |
 | `off` | Omits the preview field. |
-| `redacted` | Replaces the preview text with a length marker such as `<redacted len=42>`. |
+| `redacted` | Normally replaces text with a length marker such as `<redacted len=42>`. See the exception below. |
+
+The `redacted` mode preserves text that starts with `<redacted len=` and
+ends with `>`. The entire value can remain visible, even if it contains
+more than a length marker. Before sharing a journal, check `args_preview`,
+`result_preview`, `prompt_preview` and `completion_preview`.
 
 An unrecognized value falls back to `off`. Hashes and call metadata remain
 available in all three modes.
