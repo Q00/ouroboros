@@ -248,8 +248,10 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
 # The summary line of pytest or unittest, whose run time differs between
 # two otherwise equal runs. A time anywhere else may be what the check is about.
 _PYTEST_COUNT = r"\d+ (?:subtests )?(?:failed|passed|skipped|deselected|xfailed|xpassed|rerun|errors?|warnings?)"
+_PYTEST_COLLECTED = r"(?:no|\d+|\d+/\d+) tests? collected(?: \(\d+ deselected\))?"
 _RUN_SUMMARY_RE = re.compile(
-    rf"(?:=+ )?(no tests ran|{_PYTEST_COUNT}(?:, {_PYTEST_COUNT})*|Ran \d+ tests?)"
+    rf"(?:=+ )?(no tests ran|(?:{_PYTEST_COLLECTED}|{_PYTEST_COUNT})(?:, {_PYTEST_COUNT})*"
+    r"|Ran \d+ tests?)"
     r" in \d+(?:\.\d+)?s(?: \([^()]*\))?(?: =+)?\s*"
 )
 _ANSI_STYLE_RE = re.compile(r"\x1b\[[\d;]*m")
@@ -266,13 +268,19 @@ def _without_run_time(tail: str) -> str:
 
 
 def _is_same_output(previous: str, latest: str) -> bool:
-    """Return whether two output tails are equal apart from a test runner's run time."""
+    """Return whether two output tails are equal apart from a test runner's run time.
 
-    shorter, longer = sorted((_without_run_time(previous), _without_run_time(latest)), key=len)
-    if min(len(previous), len(latest)) < _VERIFY_OUTPUT_TAIL_CHARS:
-        return shorter == longer
-    # Both were cut to one length, so a longer run time moved the start of its tail.
-    return longer.endswith(shorter)
+    A tail of full length may have lost its start, and a longer run time makes it
+    lose more. Such a tail then equals the end of the other one. A shorter tail is
+    the whole output, so it never counts as the end of anything.
+    """
+
+    first, second = _without_run_time(previous), _without_run_time(latest)
+    return (
+        first == second
+        or (len(previous) >= _VERIFY_OUTPUT_TAIL_CHARS and second.endswith(first))
+        or (len(latest) >= _VERIFY_OUTPUT_TAIL_CHARS and first.endswith(second))
+    )
 
 
 def is_same_failure(

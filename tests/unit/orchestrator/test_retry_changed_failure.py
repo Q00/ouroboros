@@ -215,6 +215,10 @@ _COUNTS = (
     "12 failed, 3 passed, 1 skipped, 2 deselected, 1 xfailed, 1 xpassed, 1 warning, 2 errors",
     "1 failed, 1 rerun",
     "1 failed, 3 subtests passed",
+    "no tests collected",
+    "no tests collected (4 deselected)",
+    "1 test collected, 1 error",
+    "3/7 tests collected (4 deselected), 2 errors",
 )
 
 
@@ -262,3 +266,26 @@ def test_any_other_change_in_a_tail_is_seen() -> None:
             at = len(second) - len(summary[1]) - 1 - rng.randrange(shown)
             changed = second[:at] + "Z" + second[at + 1 :]
             assert not is_same_failure(_rejected(first), _rejected(changed))
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_a_run_time_that_moves_the_cut_never_hides_a_repeat(quiet: bool) -> None:
+    summaries = [
+        _pytest_summary("1 failed", seconds, quiet=quiet, color=False) for seconds in _DURATIONS
+    ]
+    for length in range(1_880, 2_010):
+        body = "".join(f"{number % 10}" for number in range(length)) + "\n"
+        tails = [(body + summary)[-2000:] for summary in summaries]
+        for first in tails:
+            for second in tails:
+                assert is_same_failure(_rejected(first), _rejected(second))
+                # A change that both tails show is never taken for a moved cut.
+                changed = second[:1_850] + "Z" + second[1_851:]
+                assert changed != second
+                assert not is_same_failure(_rejected(first), _rejected(changed))
+
+
+def test_a_whole_output_is_not_the_end_of_a_cut_one() -> None:
+    cut = ("E  assert 1 == 2\n" * 200 + "1 failed in 7.15s\n")[-2000:]
+    assert not is_same_failure(_rejected("1 failed in 4.40s\n"), _rejected(cut))
+    assert not is_same_failure(_rejected(cut), _rejected("1 failed in 4.40s\n"))
