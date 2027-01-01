@@ -32,6 +32,7 @@ from ouroboros.core.requirement_candidate import (
 from ouroboros.core.security import InputValidator
 from ouroboros.core.types import Result
 from ouroboros.interview_adapters import (
+    CONFUSED_TERM_LIMIT,
     InterviewTurnContext,
     ReferenceContrastResolution,
     ReferenceCue,
@@ -444,7 +445,7 @@ class InterviewState(BaseModel):
             if term.casefold() not in seen_terms:
                 pending.append(term)
                 seen_terms.add(term.casefold())
-        self.pending_confused_terms = tuple(pending)
+        self.pending_confused_terms = tuple(pending[:CONFUSED_TERM_LIMIT])
 
         cues_by_id = {cue.reference_id: cue for cue in self.reference_cues}
         cue_order = [cue.reference_id for cue in self.reference_cues]

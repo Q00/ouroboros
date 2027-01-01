@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import re
 
 from ouroboros.interview_adapters.manifest import GlossaryManifest, GlossaryTerm
-from ouroboros.interview_adapters.models import InterviewTurnContext
+from ouroboros.interview_adapters.models import CONFUSED_TERM_LIMIT, InterviewTurnContext
 from ouroboros.interview_adapters.registry import BuiltinGlossaryRegistry, builtin_registry
 
 MAX_INJECTED_TERMS = 3
@@ -72,7 +72,7 @@ def _postfix_matches(
 
 
 def detect_explicit_confusion_terms(text: str) -> tuple[str, ...]:
-    """Return terms from conservative explicit-confusion phrasing only."""
+    """Return up to one turn's worth of distinct explicit-confusion terms."""
 
     if _DECISION_ONLY_PATTERN.search(text):
         return ()
@@ -99,6 +99,8 @@ def detect_explicit_confusion_terms(text: str) -> tuple[str, ...]:
                 if key not in seen:
                     found.append(term)
                     seen.add(key)
+                    if len(found) == CONFUSED_TERM_LIMIT:
+                        return tuple(found)
     return tuple(found)
 
 

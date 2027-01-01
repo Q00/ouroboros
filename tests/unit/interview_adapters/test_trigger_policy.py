@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ouroboros.interview_adapters.models import InterviewTurnContext
+from ouroboros.interview_adapters.models import CONFUSED_TERM_LIMIT, InterviewTurnContext
 from ouroboros.interview_adapters.triggers import (
     detect_explicit_confusion_terms,
     select_glossary_injection,
@@ -85,6 +85,13 @@ def test_postfix_question_keeps_explicit_and_decision_forms_distinct() -> None:
     assert detect_explicit_confusion_terms("IA mean?next") == ()
     assert detect_explicit_confusion_terms("Should we choose IA mean?") == ()
     assert select_glossary_injection(user_text="IA mean?", base_question_answered=False) is None
+
+
+def test_postfix_limit_counts_distinct_terms_in_detection_order() -> None:
+    terms = tuple(f"Term{i}" for i in range(CONFUSED_TERM_LIMIT + 1))
+    text = "Term0 mean? term0 mean? " + " ".join(f"{term} mean?" for term in terms[1:])
+
+    assert detect_explicit_confusion_terms(text) == terms[:CONFUSED_TERM_LIMIT]
 
 
 def test_postfix_preserves_an_earlier_description() -> None:

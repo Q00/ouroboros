@@ -121,6 +121,51 @@ async def test_explicit_confusion_injects_bounded_glossary_after_base_answer(tmp
 
 
 @pytest.mark.asyncio
+async def test_record_response_bounds_postfix_requests_before_glossary_injection(tmp_path) -> None:
+    adapter = AsyncMock()
+    engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path, model="test-model")
+    state = InterviewState(interview_id="test", initial_context="Build a tool")
+    terms = (
+        "IA",
+        "hierarchy",
+        "microcopy",
+        "affordance",
+        "layout",
+        "typography",
+        "spacing",
+        "contrast",
+        "alignment",
+    )
+    answer = " ".join(f"{term} mean?" for term in terms)
+
+    result = await engine.record_response(state, answer, "What needs clarification?")
+
+    assert result.is_ok
+    assert state.rounds[-1].user_response == answer
+    assert state.requirement_input_revision == 1
+    assert state.pending_confused_terms == terms[:8]
+    question = await engine.ask_next_question(state)
+    entries = [line.split(":")[0] for line in question.value.splitlines() if line.startswith("- ")]
+    assert entries == ["- information architecture", "- hierarchy", "- microcopy"]
+    assert state.pending_confused_terms == ()
+    adapter.complete.assert_not_awaited()
+
+
+def test_postfix_requests_fill_only_remaining_slots_after_structured_terms() -> None:
+    state = InterviewState(interview_id="test", initial_context="Build a tool")
+    state.merge_turn_context(InterviewTurnContext(confused_terms=("Affordance", "IA")))
+
+    terms = ("hierarchy", "microcopy", "layout", "typography", "spacing", "contrast", "alignment")
+    answer = "ia mean? " + " ".join(f"{term} mean?" for term in terms)
+    state.record_answer("What needs clarification?", answer)
+
+    assert state.pending_confused_terms == ("Affordance", "IA", *terms[:6])
+    question = state.next_adapter_question()
+    assert question is not None
+    assert question.startswith("Glossary help")
+
+
+@pytest.mark.asyncio
 async def test_record_response_resolves_reference_and_invalidates_cache(tmp_path) -> None:
     adapter = AsyncMock()
     engine = InterviewEngine(llm_adapter=adapter, state_dir=tmp_path, model="test-model")
