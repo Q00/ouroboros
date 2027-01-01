@@ -163,6 +163,7 @@ async def start_background_tool_job(
     detached_tool_name: str | None = None,
     detached_arguments: dict[str, object] | None = None,
     runtime_backend: str | None = None,
+    worker_runtime_backend: str | None = None,
     llm_backend: str | None = None,
     opencode_mode: str | None = None,
     project_dir: str | None = None,
@@ -196,6 +197,8 @@ async def start_background_tool_job(
         detached_arguments: JSON-safe arguments for ``detached_tool_name``.
         runtime_backend: Stage runtime for the in-process decision. Also the
             worker fallback when no server composition is attached.
+        worker_runtime_backend: Persisted Auto fallback for a session resumed
+            on a server with different runtime settings.
         llm_backend: LLM override for standalone handlers.
         opencode_mode: OpenCode integration mode reproduced in the worker.
         project_dir: Optional effective project directory for worker composition.
@@ -279,7 +282,7 @@ async def start_background_tool_job(
                 arguments=dict(detached_arguments),
                 database_url=event_store.database_url,
                 cwd=str(Path.cwd()),
-                runtime_backend=runtime_backend,
+                runtime_backend=worker_runtime_backend or runtime_backend,
                 llm_backend=llm_backend,
                 opencode_mode=opencode_mode,
                 project_dir=project_dir,

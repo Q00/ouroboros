@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from ouroboros.auto.pipeline import AutoPipeline, AutoPipelineResult
 from ouroboros.config import get_llm_backend_for_role
 from ouroboros.core.lineage import ACResult, EvaluationSummary
 from ouroboros.core.seed import OntologySchema, Seed, SeedMetadata
@@ -17,9 +18,14 @@ from ouroboros.core.types import Result
 from ouroboros.evolution.loop import EvolutionaryLoop
 from ouroboros.mcp.job_manager import JobManager
 from ouroboros.mcp.server.adapter import create_ouroboros_server
-from ouroboros.mcp.tools.auto_handler import StartAutoHandler, _execution_start_handler
+from ouroboros.mcp.tools.auto_handler import StartAutoHandler, _state_runtime_plan
 from ouroboros.persistence.event_store import EventStore, sqlite_database_url
 from ouroboros.providers.base import CompletionResponse, UsageInfo
+
+
+@pytest.fixture
+def server_runtime():
+    return "codex"
 
 
 @pytest.fixture
@@ -29,7 +35,7 @@ def stage_profile():
 
 @pytest.fixture(params=["opencode", None], ids=["explicit", "role-default"])
 async def configured_server(
-    request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage_profile
+    request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage_profile, server_runtime
 ):
     monkeypatch.chdir(tmp_path)
     home = tmp_path / "home"
@@ -47,7 +53,7 @@ async def configured_server(
         )
     store = EventStore(sqlite_database_url(tmp_path / "events.db"))
     server = create_ouroboros_server(
-        runtime_backend="codex",
+        runtime_backend=server_runtime,
         llm_backend=request.param,
         state_dir=tmp_path / "state",
         project_dir=tmp_path,
@@ -84,7 +90,8 @@ async def _capture_request(invocation):
     return launch.await_args.kwargs["request"]
 
 
-async def test_standalone_start_keeps_its_own_backends(configured_server):
+@pytest.mark.parametrize("stage_profile", [{}, {"reflect": "codex"}])
+async def test_standalone_start_keeps_its_own_backends(configured_server, stage_profile):
     _, store, override = configured_server
     handler = StartAutoHandler(
         event_store=store,
@@ -97,6 +104,93 @@ async def test_standalone_start_keeps_its_own_backends(configured_server):
     assert request.llm_backend == override
 
 
+async def _planned_execute(auto, arguments):
+    # Stop at the pipeline boundary after Auto has constructed the real run starter.
+    async def capture(pipeline, state):
+        nonlocal execute
+        execute = pipeline.run_starter.handler
+        return AutoPipelineResult(
+            status="complete", auto_session_id=state.auto_session_id, phase="complete"
+        )
+
+    execute = None
+    with patch.object(AutoPipeline, "run", new=capture):
+        await auto._run(arguments)
+    return execute
+
+
+@pytest.mark.parametrize("server_runtime", ["host", "codex"])
+@pytest.mark.parametrize("stage_profile", [{"reflect": "claude"}])
+async def test_reflect_profile_does_not_replace_auto_fallback(
+    configured_server, server_runtime, stage_profile, tmp_path
+):
+    server, _, override = configured_server
+    auto = server._tool_handlers["ouroboros_auto"]
+    start = server._tool_handlers["ouroboros_start_auto"]
+    arguments = {"goal": "Build a CLI", "cwd": str(tmp_path)}
+    direct = await _planned_execute(auto, arguments)
+    assert direct.agent_runtime_backend == server_runtime
+
+    async def accept(*, runner, **kwargs):
+        runner.close()
+        snapshot = MagicMock(job_id=kwargs["job_id"], cursor=0)
+        snapshot.status.value = "queued"
+        return snapshot
+
+    if server_runtime == "host":
+        with (
+            patch.object(server.job_manager, "start_job", side_effect=accept) as inline,
+            patch("ouroboros.mcp.tools.background.launch_detached_job", new=AsyncMock()) as launch,
+        ):
+            result = await start.handle(arguments)
+            assert result.is_ok, result.error
+            inline.assert_awaited_once()
+            launch.assert_not_awaited()
+            session = result.value.meta["auto_session_id"]
+    else:
+        request = await _capture_request(start.handle(arguments))
+        assert request.llm_backend == override
+        session = request.arguments["resume"]
+    state = start._store.load(session)
+    plan = _state_runtime_plan(
+        state,
+        fallback_runtime_backend=start.agent_runtime_backend,
+        fallback_opencode_mode=start.opencode_mode,
+    )
+    assert state.runtime_backend == server_runtime
+    assert plan.reflect.runtime_backend == "claude"
+    assert plan.execute.runtime_backend == server_runtime
+    resumed = await _planned_execute(start._inner_auto, {"resume": session})
+    assert resumed.agent_runtime_backend == server_runtime
+
+
+@pytest.mark.parametrize("server_runtime", ["host", "codex"])
+@pytest.mark.parametrize("stage_profile", [{"reflect": "claude"}])
+async def test_previous_auto_session_keeps_saved_fallback(
+    configured_server, tmp_path, server_runtime, stage_profile
+):
+    server, _, override = configured_server
+    start = server._tool_handlers["ouroboros_start_auto"]
+    state = start._preallocate_state(
+        {"cwd": str(tmp_path)}, "Build a CLI", pipeline_timeout_seconds=None
+    )
+    state.runtime_backend = "claude"
+    start._store.save(state)
+    resume = {"resume": state.auto_session_id}
+    # A synchronous resume can rebuild the execute handler in the current
+    # server, while a background resume reconstructs Auto in a worker first.
+    execute = await _planned_execute(server._tool_handlers["ouroboros_auto"], resume)
+    assert execute.agent_runtime_backend == "claude"
+    request = await _capture_request(
+        execute.handle({"seed_content": "goal: example\n", "cwd": str(tmp_path)})
+    )
+    assert request.runtime_backend == "claude"
+    assert request.llm_backend == override
+    restart = await _capture_request(start.handle(resume))
+    assert restart.runtime_backend == request.runtime_backend
+    assert restart.llm_backend == override
+
+
 @pytest.mark.parametrize(
     ("via_auto", "stage_profile"),
     [
@@ -104,9 +198,10 @@ async def test_standalone_start_keeps_its_own_backends(configured_server):
         (True, {}),
         (False, {"execute": "claude"}),
         (True, {"execute": "claude"}),
+        (True, {"reflect": "claude"}),
         (True, {"interview": "claude", "reflect": "claude", "evaluate": "claude"}),
     ],
-    ids=["direct", "auto", "direct-execute", "auto-execute", "auto-mixed"],
+    ids=["direct", "auto", "direct-execute", "auto-execute", "auto-reflect", "auto-mixed"],
 )
 async def test_parent_jobs_keep_stage_defaults_out_of_worker_overrides(
     configured_server, tmp_path, via_auto, stage_profile
@@ -139,15 +234,7 @@ async def test_parent_jobs_keep_stage_defaults_out_of_worker_overrides(
                 server.call_tool("ouroboros_start_auto", {"goal": "Build a CLI"})
             )
             auto_worker = worker(auto)
-            execute = _execution_start_handler(
-                auto_worker.start_execute_seed_handler,
-                llm_backend=auto_worker.llm_backend,
-                agent_runtime_backend=execution_runtime,
-                opencode_mode=auto_worker.opencode_mode,
-                mcp_manager=None,
-                mcp_tool_prefix="rebuild_",
-            )
-            assert execute is not auto_worker.start_execute_seed_handler
+            execute = await _planned_execute(auto_worker._inner_auto, auto.arguments)
         else:
             execute = server._tool_handlers["ouroboros_start_execute_seed"]
         assert execute.agent_runtime_backend == execution_runtime

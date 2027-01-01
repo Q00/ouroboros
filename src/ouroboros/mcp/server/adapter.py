@@ -2400,12 +2400,14 @@ def create_ouroboros_server(
     tool_handlers = [
         execute_seed,
         start_execute_seed,
+        # Auto resolves every stage from its persisted session fallback.
+        # A reflect-specific runtime belongs only to the reflect stage.
         AutoHandler(
             interview_handler=interview,
             generate_seed_handler=generate_seed,
             start_execute_seed_handler=start_execute_seed,
             llm_backend=interview_llm_backend,
-            agent_runtime_backend=reflect_runtime_backend,
+            agent_runtime_backend=resolved_runtime_backend,
             opencode_mode=opencode_mode,
             mcp_manager=auto_mcp_manager,
             mcp_tool_prefix=auto_mcp_prefix,
@@ -2419,7 +2421,7 @@ def create_ouroboros_server(
             event_store=event_store,
             job_manager=job_manager,
             llm_backend=interview_llm_backend,
-            agent_runtime_backend=reflect_runtime_backend,
+            agent_runtime_backend=resolved_runtime_backend,
             opencode_mode=opencode_mode,
             mcp_manager=auto_mcp_manager,
             mcp_tool_prefix=auto_mcp_prefix,

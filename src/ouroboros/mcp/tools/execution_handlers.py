@@ -2368,11 +2368,8 @@ class StartExecuteSeedHandler:
     does NOT enqueue a new background execution. Different keys produce
     independent executions.
 
-    **Non-goal**: persistence across server restarts. The map TTL is the
-    process lifetime; on restart the key map is empty and a duplicate
-    request *can* enqueue a new execution. This is an intentional scope
-    bound — auto-side state recovery on the same restart will surface
-    the duplicate. See the issue for the full rationale.
+    The map lives only for this process. After a restart a duplicate key
+    can enqueue a new execution, which auto-side recovery will surface.
     """
 
     execute_handler: ExecuteSeedHandler | None = field(default=None, repr=False)
@@ -2382,6 +2379,7 @@ class StartExecuteSeedHandler:
     opencode_mode: str | None = field(default=None, repr=False)
     start_evaluate_handler: "StartEvaluateHandler | None" = field(default=None, repr=False)
     seed_handoff_registry: "SeedHandoffRegistry | None" = field(default=None, repr=False)
+    worker_runtime_backend: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self._event_store = self.event_store or EventStore()
@@ -2792,6 +2790,7 @@ class StartExecuteSeedHandler:
                 else {**arguments, "efficiency_mode": execution_preferences.efficiency_mode.value}
             ),
             runtime_backend=self.agent_runtime_backend,
+            worker_runtime_backend=self.worker_runtime_backend,
             llm_backend=self._execute_handler.llm_backend,
             opencode_mode=self.opencode_mode,
         )
