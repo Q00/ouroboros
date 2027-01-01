@@ -2357,9 +2357,8 @@ def _execution_start_handler(
         host_dispatch_bridge=getattr(original_execute, "host_dispatch_bridge", None),
         seed_handoff_registry=getattr(original_execute, "seed_handoff_registry", None),
     )
-    # Without the successor stack the run cannot enqueue the evaluation it
-    # delegates to and finishes with ``evaluation_status="enqueue_failed"``.
-    return StartExecuteSeedHandler(
+    # Keep the successor stack so the run can enqueue evaluation.
+    starter = StartExecuteSeedHandler(
         execute_handler=execute_seed,
         worker_runtime_backend=resumed_fallback,
         event_store=event_store,
@@ -2368,7 +2367,8 @@ def _execution_start_handler(
         opencode_mode=opencode_mode,
         start_evaluate_handler=resolve_run_successor_handler(handler, execute_seed, job_manager),
         seed_handoff_registry=getattr(handler, "seed_handoff_registry", None),
-    ).with_idempotency_from(handler)
+    )
+    return starter if handler is None else starter.with_idempotency_from(handler)
 
 
 def _format_result(result: AutoPipelineResult) -> str:
