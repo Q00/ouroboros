@@ -247,10 +247,10 @@ async def duplex_lines(
 
 
 async def finish_runtime_stderr(
-    task: asyncio.Task[list[str]], captured: deque[str], vibe: bool, idle: float | None
+    task: asyncio.Task[list[str]], captured: deque[str], bounded: bool, idle: float | None
 ) -> list[str]:
-    """Bound the final drain when a Vibe descendant inherits stderr."""
-    if vibe and not task.done():
+    """Limit the final drain for Vibe and timed-out Codex writes with inherited stderr."""
+    if bounded and not task.done():
         await asyncio.wait({task}, timeout=min(idle or 0.1, 0.1))
         if not task.done():
             task.cancel()

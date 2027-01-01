@@ -241,3 +241,43 @@ os._exit({code})
     assert project_runtime_message(result).runtime_metadata["runtime_event_type"] == event
     assert await prior.observe() == before
     assert prior.runtime_event_type == "run.completed"
+
+
+async def test_interrupted_resume_reports_timeout_before_inherited_stderr_closes(tmp_path):
+    runtime = _codex(
+        tmp_path,
+        """
+import os, subprocess
+if "resume" not in sys.argv:
+    assert sys.stdin.read() == "start"
+    print('{"type":"thread.started","thread_id":"demo"}')
+    output.write_text("first")
+    sys.exit(0)
+assert sys.argv[-1] == "demo"
+assert os.read(0, 1) == b"x"
+print('{"type":"thread.started","thread_id":"demo"}', flush=True)
+print("worker diagnostic", file=sys.stderr, flush=True)
+child = subprocess.Popen([sys.executable, "-c",
+    "import time, pathlib; time.sleep(3); pathlib.Path('released').touch()"],
+    stdin=subprocess.DEVNULL)
+os._exit(3)
+""",
+        idle=0.35,
+    )
+    prior = [m async for m in runtime.execute_task("start")][-1].resume_handle
+    before = await prior.observe()
+    stream = runtime.execute_task(LARGE_PROMPT, resume_handle=prior)
+    async for message in stream:
+        if message.is_final:
+            result = message
+            released = (tmp_path / "released").exists()
+
+    assert not released
+    assert result.is_error and result.data["error_type"] == "TimeoutError"
+    assert "idle" in result.content and "worker diagnostic" in result.content
+    assert result.data["termination_confirmed"] is False
+    live = await result.resume_handle.observe()
+    assert live["lifecycle_state"] == "termination_unconfirmed"
+    assert live["returncode"] == 3
+    assert result.resume_handle.runtime_event_type == "run.failed"
+    assert await prior.observe() == before

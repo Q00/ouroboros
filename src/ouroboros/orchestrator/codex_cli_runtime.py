@@ -3762,10 +3762,10 @@ class CodexCliRuntime:
         captured: deque[str] = deque(maxlen=self._max_stderr_lines)
         stderr_task = asyncio.create_task(
             self._collect_stream_lines(process.stderr, lines=captured)
-            if vibe
+            if track_attempt
             else self._collect_stream_lines(process.stderr, max_lines=self._max_stderr_lines)
         )
-        delivery = None
+        delivery = codex_input_error = None
         codex_answer = ""
         try:
             timeout = self._startup_output_timeout_seconds
@@ -3910,9 +3910,10 @@ class CodexCliRuntime:
                 )
             process_finished = getattr(process, "returncode", None) is not None
             process_terminated = True
-            stderr_lines = await finish_runtime_stderr(stderr_task, captured, vibe, idle)
+            bounded = vibe or codex_input_error is not None
+            stderr_lines = await finish_runtime_stderr(stderr_task, captured, bounded, idle)
             final_message = "\n".join(stderr_lines).strip()
-            if vibe and final_message:
+            if bounded and final_message:
                 final_message = f"{e}\n{final_message}"
             if not final_message:
                 cleanup = (
