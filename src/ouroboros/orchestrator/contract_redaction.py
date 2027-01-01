@@ -81,10 +81,6 @@ _CUT_RE = re.compile(
     rf"{_CUT_ENCODING}(?:(?:{_STYLE}|[\ue010-\ue033])*(?P<break>{_LINE_BREAK})(?:{_STYLE}|\s)*|{_STYLE}+)"
 )
 _CUT_PREFIX_RE = re.compile(rf"(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*")
-_CUT_SPACE_RE = re.compile(rf"(?:{_STYLE}|\s)*")
-_CUT_STYLE_RE = re.compile(rf"{_STYLE}+")
-_LETTER_PREFIXES = frozenset("EIWFeiwf")
-_SIGN_PREFIXES = frozenset("+>~-")
 _CUT_AGAIN_RE = re.compile(rf"{_CUT_ENCODING}(?:{_STYLE}|{_LINE_BREAK})")
 _WHOLE_ENCODING_RE = re.compile(
     # ``\u`` in capitals is ``\U`` with four digits, which no text can be decoded with.
@@ -145,6 +141,8 @@ _ENCODED_CHAR_RE = re.compile(
     r"|\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8}|\\[nNrRtTfFvV]"
     r"|&#(?:\d+|[xX][0-9a-fA-F]+);?|&[a-zA-Z][a-zA-Z0-9]{1,31};?"
 )
+# What every encoded character opens with, after the possible first letter of a prefix.
+_ENCODED_START_RE = re.compile(rf"(?:[EIWFeiwf]{_STYLE}*)?[%&\\]")
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
     r"\\x(?![0-9a-f]{2})"
@@ -601,7 +599,9 @@ def _rejoined(
         current, tail_start, exact, cut, rounds = pending.pop()
         if rounds >= _MAX_SPLIT_ROUNDS:
             return None
-        if cuts := _cuts(current):
+        if (cuts := _cuts(current)) is None:
+            return None
+        if cuts:
             combinations = 1
             for gaps in cuts:
                 combinations *= len(gaps)
@@ -635,12 +635,13 @@ def _rejoined(
     return done
 
 
-def _cuts(text: str) -> list[list[tuple[int, int] | int]]:
+def _cuts(text: str) -> list[list[tuple[int, int] | int]] | None:
     """Return, for each cut encoded character, what may be done there.
 
     A wrapped line opens with prefixes or with text that looks like them, so there
     can be several gaps to delete. It may also not be wrapped at all: the last choice
-    is the place of a break to keep.
+    is the place of a break to keep. ``None`` when the next line opens with encoded
+    text: that can be a prefix, encoded any number of times, and so cannot be resolved.
     """
     cuts: list[list[tuple[int, int] | int]] = []
     for match in _CUT_RE.finditer(text):
@@ -653,41 +654,14 @@ def _cuts(text: str) -> list[list[tuple[int, int] | int]]:
         while True:
             if _goes_on(before, match.group(1), text[end : end + _MAX_ENCODING_CHARS]):
                 choices.append((start, end))
-            if (after := _past_prefix(text, end)) is None:
+            if _ENCODED_START_RE.match(text, end):
+                return None
+            if (prefix := _CUT_PREFIX_RE.match(text, end)) is None:
                 break
-            end = after
+            end = prefix.end()
         if choices:
             cuts.append([*choices, match.start("break")])
     return cuts
-
-
-def _past_prefix(text: str, start: int) -> int | None:
-    """Return the end of the line prefix at ``start``, whose characters may be encoded.
-
-    Encoded indentation counts as a prefix: it is also the start of the text.
-    """
-    if prefix := _CUT_PREFIX_RE.match(text, start):
-        return prefix.end()
-    char, end = _decoded_char(text, start)
-    if char in _LETTER_PREFIXES:
-        char, end = _decoded_char(text, end)
-        if not char.isspace():
-            return None
-    elif not char.isspace() and char not in _SIGN_PREFIXES:
-        return None
-    space = _CUT_SPACE_RE.match(text, end)
-    return space.end() if space else end
-
-
-def _decoded_char(text: str, start: int) -> tuple[str, int]:
-    """Read one character after any styling, encoded or not, and return its end."""
-    if style := _CUT_STYLE_RE.match(text, start):
-        start = style.end()
-    if encoded := _ENCODED_CHAR_RE.match(text, start):
-        decoded = _decode_contract_encodings(encoded[0])
-        if decoded is not None and len(decoded) == 1:
-            return decoded, encoded.end()
-    return text[start : start + 1] or "\0", start + 1
 
 
 def _goes_on(before: str, begun: str, rest: str) -> bool:
@@ -695,9 +669,6 @@ def _goes_on(before: str, begun: str, rest: str) -> bool:
 
     ``before`` is what precedes it, as long as one encoded byte.
     """
-    if rest.startswith(("%", "&", "\\")):
-        # Another byte of the same character, or an encoded part of it.
-        return True
     joined = begun + rest
     again = _CUT_AGAIN_RE.match(joined)
     cut_again = again is not None and again.end(1) > len(begun)

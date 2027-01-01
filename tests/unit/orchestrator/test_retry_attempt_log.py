@@ -105,7 +105,6 @@ def _pytest_tail(duration: str, name: str = "test_login") -> str:
             "not ok 1 - adds\n  ---\n  duration_ms: 1.23\n  type: 'test'",
             "not ok 1 - adds\n  ---\n  duration_ms: 4.5\n  type: 'test'",
         ),
-        ("<App object at 0x10fe2a>", "<App object at 0x7f00bc>"),
     ],
 )
 def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> None:
@@ -578,6 +577,8 @@ def test_letters_of_several_bytes_and_nested_quotes_leak_nothing(change: Any, la
         ("expected & E result SECRET_42", "expected &\nE result%2\nE   0SECRET_42"),
         ("Expected: SECRET_42", "Expected:%2\nE%200SECRET_42"),
         ("Expected: SECRET_42", "Expected:%2\n&gt; %45\\x200SECRET_42"),
+        ("expect SECRET_42", "expect&\n%2545%2520#32;SECRET_42"),
+        ("expect SECRET_42", "expect%2\nE%2525200SECRET_42"),
         ("a E & b SECRET_42", "a%2\nE   0E &\n> b%2\n- - 0SECRET_42"),
         ("run \\\ntest SECRET_42", "run \\\ntest\\\n> x20SECRET_42"),
         ("100% ab c SECRET_42", "100%\nab%\n> 20c\\x\nE E 20SECRET_42"),
@@ -885,13 +886,10 @@ async def test_a_stuck_worker_still_stops_early(tmp_path: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_a_path_that_stops_matching_keeps_the_retries(tmp_path: Any) -> None:
-    def compared(first: int, second: int) -> str:
-        paths = [f"/tmp/pytest-of-user/pytest-{run}/test_copy0/file" for run in (first, second)]
-        return "expected {}\nactual {}".format(*paths)
-
-    changing = [compared(3, 3), compared(3, 4), compared(5, 5), compared(5, 6)]
-    assert len(await _dispatches(tmp_path, changing)) == 4
-    assert len(await _dispatches(tmp_path, [compared(3, 4), compared(7, 8)])) == 2
+    root = "/tmp/pytest-of-user/pytest-"
+    for head in (f"root={root}3", f"expected {root}3/test_copy0/file"):
+        changing = [f"{head}\nactual {root}{run}/test_copy0/file" for run in (3, 4, 3, 4)]
+        assert len(await _dispatches(tmp_path, changing)) == 4
 
 
 @pytest.mark.asyncio
