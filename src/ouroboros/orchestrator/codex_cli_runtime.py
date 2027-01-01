@@ -3901,8 +3901,8 @@ class CodexCliRuntime:
             if process is not None and control_state is not None:
                 stopped = await self._terminate_bound_runtime_handle(process, control_state)
                 # An explicit stop can already have confirmed cleanup.
-                termination_confirmed = control_state["terminated"] if vibe else stopped
-                if vibe and not termination_confirmed:
+                termination_confirmed = control_state["terminated"] if track_attempt else stopped
+                if track_attempt and not termination_confirmed:
                     control_state.update(failed=True, runtime_status="termination_unconfirmed")
                     control_state["returncode"] = getattr(process, "returncode", None)
                 current_handle = self._bind_runtime_handle_controls(

@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from ouroboros.orchestrator.adapter import AgentRuntime
+from ouroboros.orchestrator.adapter import AgentRuntime, RuntimeHandle
 from ouroboros.orchestrator.runtime_factory import create_agent_runtime
 from ouroboros.orchestrator.runtime_message_projection import project_runtime_message
 
@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX executabl
 LARGE_PROMPT = "x" * 524288
 
 
-def _codex(tmp_path: Path, body: str) -> AgentRuntime:
+def _codex(tmp_path: Path, body: str, *, idle: float | None = None) -> AgentRuntime:
     exe = tmp_path / "codex"
     exe.write_text(f"""#!{sys.executable}
 import sys
@@ -29,7 +29,9 @@ output = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
 {body}
 """)
     exe.chmod(0o700)
-    return create_agent_runtime(backend="codex", cli_path=exe, cwd=tmp_path)
+    return create_agent_runtime(
+        backend="codex", cli_path=exe, cwd=tmp_path, stdout_idle_timeout_seconds=idle
+    )
 
 
 @pytest.mark.parametrize(
@@ -196,3 +198,46 @@ async def test_codex_write_failure_after_drain(tmp_path, monkeypatch, body, answ
         assert result.content == answer
     else:
         assert result.data["error_type"] in {"BrokenPipeError", "ConnectionResetError"}
+
+
+@pytest.mark.parametrize("code", [0, 3])
+@pytest.mark.parametrize("hold_stdout", [False, True], ids=["eof", "inherited-stdout"])
+async def test_codex_resumed_exit_before_stdout_eof(tmp_path, code, hold_stdout):
+    runtime = _codex(
+        tmp_path,
+        f"""
+import os, subprocess
+resume = "resume" in sys.argv
+assert sys.stdin.buffer.read() == (b"x" * 32 if resume else b"start")
+print('{{"type":"thread.started","thread_id":"demo"}}', flush=True)
+if not resume:
+    output.write_text("first")
+    sys.exit(0)
+assert sys.argv[-1] == "demo"
+if {hold_stdout}:
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.4)"],
+                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os._exit({code})
+""",
+        idle=0.35,
+    )
+    prior = [m async for m in runtime.execute_task("start")][-1].resume_handle
+    before = await prior.observe()
+    messages = [m async for m in runtime.execute_task("x" * 32, resume_handle=prior)]
+    result = messages[-1]
+    live = await result.resume_handle.observe()
+    restored = RuntimeHandle.from_dict(result.resume_handle.to_session_state_dict())
+    assert result.is_error == (hold_stdout or code != 0)
+    if hold_stdout:
+        assert result.data["error_type"] == "TimeoutError"
+        assert result.data["termination_confirmed"] is False
+        assert live["lifecycle_state"] == "termination_unconfirmed"
+        assert not await result.resume_handle.terminate()
+    else:
+        assert live["lifecycle_state"] == ("failed" if code else "completed")
+    assert live["returncode"] == code
+    event = "run.failed" if result.is_error else "run.completed"
+    assert restored.runtime_event_type == event
+    assert project_runtime_message(result).runtime_metadata["runtime_event_type"] == event
+    assert await prior.observe() == before
+    assert prior.runtime_event_type == "run.completed"
