@@ -761,6 +761,7 @@ def test_resume_fails_closed_for_pre_adaptive_v3_semantics() -> None:
     )
     semantics = persisted["execution_semantics"]
     semantics["version"] = 3
+    del semantics["enable_integration_ownership"]
     del semantics["adaptive_concurrency_policy"]
     persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
         OrchestratorRunner._execution_semantics_fingerprint(semantics)
@@ -940,6 +941,8 @@ def test_resume_rejects_runtime_effort_capability_or_vocabulary_drift(
         "effective_parallel_workers",
         "adaptive_concurrency_policy",
         "fat_harness_mode",
+        "enable_integration_ownership",
+        "transcript_verifier",
         "shadow_replay_enabled",
         "checkpoint_store_enabled",
         "session_signal_hub_enabled",
@@ -976,6 +979,7 @@ def test_v4_execution_semantics_migrate_to_unavailable_verify_shell() -> None:
     )
     semantics = persisted["execution_semantics"]
     semantics["version"] = 4
+    del semantics["enable_integration_ownership"]
     del semantics["verify_shell_identity"]
     persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
         OrchestratorRunner._execution_semantics_fingerprint(semantics)
@@ -988,6 +992,7 @@ def test_v4_execution_semantics_migrate_to_unavailable_verify_shell() -> None:
     migrated = resumed._execution_contract["execution_semantics"]
     assert migrated["version"] == CURRENT_EXECUTION_SEMANTICS_VERSION
     assert migrated["verify_shell_identity"] is None
+    assert migrated["enable_integration_ownership"] is False
 
 
 def test_v5_lexical_shell_path_migrates_to_unavailable_identity() -> None:
@@ -997,6 +1002,7 @@ def test_v5_lexical_shell_path_migrates_to_unavailable_identity() -> None:
     )
     semantics = persisted["execution_semantics"]
     semantics["version"] = 5
+    del semantics["enable_integration_ownership"]
     del semantics["verify_shell_identity"]
     semantics["verify_shell_path"] = "/legacy/bash"
     persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
@@ -1010,6 +1016,7 @@ def test_v5_lexical_shell_path_migrates_to_unavailable_identity() -> None:
     migrated = resumed._execution_contract["execution_semantics"]
     assert migrated["version"] == CURRENT_EXECUTION_SEMANTICS_VERSION
     assert migrated["verify_shell_identity"] is None
+    assert migrated["enable_integration_ownership"] is False
 
 
 def test_execution_semantics_seal_the_exec_sandbox_policy(
@@ -1048,6 +1055,7 @@ def test_v7_execution_semantics_migrate_to_the_confined_sandbox_policy(
     )
     semantics = persisted["execution_semantics"]
     semantics["version"] = 7
+    del semantics["enable_integration_ownership"]
     del semantics["exec_sandbox_enabled"]
     persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
         OrchestratorRunner._execution_semantics_fingerprint(semantics)
@@ -1075,6 +1083,7 @@ def test_v7_sandbox_migration_rejects_unsealed_semantics(
         original._build_execution_contract(project_identity=original._project_identity())
     )
     persisted["execution_semantics"]["version"] = 7
+    del persisted["execution_semantics"]["enable_integration_ownership"]
     del persisted["execution_semantics"]["exec_sandbox_enabled"]
 
     with pytest.raises(OrchestratorError, match="invalid pre-exec-sandbox contract"):
@@ -1111,6 +1120,7 @@ def test_v8_execution_semantics_migrate_to_the_deciding_verifier(live: str) -> N
     )
     semantics = persisted["execution_semantics"]
     semantics["version"] = 8
+    del semantics["enable_integration_ownership"]
     del semantics["transcript_verifier"]
     persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
         OrchestratorRunner._execution_semantics_fingerprint(semantics)
@@ -1131,6 +1141,7 @@ def test_v8_transcript_verifier_migration_rejects_unsealed_semantics() -> None:
         original._build_execution_contract(project_identity=original._project_identity())
     )
     persisted["execution_semantics"]["version"] = 8
+    del persisted["execution_semantics"]["enable_integration_ownership"]
     del persisted["execution_semantics"]["transcript_verifier"]
 
     with pytest.raises(OrchestratorError, match="invalid pre-transcript-verifier contract"):
@@ -4476,6 +4487,7 @@ def test_phase2_verify_shell_mutation_survives_proof_rejection() -> None:
     persisted = original._build_execution_contract(project_identity=original._project_identity())
     semantics = persisted["execution_semantics"]
     semantics["version"] = 4
+    del semantics["enable_integration_ownership"]
     del semantics["verify_shell_identity"]
     persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
         OrchestratorRunner._execution_semantics_fingerprint(semantics)
@@ -4729,3 +4741,100 @@ def test_phase2_uuid_and_scanner_seams_remain_late_bound(monkeypatch):
         )
         is None
     )
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+def test_resume_preserves_sealed_integration_ownership(sealed: bool) -> None:
+    original = _runner()
+    original._enable_integration_ownership = sealed
+    persisted = original._build_execution_contract(project_identity=original._project_identity())
+    resumed = _runner()
+    resumed._enable_integration_ownership = not sealed
+
+    assert (
+        resumed._restore_execution_contract({EXECUTION_CONTRACT_PROGRESS_KEY: persisted}) is False
+    )
+    assert resumed._enable_integration_ownership is sealed
+    assert (
+        resumed._execution_contract["execution_semantics"]["enable_integration_ownership"] is sealed
+    )
+    assert resumed._execution_semantics_contract() == persisted["execution_semantics"]
+
+
+def test_new_execution_seals_enabled_integration_ownership() -> None:
+    runner = _runner()
+    contract = runner._build_execution_contract(project_identity=runner._project_identity())
+    assert contract["execution_semantics"]["enable_integration_ownership"] is True
+    assert contract["execution_semantics"]["version"] == CURRENT_EXECUTION_SEMANTICS_VERSION
+
+
+def _pre_integration_contract() -> dict:
+    original = _runner()
+    persisted = copy.deepcopy(
+        original._build_execution_contract(project_identity=original._project_identity())
+    )
+    semantics = persisted["execution_semantics"]
+    semantics["version"] = 9
+    del semantics["enable_integration_ownership"]
+    persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
+        OrchestratorRunner._execution_semantics_fingerprint(semantics)
+    )
+    return persisted
+
+
+@pytest.mark.parametrize("version", [7, 8, 9])
+def test_resume_keeps_integration_ownership_disabled_and_publishes_migration(version: int) -> None:
+    persisted = _pre_integration_contract()
+    semantics = persisted["execution_semantics"]
+    semantics["version"] = version
+    if version < 9:
+        del semantics["transcript_verifier"]
+    if version < 8:
+        del semantics["exec_sandbox_enabled"]
+    persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
+        OrchestratorRunner._execution_semantics_fingerprint(semantics)
+    )
+    resumed = _runner()
+    assert resumed._restore_execution_contract({EXECUTION_CONTRACT_PROGRESS_KEY: persisted}) is True
+    migrated = resumed._execution_contract
+    assert resumed._enable_integration_ownership is False
+    assert migrated["execution_semantics"]["enable_integration_ownership"] is False
+    assert migrated["frugality_proof"]["execution_semantics_fingerprint"] == (
+        OrchestratorRunner._execution_semantics_fingerprint(migrated["execution_semantics"])
+    )
+    assert persisted["execution_semantics"]["version"] == version
+    again = _runner()
+    assert again._restore_execution_contract({EXECUTION_CONTRACT_PROGRESS_KEY: migrated}) is False
+    assert again._enable_integration_ownership is False
+
+
+def test_v9_integration_ownership_migration_rejects_unsealed_policy() -> None:
+    persisted = _pre_integration_contract()
+    persisted["execution_semantics"]["max_decomposition_depth"] += 1
+    with pytest.raises(OrchestratorError, match="invalid pre-integration contract"):
+        _runner()._restore_execution_contract({EXECUTION_CONTRACT_PROGRESS_KEY: persisted})
+
+
+@pytest.mark.parametrize("injected", [True, False, None, 1])
+def test_v9_rejects_injected_integration_ownership(injected: object) -> None:
+    persisted = _pre_integration_contract()
+    persisted["execution_semantics"]["enable_integration_ownership"] = injected
+    persisted["frugality_proof"]["execution_semantics_fingerprint"] = (
+        OrchestratorRunner._execution_semantics_fingerprint(persisted["execution_semantics"])
+    )
+    with pytest.raises(OrchestratorError, match="invalid execution contract"):
+        _runner()._restore_execution_contract({EXECUTION_CONTRACT_PROGRESS_KEY: persisted})
+
+
+def test_new_session_after_legacy_resume_gets_its_own_integration_policy() -> None:
+    runner = _runner()
+    _, restored = runner._restore_execution_contract_snapshot(
+        {EXECUTION_CONTRACT_PROGRESS_KEY: _pre_integration_contract()}
+    )
+    fresh, _ = runner._build_new_session_contract(
+        seed=_seed(),
+        authority_generation=runner._begin_process_local_authority_generation(),
+    )
+
+    assert fresh["execution_semantics"]["enable_integration_ownership"] is True
+    assert restored["execution_semantics"]["enable_integration_ownership"] is False

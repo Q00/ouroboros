@@ -31,7 +31,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import type { Key, Translator } from "../i18n";
 import { useT } from "../i18n";
-import { useAction } from "../core/action";
+import { explain, useAction } from "../core/action";
 import { ApiFailure, del, get, post } from "../core/api";
 import { backendName, timeAgo } from "../core/format";
 import { adoptRunningJobs } from "../core/jobs";
@@ -39,7 +39,10 @@ import { askModelHint, listedModels } from "../core/modelChoices";
 import { useShortPath } from "../core/paths";
 import { invalidate, useResource } from "../core/resource";
 import { href, navigate } from "../core/router";
+import { useStore } from "../core/store";
 import { useSnapshotStream } from "../core/stream";
+import { toast } from "../core/toast";
+import { claimNewChatDraft, clearNewChatDraft, newChatDraft, pendingNewChatDrafts, releaseNewChatDraft } from "../core/ui";
 import type { AutoView, BackendChoice, ChatDefaults, ChatMessage, ChatMode, ChatProject, ChatSession, ChatSessionRow, ChatSessionsView, ChatStatus, FolderProbe, ModelRejection, Readiness, RunTile } from "../core/types";
 import type { Tone } from "../ui/bits";
 import { Chip, CopyButton, Empty, Field, LoadError, LogView, Notice, Skeleton } from "../ui/bits";
@@ -222,43 +225,60 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
   const { t, tx } = useT();
   const shortPath = useShortPath();
   const ids = useId();
-  const [goal, setGoal] = useState("");
+  const draft = useStore(newChatDraft);
+  const { goal, cwd: draftCwd } = draft;
+  const draftPending = useStore(pendingNewChatDrafts).has(draft);
+  const defaultCwd = defaults?.cwd ?? "";
+  const cwd = draftCwd ?? defaultCwd;
   const [mode, setMode] = useState<ChatMode>("interview");
   // A new project by default: the console's launch folder says nothing about
   // what the user is building, so reading it as the project must be a choice.
   const [project, setProject] = useState<ChatProject>("new");
-  const [cwd, setCwd] = useState("");
   const [backend, setBackend] = useState(FOLLOW);
   const [model, setModel] = useState("");
   const goalRef = useRef<HTMLTextAreaElement>(null);
+  const mounted = useRef(true);
   const probe = useFolderProbe(mode === "ask" ? "" : cwd);
 
   useEffect(() => {
-    if (defaults && !cwd) setCwd(defaults.cwd);
-  }, [defaults, cwd]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   // An agent that cannot serve the new mode falls back to the settings default.
   const pool: BackendChoice[] = (mode === "ask" ? defaults?.llm : defaults?.agents) ?? [];
   useEffect(() => {
     if (backend !== FOLLOW && !pool.some((item) => item.id === backend)) setBackend(FOLLOW);
   }, [backend, pool]);
 
-  const [start, starting] = useAction(
-    async () => {
+  const start = async () => {
+    const submitted = newChatDraft.get();
+    if (!claimNewChatDraft(submitted)) return;
+    const hash = window.location.hash;
+    let navigated = false;
+    const onNavigation = () => { navigated = true; };
+    window.addEventListener("hashchange", onNavigation);
+    try {
       const session = await post<ChatSession>("/api/chat/sessions", {
-        goal,
+        goal: submitted.goal,
         mode,
-        cwd,
+        cwd: submitted.cwd ?? defaultCwd,
         ...(mode === "interview" ? { project } : {}),
         backend: backend === FOLLOW ? "" : backend,
         model: mode === "ask" ? model : "",
       });
+      const cleared = clearNewChatDraft(submitted);
       invalidate("/api/chat/sessions");
       // Auto runs as a console job: list it in Activity with the others.
       if (mode === "auto") void adoptRunningJobs();
-      navigate("chat", session.id);
-    },
-    { tx, failTitle: t("chat.new.failed") },
-  );
+      if (cleared && mounted.current && !navigated && window.location.hash === hash) navigate("chat", session.id);
+    } catch (failure) {
+      toast({ tone: "fail", title: t("chat.new.failed"), body: explain(failure, tx) });
+    } finally {
+      window.removeEventListener("hashchange", onNavigation);
+      releaseNewChatDraft(submitted);
+    }
+  };
 
   const chosen = pool.find((item) => item.id === backend);
   const labels = chosen?.model_labels ?? {};
@@ -269,6 +289,10 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
   ];
   const modelHint = askModelHint(backend, chosen?.default_model);
   const followed = mode === "ask" ? undefined : defaults?.default_runtime;
+
+  function setGoal(value: string) {
+    newChatDraft.set((current) => ({ ...current, goal: value }));
+  }
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -310,7 +334,7 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
         />
         <div className="composer-bar">
           <span className="composer-hint">{t("chat.new.shortcut")}</span>
-          <Button type="submit" variant="primary" pending={starting} disabled={!goal.trim()} trailing={<ArrowRight size={15} aria-hidden />}>
+          <Button type="submit" variant="primary" pending={draftPending} disabled={!goal.trim()} trailing={<ArrowRight size={15} aria-hidden />}>
             {t(`chat.new.start.${mode}`)}
           </Button>
         </div>
@@ -355,7 +379,17 @@ function NewChat({ defaults }: { defaults: ChatDefaults | undefined }) {
           >
             <div className="input-icon">
               <Folder size={15} aria-hidden />
-              <input id={`${ids}-cwd`} className="input input-mono" value={cwd} spellCheck={false} autoComplete="off" onChange={(event) => setCwd(event.target.value)} />
+              <input
+                id={`${ids}-cwd`}
+                className="input input-mono"
+                value={cwd}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => {
+                  const value = event.target.value;
+                  newChatDraft.set((current) => ({ ...current, cwd: value }));
+                }}
+              />
             </div>
             <FolderStatus probe={probe} mode={mode} />
           </Field>
@@ -463,11 +497,11 @@ function RunCard({ message, chatId, live }: { message: ChatMessage; chatId: stri
           ) : null}
           {progress.completion ? <CompletionPassView pass={progress.completion} chatId={chatId} live={live} /> : null}
         </>
-      ) : (
+      ) : status === "running" ? (
         <p className="run-card-activity">
           <Spinner size={13} /> {t("chat.run.starting")}
         </p>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -988,6 +1022,18 @@ function ModesPane() {
 
 // ── One conversation ─────────────────────────────────────────────────
 
+function canRunInterview(session: ChatSession): boolean {
+  const { mode, seed_yaml, status, run_job_id, messages } = session;
+  if (mode !== "interview" || !seed_yaml || status === "running" || status === "thinking" || status === "done") return false;
+  if (!run_job_id) return true;
+  // A paused run restores as an interrupted chat, but its job already completed.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.kind === "run" && message.job_id === run_job_id) return message.run_status !== "paused";
+  }
+  return true;
+}
+
 function Thread({ id }: { id: string }) {
   const { t, tx } = useT();
   const shortPath = useShortPath();
@@ -1077,7 +1123,7 @@ function Thread({ id }: { id: string }) {
   const [lastAction, setLastAction] = useState<string>("");
   const run = (action: Action, extra?: Record<string, unknown>) => {
     setLastAction(action);
-    return act(action, extra);
+    return act(action, action === "run" ? { ...extra, previous_job_id: session?.run_job_id ?? null } : extra);
   };
 
   const [remove, removing] = useAction(
@@ -1123,7 +1169,7 @@ function Thread({ id }: { id: string }) {
   const suggestion = session.suggestion;
   const canWriteSeed = mode === "interview" && !!session.interview_session_id && ["waiting_answer", "seed_ready_to_write", "interrupted", "failed"].includes(status) && !session.seed_yaml;
   const seedReady = !!session.seed_ready || status === "seed_ready_to_write";
-  const canRun = mode === "interview" && !!session.seed_yaml && status !== "running" && status !== "thinking" && status !== "done";
+  const canRun = canRunInterview(session);
   const busyAction = (name: string) => acting && lastAction === name;
   const showGitOffer = canRun && gitOffer && !busyAction("run");
   let questionNumber = 0;

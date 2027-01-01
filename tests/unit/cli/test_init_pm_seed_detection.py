@@ -4,11 +4,16 @@ Sub-AC 2: User prompt/confirmation flow that notifies the user when a
 pm_seed YAML is auto-detected and asks whether to use it for the dev interview.
 """
 
+from io import StringIO
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+from rich.console import Console
 import yaml
 
+from ouroboros.cli.commands import init
 from ouroboros.cli.commands.init import (
     _display_pm_seed_info,
     _find_pm_seeds,
@@ -18,6 +23,7 @@ from ouroboros.cli.commands.init import (
     _prompt_pm_seed_selection,
     start,
 )
+from ouroboros.cli.formatters import OUROBOROS_THEME, panels
 
 # ---------------------------------------------------------------------------
 # _find_pm_seeds
@@ -174,6 +180,44 @@ class TestNotifyPrdSeedDetected:
 
 class TestPromptPrdSeedSelection:
     """Tests for _prompt_pm_seed_selection()."""
+
+    def test_closing_tag_in_goal_still_allows_declining(self, tmp_path: Path) -> None:
+        seed = tmp_path / "pm_seed_api.json"
+        seed.write_text('{"pm_id": "api", "goal": "Support [/api] endpoints"}', encoding="utf-8")
+        output = StringIO()
+        with (
+            patch.object(init, "console", Console(file=output, color_system=None, width=120)),
+            patch.object(init.Confirm, "ask", return_value=False) as confirm,
+        ):
+            assert _prompt_pm_seed_selection([seed]) is None
+        confirm.assert_called_once()
+        assert "Support [/api] endpoints" in output.getvalue()
+
+    def test_unquoted_yaml_sequence_can_still_be_declined(self, tmp_path: Path) -> None:
+        seed = tmp_path / "pm_seed_list.yaml"
+        seed.write_text("pm_id: demo\ngoal: [preview]", encoding="utf-8")
+        with patch.object(init.Confirm, "ask", return_value=False) as confirm:
+            assert _prompt_pm_seed_selection([seed]) is None
+        confirm.assert_called_once()
+
+    def test_literal_fields_in_banner_and_numbered_choices(self, tmp_path: Path) -> None:
+        first = tmp_path / "pm_seed_first.yaml"
+        first.write_text("pm_id: first\ngoal: First", encoding="utf-8")
+        second = tmp_path / "pm_seed_second.yaml"
+        goal = "Show [preview] " + "x" * 80
+        second.write_text(
+            yaml.safe_dump({"product_name": "UI [beta]", "pm_id": "id[demo]", "goal": goal}),
+            encoding="utf-8",
+        )
+        output = StringIO()
+        with (
+            patch.object(init, "console", Console(file=output, color_system=None, width=120)),
+            patch.object(init.Prompt, "ask", return_value="2"),
+        ):
+            assert _prompt_pm_seed_selection([first, second]) == second
+        rendered = output.getvalue()
+        assert rendered.count("UI [beta] (id[demo])") == 2
+        assert rendered.count(goal[:80] + "...") == 2
 
     def test_single_seed_confirm_yes(self, tmp_path: Path) -> None:
         """Single seed uses yes/no confirmation; returns seed on yes."""
@@ -549,6 +593,40 @@ class TestPrdSeedConfirmationFlow:
 
 class TestStartCommandPathResolution:
     """Tests for starting the dev interview from a PM artifact path."""
+
+    @pytest.mark.parametrize("context", [None, "Custom context"])
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "pm_seed_[demo].json",
+            pytest.param(
+                "pm_seed_[draft]:smile:.json",
+                marks=pytest.mark.skipif(os.name == "nt", reason="Windows reserves colons"),
+            ),
+        ],
+    )
+    def test_selected_seed_filename_and_context_are_literal(
+        self, tmp_path: Path, context: str | None, filename: str
+    ) -> None:
+        seeds = tmp_path / ".ouroboros" / "seeds"
+        seeds.mkdir(parents=True)
+        seed = seeds / filename
+        seed.write_text(
+            '{"pm_id": "demo", "product_name": "Demo", "goal": "Show [preview] UI"}',
+            encoding="utf-8",
+        )
+        output = StringIO()
+        console = Console(file=output, theme=OUROBOROS_THEME, color_system=None, width=120)
+        with (
+            patch.object(Path, "home", return_value=tmp_path),
+            patch.object(init.Confirm, "ask", return_value=True),
+            patch.object(panels, "console", console),
+            patch.object(init, "configure_cli_logging"),
+            patch.object(init, "_run_interview", new_callable=AsyncMock) as interview,
+        ):
+            start(context=context, resume=None)
+        assert f"Using PM seed: {seed.name}" in output.getvalue()
+        assert "Show [preview] UI" in interview.await_args.args[0]
 
     def test_start_resolves_pm_seed_path_before_running_interview(self, tmp_path: Path) -> None:
         seed_path = tmp_path / "pm_seed_taskflow.json"

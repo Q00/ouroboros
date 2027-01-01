@@ -1307,7 +1307,7 @@ def validate() -> None:
             issues.append(f"{field} must be a string")
         elif cli:
             try:
-                exists = Path(cli).exists()
+                exists = Path(cli).expanduser().exists()
             except (OSError, ValueError, RuntimeError):
                 exists = False
             if not exists:

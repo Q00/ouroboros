@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -53,6 +54,25 @@ def _job_event(event_type: str, job_id: str, data: dict[str, Any], at: datetime)
 
 
 class TestFoldJobEvents:
+    def test_tied_progress_cannot_replace_a_terminal_result_in_the_tail(self) -> None:
+        at = datetime(2026, 1, 1, tzinfo=UTC)
+        created = _job_event("mcp.job.created", "job-1", {"job_type": "execute"}, at)
+        done = _job_event(
+            "mcp.job.completed",
+            "job-1",
+            {"status": "completed", "message": "done", "result_text": "ok"},
+            at,
+        )
+        progress = _job_event(
+            "mcp.job.updated", "job-1", {"status": "running", "message": "working"}, at
+        )
+        fold = fold_job_events(None, [done, created], cursor=2)
+        fold = fold_job_events(fold, [progress], cursor=3)
+        assert fold.status is JobStatus.COMPLETED
+        assert fold.message == "done" and fold.result_text == "ok"
+        assert fold.cursor == 3
+        assert not fold.replay_equivalent
+
     def test_batched_fold_equals_single_fold(self) -> None:
         base = datetime.now(UTC)
         events = [
@@ -114,6 +134,86 @@ class TestFoldJobEvents:
 
 
 class TestGetSnapshotTail:
+    @pytest.mark.parametrize("failure_offset", [-1, 1])
+    async def test_backdated_failure_survives_replay_and_polling(
+        self, tmp_path, failure_offset: int
+    ) -> None:
+        store = _build_store(tmp_path)
+        manager = JobManager(store)
+        base = datetime(2026, 1, 1, tzinfo=UTC)
+        try:
+            await store.initialize()
+            await store.append(
+                _job_event("mcp.job.created", "job-1", {"job_type": "execute"}, base)
+            )
+            await store.append(
+                _job_event(
+                    "mcp.job.updated",
+                    "job-1",
+                    {"status": "running", "message": "working", "links": {"execution_id": "e-1"}},
+                    base + timedelta(seconds=2),
+                )
+            )
+            running = await manager.get_snapshot("job-1")
+            await store.append(
+                _job_event(
+                    "mcp.job.failed",
+                    "job-1",
+                    {
+                        "status": "failed",
+                        "message": "stalled",
+                        "error": "incomplete",
+                        "result_meta": {"failed_from_progress_accounting_stall": True},
+                    },
+                    base + timedelta(seconds=failure_offset),
+                )
+            )
+            polled, changed = await manager.wait_for_change("job-1", cursor=running.cursor)
+            fresh = await JobManager(store).get_snapshot("job-1")
+            assert changed and polled.cursor > running.cursor
+            assert polled == fresh
+            assert fresh.status is JobStatus.FAILED
+            assert fresh.job_type == "execute"
+            assert fresh.created_at == running.created_at
+            assert fresh.updated_at == running.updated_at
+            assert fresh.links.execution_id == "e-1"
+            assert fresh.message == "stalled" and fresh.error == "incomplete"
+            assert fresh.result_meta == {"failed_from_progress_accounting_stall": True}
+        finally:
+            await store.close()
+
+    async def test_runner_cleanup_does_not_cancel_a_backdated_failure(self, tmp_path) -> None:
+        store = _build_store(tmp_path)
+        manager = JobManager(store)
+        try:
+            started = await manager.start_job(
+                job_type="execute",
+                initial_message="queued",
+                runner=_blocked_runner(asyncio.Event()),
+            )
+            job_id = started.job_id
+            task = manager._tasks[job_id]
+            if started.status is JobStatus.QUEUED:
+                await manager.wait_for_change(job_id, cursor=started.cursor, timeout_seconds=2)
+            # The monitor persists failure before cancelling the runner for cleanup.
+            await store.append(
+                _job_event(
+                    "mcp.job.failed",
+                    job_id,
+                    {"status": "failed", "error": "stalled"},
+                    started.created_at - timedelta(seconds=1),
+                )
+            )
+            manager._runner_tasks[job_id].cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+            events, _ = await store.get_events_after("job", job_id, last_row_id=0)
+            assert not any(event.type == "mcp.job.cancelled" for event in events)
+            assert (await JobManager(store).get_snapshot(job_id)).status is JobStatus.FAILED
+        finally:
+            await _drain_manager(manager)
+            await store.close()
+
     async def test_tail_matches_full_replay_across_appends(self, tmp_path) -> None:
         store = _build_store(tmp_path)
         manager = JobManager(store)

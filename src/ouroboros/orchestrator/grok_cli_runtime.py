@@ -94,9 +94,8 @@ class GrokCliRuntime(CodexCliRuntime):
     _log_namespace = "grok_cli_runtime"
     _display_name = "Grok Build CLI"
     _default_cli_name = "grok"
-    # Runtime-only backend; fall back to the Claude completion backend for any
-    # auxiliary completion the base runtime requests (matches Hermes).
-    _default_llm_backend = "claude_code"
+    # Factory calls pass the selected provider. Direct construction has no implicit provider.
+    _default_llm_backend = "deferred"
     _tempfile_prefix = "ouroboros-grok-"
     _process_shutdown_timeout_seconds = 5.0
     _max_resume_retries = 0  # v1: Grok session resume not wired yet

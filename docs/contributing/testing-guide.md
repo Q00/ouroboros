@@ -40,7 +40,7 @@ modules import the optional `mcp` package.
 ### All Unit Tests
 
 ```bash
-uv run pytest tests/unit/ -v
+uv run --group mcp-test pytest tests/unit/ -v
 ```
 
 ### Specific Module
@@ -59,7 +59,7 @@ uv run pytest tests/unit/tui/ -v
 ### With Coverage
 
 ```bash
-uv run pytest tests/unit/ --cov=src/ouroboros --cov-report=term-missing
+uv run --group mcp-test pytest tests/unit/ --cov=src/ouroboros --cov-report=term-missing
 ```
 
 ### Focused Tests

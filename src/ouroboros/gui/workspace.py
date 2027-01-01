@@ -53,9 +53,21 @@ def _git(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        # Git for Windows emits UTF-8 paths even on CP949. Preserve raw POSIX
+        # path bytes too, since git_state compares the root with the nearest .git.
+        encoding="utf-8",
+        errors="surrogateescape",
         timeout=timeout,
         check=False,
     )
+
+
+def git_output(cwd: str, *args: str) -> str:
+    """Best-effort stdout for the console's read-only Git queries."""
+    try:
+        return _git(cwd, *args).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def _nearest_git_entry(cwd: str) -> Path | None:
@@ -90,12 +102,16 @@ def git_state(cwd: str) -> GitState:
             return GitState(
                 "unreadable", "This folder is inside a .git directory or a bare repository."
             )
-        top = _git(cwd, "rev-parse", "--show-toplevel")
-        if declared is not None and (
-            top.returncode != 0 or Path(top.stdout.strip()).resolve() != declared
-        ):
-            # git skipped the nearest .git entry for a repository further up.
-            return GitState("unreadable", unusable)
+        if declared is not None:
+            # Git prints only "../" steps (an empty line at the root), so no
+            # directory name passes through text decoding or newline conversion.
+            up = _git(cwd, "rev-parse", "--show-cdup")
+            if up.returncode != 0 or not up.stdout:
+                return GitState("unreadable", unusable)
+            root = (Path(cwd).resolve() / up.stdout.removesuffix("\n")).resolve()
+            if root != declared:
+                # Git skipped the nearest .git entry for a repository further up.
+                return GitState("unreadable", unusable)
         head = _git(cwd, "rev-parse", "--verify", "--quiet", "HEAD")
     except OSError:
         return GitState("no_git")
@@ -244,6 +260,7 @@ __all__ = [
     "GitPrepareError",
     "GitState",
     "folder_changes",
+    "git_output",
     "git_state",
     "is_internal_path",
     "prepare_git",

@@ -114,10 +114,8 @@ class AntigravityCLIRuntime(GeminiCLIRuntime):
     _log_namespace = "antigravity_cli_runtime"
     _display_name = "Antigravity CLI"
     _default_cli_name = "agy"
-    # Antigravity is runtime-only (no LLM-completion adapter); fall back to the
-    # Claude completion backend for any auxiliary completion the base runtime
-    # requests, matching the Hermes runtime's convention.
-    _default_llm_backend = "claude_code"
+    # Factory calls pass the selected provider. Direct construction has no implicit provider.
+    _default_llm_backend = "deferred"
     _tempfile_prefix = "ouroboros-antigravity-"
     _max_resume_retries = 0  # Never retry a failed resume as a fresh conversation.
 

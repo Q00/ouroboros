@@ -241,6 +241,13 @@ exit 0
         cwd = tmp_path
 
     run_env = os.environ.copy()
+    if fake_commands and fake_commands.get("curl") in {
+        _telemetry_probe_curl(),
+        _capture_dashd_curl(),
+    }:
+        # Only capture stubs may ignore the caller's unrelated privacy flag.
+        # Explicit case env/drop_env below still control the synthetic run.
+        run_env.pop("DO_NOT_TRACK", None)
     run_env.update(
         {
             "HOME": str(tmp_path / "home"),
@@ -357,7 +364,10 @@ def _wait_for_telemetry(tmp_path: Path) -> str:
     return captures
 
 
-def test_installer_absent_config_retains_disclosed_default_on(tmp_path: Path) -> None:
+def test_installer_absent_config_retains_disclosed_default_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
     result = _run_installer(
         tmp_path,
         local_repo=False,
@@ -366,6 +376,7 @@ def test_installer_absent_config_retains_disclosed_default_on(tmp_path: Path) ->
     )
 
     assert result.returncode == 0, result.stderr
+    assert os.environ["DO_NOT_TRACK"] == "1"
     captures = _wait_for_telemetry(tmp_path)
     assert "capture-before-notice" not in captures
     assert '"event":"install_completed"' in captures

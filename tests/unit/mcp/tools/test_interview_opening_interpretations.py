@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+import unicodedata
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -56,6 +57,9 @@ async def test_sdk_start_resume_and_projection_preserve_proposals(tmp_path):
             {"initial_context": "Build a tool", "propose_opening_interpretations": True},
         )
         assert not started.is_error
+        opening = llm.complete.call_args.args[0][-1].content
+        assert "within stated constraints and exclusions" in opening
+        assert "Mark new ideas and missing information as uncertainty" in opening
         text = started.content[0].text
         assert text.index("SENTINEL_ALPHA") < text.index("SENTINEL_BETA") < text.index("Neither")
         assert started.meta["opening_interpretations"]["provenance"] == "proposed"
@@ -637,3 +641,42 @@ async def test_sdk_reopen_rejects_rendered_opening_with_short_fields(tmp_path):
     assert display not in SeedGenerator._build_interview_context(
         object.__new__(SeedGenerator), state
     )
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "duplicate"),
+    [
+        ("일정 관리", unicodedata.normalize("NFD", "일정 관리"), True),
+        ("Café", "CAFE\u0301", True),
+        ("카페 검색", unicodedata.normalize("NFD", "카페 예약"), False),
+    ],
+    ids=["equivalent-hangul", "equivalent-accent-and-case", "distinct-hangul"],
+)
+@pytest.mark.asyncio
+async def test_opening_compares_canonical_text_without_rewriting_it(
+    tmp_path, first, second, duplicate
+):
+    payload = json.loads(_proposal())
+    for item, text in zip(payload["interpretations"], (first, second), strict=True):
+        item["interpretation"] = text
+    llm = SimpleNamespace(
+        complete=AsyncMock(return_value=Result.ok(SimpleNamespace(content=json.dumps(payload))))
+    )
+    engine = InterviewEngine(llm_adapter=llm, state_dir=tmp_path, model="synthetic")
+    handler = InterviewHandler(interview_engine=engine, llm_adapter=llm, data_dir=tmp_path)
+    try:
+        result = await handler.handle(
+            {"initial_context": "A tool", "propose_opening_interpretations": True}
+        )
+    finally:
+        await handler.close()
+    assert result.is_ok and result.value.is_error is duplicate
+    state = (await engine.load_state(result.value.meta["session_id"])).value
+    if duplicate:
+        assert state.proposed_opening is None and not state.rounds
+    else:
+        assert state.proposed_opening is not None
+        assert [item.interpretation for item in state.proposed_opening.interpretations] == [
+            first,
+            second,
+        ]

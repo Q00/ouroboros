@@ -489,22 +489,45 @@ def test_space_path_src_layout_and_unimportable_nested_tests(tmp_path: Path) -> 
     assert "test_top" in run.stderr and "test_nested" in run.stderr
 
 
-def test_passing_top_level_cannot_hide_failing_nonpackage_in_space_path(tmp_path: Path) -> None:
+def test_invalid_sibling_does_not_block_discoverable_test(tmp_path: Path) -> None:
+    _write_unittest(tmp_path / "tests" / "test_top.py")
+    _write_unittest(tmp_path / "tests" / "test-bad.py")
+
+    assert unittest_discovery.manifest_free_unittest_proposal(tmp_path) == {
+        "test": "python3 -m unittest discover -s tests"
+    }
+
+
+@pytest.mark.parametrize(
+    ("directory", "filename"),
+    [("nested directory", "test_nested.py"), ("nested", "test-broken.py")],
+)
+def test_passing_top_level_cannot_hide_failing_nonpackage_in_space_path(
+    tmp_path: Path, directory: str, filename: str
+) -> None:
     project = tmp_path / "project with spaces"
     _write_unittest(project / "tests" / "test_top.py")
-    _write_unittest(project / "tests" / "nested directory" / "test_nested.py", fail=True)
+    _write_unittest(project / "tests" / directory / filename, fail=True)
     run = subprocess.run(
-        ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
         cwd=project,
         capture_output=True,
         text=True,
         check=False,
     )
     assert run.returncode == 0
-    assert "test_top" in run.stderr and "test_nested" not in run.stderr
+    assert "Ran 1 test" in run.stderr
+    assert "test_top" in run.stderr and Path(filename).stem not in run.stderr
     assert unittest_discovery.manifest_free_unittest_proposal(project) is None
-    assert _run(ensure_mechanical_toml(project, None)) is False
-    assert not has_mechanical_toml(project)
+    # Only the complete, dynamically selected suite may reach Stage 1.
+    assert _run(ensure_mechanical_toml(project, None)) is True
+    config = build_mechanical_config(project)
+    result = _run(MechanicalVerifier(config).verify("mixed", checks=[CheckType.TEST]))
+    assert result.is_ok
+    mechanical, _ = result.value
+    assert mechanical.disposition is MechanicalDisposition.EXECUTED_FAIL
+    assert "Ran 2 tests" in mechanical.checks[0].details["stderr_tail"]
+    assert "FAILED (failures=1)" in mechanical.checks[0].details["stderr_tail"]
 
 
 @pytest.mark.parametrize("budget", ["entries", "depth"])

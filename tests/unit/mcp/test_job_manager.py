@@ -175,6 +175,13 @@ class TestJobManager:
                     await manager.cancel_job(started.job_id)
                 snapshot = await _wait_for_job_status(manager, started.job_id, JobStatus.CANCELLED)
                 await manager.cancel_job(started.job_id)
+                # The cancelled row can be visible before its writer emits telemetry.
+                # Wait for the job first, since it can start a backstop as it exits.
+                async with asyncio.timeout(5):
+                    for tasks in (manager._tasks, manager._backstops):
+                        writer = tasks.get(started.job_id)
+                        if writer is not None:
+                            await asyncio.wait({writer})
             events = await original_query(aggregate_id=started.job_id)
             terminals = [event for event in events if event.type == "mcp.job.cancelled"]
             assert len(terminals) == 1
@@ -1991,6 +1998,43 @@ class TestJobManager:
             assert snapshot.result_meta.get("completed_from_execution_terminal") is not True
         finally:
             stop.set()
+            await _cancel_manager_tasks(manager)
+            await store.close()
+
+    async def test_cancel_requested_followed_by_runner_failure_is_terminalized(
+        self, tmp_path
+    ) -> None:
+        store = _build_store(tmp_path)
+        manager = JobManager(store)
+        release = asyncio.Event()
+
+        async def _runner() -> MCPToolResult:
+            await release.wait()
+            raise RuntimeError("runner failed after cancellation request")
+
+        try:
+            started = await manager.start_job(
+                job_type="cancel_failure_race",
+                initial_message="queued",
+                runner=_runner(),
+            )
+            await _wait_for_job_status(manager, started.job_id, JobStatus.RUNNING)
+
+            await manager.update_status(
+                started.job_id,
+                JobStatus.CANCEL_REQUESTED,
+                "Cancellation requested",
+            )
+            release.set()
+            await asyncio.wait_for(manager._tasks[started.job_id], timeout=2.0)
+
+            snapshot = await manager.get_snapshot(started.job_id)
+            assert snapshot.status is JobStatus.CANCELLED
+            events, _ = await store.get_events_after("job", started.job_id, last_row_id=0)
+            assert sum(event.type == "mcp.job.cancelled" for event in events) == 1
+            assert not any(event.type == "mcp.job.failed" for event in events)
+        finally:
+            release.set()
             await _cancel_manager_tasks(manager)
             await store.close()
 

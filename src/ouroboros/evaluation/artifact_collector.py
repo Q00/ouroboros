@@ -12,7 +12,7 @@ from dataclasses import replace
 import hashlib
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 
@@ -43,9 +43,9 @@ def eval_artifact_path(project_dir: Path) -> Path:
 def with_artifact_file(bundle: ArtifactBundle, path: Path, text: str) -> ArtifactBundle:
     """Put the artifact text first among ``bundle``'s files.
 
-    The evaluation prompt omits the inline artifact text whenever file
-    artifacts are present, so the artifact must be one of the files. A bundle
-    without files keeps the inline text and is returned unchanged.
+    The semantic evaluator recognizes the saved summary by name and content
+    and shows it separately from the source files. A bundle without files
+    keeps the inline text and is returned unchanged.
     """
     if not bundle.files or any(item.file_path == str(path) for item in bundle.files):
         return bundle
@@ -209,6 +209,17 @@ def _is_sensitive_file(fname: str) -> bool:
     return lowered.startswith(".env.")
 
 
+def _is_windows_project_path(path: str, project_dir: str) -> bool:
+    """Check the reported spelling before a stat or realpath can contact a share."""
+    if not re.match(r"^[A-Za-z]:[\\/]", path):
+        return False
+    candidate = PureWindowsPath(path)
+    if ".." in candidate.parts or not candidate.is_relative_to(project_dir):
+        return False
+    # Reject alternate streams and names Win32 may trim before opening.
+    return all(":" not in part and not part.endswith((" ", ".")) for part in candidate.parts[1:])
+
+
 class ArtifactCollector:
     """Collects file artifacts from execution output.
 
@@ -303,6 +314,7 @@ class ArtifactCollector:
         ]
 
         real_project = os.path.realpath(project_dir) if project_dir else None
+        windows_root = os.path.abspath(project_dir) if os.name == "nt" and project_dir else None
 
         paths: list[str] = []
         seen: set[str] = set()
@@ -312,10 +324,16 @@ class ArtifactCollector:
                 # Native evidence renders the complete path on one line. Do not
                 # split at spaces or guess a prefix when trailing prose or an
                 # unmatched quote makes the reported path invalid.
-                path = match.group(1).strip()
+                # Windows validation must see trailing spaces in unquoted names.
+                path = match.group(1).lstrip()
+                if os.name != "nt":
+                    path = path.rstrip()
                 if len(path) >= 2 and path[0] == path[-1] and path[0] in "\"'":
                     path = path[1:-1]
-                if not path.startswith("/"):
+                if os.name == "nt":
+                    if not windows_root or not _is_windows_project_path(path, windows_root):
+                        continue
+                elif not path.startswith("/"):
                     continue
                 if path in seen:
                     continue
@@ -324,14 +342,14 @@ class ArtifactCollector:
                 if _is_sensitive_file(os.path.basename(path)):
                     continue
                 try:
+                    # Compare resolved components, including when the project is a drive root.
+                    if real_project:
+                        resolved = os.path.realpath(path)
+                        if os.path.commonpath((real_project, resolved)) != real_project:
+                            continue
                     if not os.path.isfile(path):
                         continue
-                    # Path boundary check: only allow files within project_dir
-                    if real_project and not os.path.realpath(path).startswith(
-                        real_project + os.sep
-                    ):
-                        continue
-                except OSError:
+                except (OSError, ValueError):
                     # File vanished between stat calls, permission denied,
                     # or unreadable symlink — skip defensively.
                     continue

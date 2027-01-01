@@ -1045,6 +1045,16 @@ def build_mechanical_config(
 
     file_overrides = _load_project_overrides(working_dir)
     if file_overrides:
+        if (
+            file_overrides.get("unittest_discovery") is True
+            and "test" not in file_overrides
+            and "test" not in (overrides or {})
+        ):
+            from ouroboros.evaluation.stdlib_unittest_discovery import resolve_unittest_suite
+
+            command = resolve_unittest_suite(working_dir)
+            if command:
+                file_overrides["test"] = command
         _apply_overrides(current, file_overrides, working_dir=working_dir)
 
     if overrides:

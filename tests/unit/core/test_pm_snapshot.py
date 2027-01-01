@@ -194,6 +194,26 @@ class TestRefreshPMSnapshotWorktrees:
         assert snapshot != repo
         assert (snapshot / "a.txt").read_text() == "v1\n"
 
+    def test_trailing_space_keeps_sibling_snapshots_distinct(self, tmp_path: Path) -> None:
+        plain = tmp_path / "repo"
+        other = tmp_path / "other"
+        _init_repo(plain)
+        _init_repo(other)
+        _commit(other, "a.txt", "other\n", "different repository")
+        # An ideographic space is a valid final character on Windows too.
+        spaced = other.rename(tmp_path / "repo\u3000")
+        repos = [{"path": str(spaced)}, {"path": str(plain)}]
+
+        root_patch, enabled_patch = _patched_env(tmp_path)
+        with root_patch, enabled_patch:
+            result = refresh_pm_snapshot_worktrees(repos)
+
+        assert [entry["source_path"] for entry in result] == [str(spaced), str(plain)]
+        first, second = (Path(entry["path"]) for entry in result)
+        assert first != second
+        assert (first / "a.txt").read_text() == "other\n"
+        assert (second / "a.txt").read_text() == "v1\n"
+
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot create this directory name")
     def test_non_utf8_checkout_snapshots_and_non_repo_falls_back(self, tmp_path: Path) -> None:
         """A non-UTF-8 checkout path must snapshot, not abort the whole refresh.
@@ -244,6 +264,16 @@ class TestRefreshPMSnapshotWorktrees:
         assert Path(second[0]["path"]) == snapshot
         assert (snapshot / "a.txt").read_text() == "v2\n"
         assert not (snapshot / "leftover.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot create these directory names")
+@pytest.mark.parametrize("suffix", [" ", "\r", "\n"])
+def test_resolve_repo_root_preserves_trailing_whitespace(tmp_path: Path, suffix: str) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    renamed = repo.rename(tmp_path / f"repo{suffix}")
+
+    assert _resolve_repo_root(renamed) == renamed.resolve()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot create this file name")

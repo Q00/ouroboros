@@ -165,6 +165,39 @@ class TestCleanupCommand:
         assert not Path(workspace.worktree_path).exists()
         assert not state.exists()
 
+    @pytest.mark.parametrize(
+        "switch_args",
+        [("-c", "personal"), ("--detach",), ("-c", "ooo/auto_checkout\u00a0")],
+        ids=["switched", "detached", "trailing-nonbreaking-space"],
+    )
+    def test_keeps_changed_checkout_and_state(
+        self, tmp_path: Path, switch_args: tuple[str, ...]
+    ) -> None:
+        repo = tmp_path / "repo"
+        root = tmp_path / "worktrees"
+        _init_repo(repo)
+        workspace = _make_auto_workspace(repo, root, "auto_checkout")
+        checkout = Path(workspace.worktree_path)
+        state = tmp_path / "data" / f"{workspace.durable_id}.json"
+        state.parent.mkdir()
+        state.write_text(json.dumps({"phase": "complete"}), encoding="utf-8")
+        _git(checkout, "switch", "-q", *switch_args)
+        (checkout / "tracked.txt").write_text("personal work\n", encoding="utf-8")
+        _git(checkout, "commit", "-qam", "personal work")
+        tip = _git(checkout, "rev-parse", "HEAD")
+        assert _git(checkout, "status", "--porcelain") == ""
+        assert _git(checkout, "rev-list", "--count", "main..HEAD") == "1"
+
+        for args in [("--dry-run",), ()]:
+            result = self._run(root, state.parent, *args)
+            assert result.exit_code == 0
+            assert "Nothing to clean up." in result.output
+            assert state.exists()
+            assert _git(checkout, "rev-parse", "HEAD") == tip
+            assert _git(repo, "rev-parse", f"refs/heads/{workspace.branch}") == _git(
+                repo, "rev-parse", "HEAD"
+            )
+
     def test_keeps_unmerged_worktree_unless_forced(self, tmp_path: Path) -> None:
         repo_root = tmp_path / "repo"
         worktree_root = tmp_path / "worktrees"

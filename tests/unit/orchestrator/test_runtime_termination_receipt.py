@@ -1,13 +1,37 @@
 """Live runtime handles must not report unconfirmed process cleanup as success."""
 
+import signal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from ouroboros.orchestrator.adapter import RuntimeHandle
 from ouroboros.orchestrator.codex_cli_runtime import CodexCliRuntime
 from ouroboros.orchestrator.opencode_runtime import OpenCodeRuntime
+from ouroboros.providers import worker_process_tree
+
+
+@pytest.fixture
+def process_without_tree(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    # A PID-less process forces an empty capture even on POSIX. Hide SIGCONT
+    # only from the tree helper, leaving the event loop's signals intact.
+    monkeypatch.setattr(worker_process_tree, "signal", SimpleNamespace(SIGTERM=signal.SIGTERM))
+    process = SimpleNamespace(
+        returncode=None,
+        pid=None,
+        stdout=SimpleNamespace(read=AsyncMock()),
+        stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        stdin=None,
+        terminate=Mock(),
+    )
+
+    async def wait() -> int:
+        process.returncode = -15
+        return process.returncode
+
+    process.wait = AsyncMock(side_effect=wait)
+    return process
 
 
 @pytest.mark.asyncio
@@ -157,30 +181,23 @@ async def test_unconfirmed_tree_remains_unconfirmed_if_leader_exited(runtime_typ
     ],
 )
 async def test_timeout_does_not_report_unconfirmed_cleanup_as_terminated(
-    runtime_type, module
+    runtime_type, module, process_without_tree
 ) -> None:
     runtime = runtime_type(cli_path="test-cli", cwd="/tmp")
-    process = SimpleNamespace(
-        returncode=None, pid=None, stdout=object(), stderr=object(), stdin=None
-    )
+    process = process_without_tree
 
-    async def timeout_stream(*args, **kwargs):
-        if False:
-            yield ""
-        raise TimeoutError("stream timeout")
-
-    with (
-        patch(f"{module}.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
-        patch.object(runtime, "_iter_stream_lines", side_effect=timeout_stream),
-        patch.object(runtime, "_collect_stream_lines", new=AsyncMock(return_value=[])),
-        patch.object(runtime, "_terminate_process", new=AsyncMock(return_value=False)),
-    ):
+    process.stdout.read.side_effect = TimeoutError
+    with patch(f"{module}.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)):
         messages = [
             message async for message in runtime.execute_task("work", resume_session_id="s")
         ]
+    process.terminate.assert_called_once_with()
+    process.wait.assert_awaited_once_with()
     result = messages[-1]
     assert result.is_error
+    assert result.data["error_type"] == "TimeoutError"
     assert result.data["termination_confirmed"] is False
+    assert "startup" in result.content
     assert "termination was not confirmed" in result.content
     assert result.resume_handle is not None
     assert (await result.resume_handle.observe())["lifecycle_state"] == "termination_unconfirmed"
@@ -195,14 +212,12 @@ async def test_timeout_does_not_report_unconfirmed_cleanup_as_terminated(
     ],
 )
 async def test_cancel_path_keeps_unconfirmed_cleanup_visible_on_live_handle(
-    runtime_type, module
+    runtime_type, module, process_without_tree
 ) -> None:
     import asyncio
 
     runtime = runtime_type(cli_path="test-cli", cwd="/tmp")
-    process = SimpleNamespace(
-        returncode=None, pid=None, stdout=object(), stderr=object(), stdin=None
-    )
+    process = process_without_tree
     handles = []
     bind = runtime._bind_runtime_handle_controls
 
@@ -212,20 +227,15 @@ async def test_cancel_path_keeps_unconfirmed_cleanup_visible_on_live_handle(
             handles.append(handle)
         return handle
 
-    async def cancelled_stream(*args, **kwargs):
-        if False:
-            yield ""
-        raise asyncio.CancelledError
-
+    process.stdout.read.side_effect = asyncio.CancelledError
     with (
         patch(f"{module}.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)),
         patch.object(runtime, "_bind_runtime_handle_controls", side_effect=capture),
-        patch.object(runtime, "_iter_stream_lines", side_effect=cancelled_stream),
-        patch.object(runtime, "_collect_stream_lines", new=AsyncMock(return_value=[])),
-        patch.object(runtime, "_terminate_process", new=AsyncMock(return_value=False)),
     ):
         with pytest.raises(asyncio.CancelledError):
             _ = [message async for message in runtime.execute_task("work", resume_session_id="s")]
+    process.terminate.assert_called_once_with()
+    process.wait.assert_awaited_once_with()
     assert handles
     assert (await handles[-1].observe())["lifecycle_state"] == "termination_unconfirmed"
 
@@ -276,8 +286,6 @@ async def test_strict_process_receipt_rejects_empty_unverified_capture() -> None
 
 
 def test_non_posix_capture_without_scan_is_not_owned() -> None:
-    from ouroboros.providers import worker_process_tree
-
     with (
         patch.object(worker_process_tree, "os", SimpleNamespace(name="nt")),
         patch.object(worker_process_tree, "_scan_processes", return_value=None),
