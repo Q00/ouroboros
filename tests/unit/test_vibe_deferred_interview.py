@@ -288,7 +288,7 @@ async def test_local_turn_after_exit_without_native_id(vibe):
 
 @pytest.mark.parametrize("backend", ["gemini", "codex"])
 @pytest.mark.parametrize("prior", [False, True])
-@pytest.mark.parametrize("shape", ["full", "final", "bare_retry", "bare"])
+@pytest.mark.parametrize("shape", ["full", "final", "bare_retry", "bare", "partial", "replacement"])
 async def test_saved_question_failure_and_retry_stay_local(
     vibe_worker, tmp_path, monkeypatch, backend, prior, shape
 ):
@@ -305,6 +305,13 @@ async def test_saved_question_failure_and_retry_stay_local(
             final = (await dispatch(request, handle))[-1]
             if shape == "bare" or (shape == "bare_retry" and not request.first_argument):
                 final = replace(final, resume_handle=None)
+            elif not request.first_argument and shape in {"partial", "replacement"}:
+                original = final.resume_handle
+                metadata = dict(original.metadata)
+                metadata.pop(INTERVIEW_SESSION_METADATA_KEY)
+                if shape == "replacement":
+                    metadata[INTERVIEW_SESSION_METADATA_KEY] = "replacement"
+                final = replace(final, resume_handle=replace(original, metadata=metadata))
             return (final,)
 
         runtime._skill_dispatcher = final_only
@@ -334,7 +341,8 @@ async def test_saved_question_failure_and_retry_stay_local(
         assert calls[0].data["tool_input"]["session_id"] == session
         assert "initial_context" not in calls[0].data["tool_input"]
     assert retry.is_error and "Question generation timed out" in retry.content
-    assert retry.resume_handle.metadata[INTERVIEW_SESSION_METADATA_KEY] == session
+    expected = "replacement" if shape == "replacement" else session
+    assert retry.resume_handle.metadata[INTERVIEW_SESSION_METADATA_KEY] == expected
     assert project_runtime_message(retry).runtime_signal == "session_failed"
     spawn.assert_not_awaited()
     if old:

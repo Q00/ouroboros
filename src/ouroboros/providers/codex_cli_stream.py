@@ -171,35 +171,75 @@ def malformed_event_message(line: str, *, display_name: str) -> str:
     return f"Malformed {display_name} JSON event: {preview}"
 
 
-async def deliver_runtime_prompt(
-    stream: asyncio.StreamWriter, prompt: str, backend: str, budget: float | None
-) -> float | None:
-    """Write the prompt and return the remaining time for the first output."""
-    if backend != "vibe" or budget is None:
+async def start_runtime_prompt(
+    stream: asyncio.StreamWriter | None, prompt: str, backend: str, budget: float | None
+) -> tuple[asyncio.Task[None] | None, str | None]:
+    """Preserve synchronous delivery for other adapters. Vibe may emit events first."""
+    if not prompt or stream is None:
+        return None, None
+    if backend == "vibe":
+        return asyncio.create_task(_write_vibe_prompt(stream, prompt, budget)), None
+    try:
         stream.write(prompt.encode("utf-8"))
         await stream.drain()
         stream.close()
-        return budget
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        if backend != "codex":
+            raise
+        return None, type(exc).__name__
+    return None, None
 
-    # A child may never read its pipe. Let the existing timeout handler stop
-    # it and preserve its resume metadata. Do not restart the clock at EOF.
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + budget
+
+async def _write_vibe_prompt(
+    stream: asyncio.StreamWriter, prompt: str, budget: float | None
+) -> None:
     try:
-        async with asyncio.timeout_at(deadline):
+        async with asyncio.timeout(budget):
             stream.write(prompt.encode("utf-8"))
             await stream.drain()
     except (BrokenPipeError, ConnectionResetError):
-        # Vibe may have produced an answer before closing stdin. Keep the deadline.
+        # An answer may already be waiting on stdout.
         pass
     except TimeoutError as exc:
         raise TimeoutError("Vibe startup deadline expired during prompt delivery") from exc
     finally:
         stream.close()
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        raise TimeoutError("Vibe startup deadline expired during prompt delivery")
-    return remaining
+
+
+async def duplex_lines(
+    lines: AsyncIterator[str], delivery: asyncio.Task[None]
+) -> AsyncIterator[str]:
+    """Race each pending read with input failure without buffering extra output."""
+    while not delivery.done():
+        read = asyncio.ensure_future(anext(lines))
+        try:
+            await asyncio.wait((read, delivery), return_when=asyncio.FIRST_COMPLETED)
+            if delivery.done():
+                delivery.result()
+            line = await read
+        except StopAsyncIteration:
+            return
+        except BaseException:
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+            raise
+        yield line
+    delivery.result()
+    async for line in lines:
+        yield line
+
+
+async def finish_vibe_output(
+    process: Any, delivery: asyncio.Task[None] | None, idle: float | None
+) -> int:
+    """EOF alone does not establish a successful worker exit."""
+    try:
+        async with asyncio.timeout(idle):
+            if delivery is not None:
+                await delivery
+            return await process.wait()
+    except TimeoutError as exc:
+        raise TimeoutError("Vibe exceeded its idle window after stdout closed") from exc
 
 
 async def iter_runtime_stream_lines(

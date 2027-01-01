@@ -81,9 +81,11 @@ from ouroboros.orchestrator.skill_tool_mapping import discover_skill_tool_mappin
 from ouroboros.orchestrator.tooling_guidance import render_tooling_guidance
 from ouroboros.providers.base import CompletionConfig
 from ouroboros.providers.codex_cli_stream import (
-    deliver_runtime_prompt,
+    duplex_lines,
+    finish_vibe_output,
     iter_runtime_stream_lines,
     parse_json_event,
+    start_runtime_prompt,
     terminate_runtime_process,
 )
 from ouroboros.providers.profiles import resolve_completion_profile
@@ -3766,29 +3768,23 @@ class CodexCliRuntime:
             self._collect_stream_lines(process.stderr, max_lines=self._max_stderr_lines)
         )
 
-        codex_input_error = None
+        vibe = self._runtime_backend == "vibe"
+        delivery = None
         codex_answer = ""
         try:
             timeout = self._startup_output_timeout_seconds
-            stdin = getattr(process, "stdin", None)
-            if composed_prompt and stdin is not None and self._feeds_prompt_via_stdin():
-                try:
-                    timeout = await deliver_runtime_prompt(
-                        stdin, composed_prompt, self._runtime_backend, timeout
-                    )
-                except (BrokenPipeError, ConnectionResetError) as exc:
-                    if not track_attempt:
-                        raise
-                    if self._runtime_backend == "codex":
-                        from ouroboros.providers.codex_cli_adapter import _agent_message_text
-
-                        codex_input_error = type(exc).__name__
+            idle = self._stdout_idle_timeout_seconds
+            delivery, codex_input_error = await start_runtime_prompt(
+                getattr(process, "stdin", None) if self._feeds_prompt_via_stdin() else None,
+                composed_prompt,
+                self._runtime_backend,
+                timeout,
+            )
             if process.stdout is not None:
-                async for line in self._iter_stream_lines(
-                    process.stdout,
-                    first_chunk_timeout_seconds=timeout,
-                    chunk_timeout_seconds=self._stdout_idle_timeout_seconds,
-                ):
+                lines = self._iter_stream_lines(
+                    process.stdout, first_chunk_timeout_seconds=timeout, chunk_timeout_seconds=idle
+                )
+                async for line in duplex_lines(lines, delivery) if delivery else lines:
                     if not line:
                         continue
 
@@ -3872,6 +3868,8 @@ class CodexCliRuntime:
                         yield message
 
                     if codex_input_error:
+                        from ouroboros.providers.codex_cli_adapter import _agent_message_text
+
                         match event:
                             case {"type": "item.completed", "item": {"type": "agent_message"}}:
                                 # An empty answer may project to a type name or item ID.
@@ -3902,15 +3900,14 @@ class CodexCliRuntime:
                                 )
                         yield message
 
+            if vibe:
+                returncode = await finish_vibe_output(process, delivery, idle)
         except TimeoutError as e:
             termination_confirmed = False
             if process is not None and control_state is not None:
-                termination_confirmed = await self._terminate_bound_runtime_handle(
-                    process, control_state
-                )
-                if self._runtime_backend == "vibe":
-                    # A concurrent explicit stop may have already confirmed cleanup.
-                    termination_confirmed = control_state["terminated"]
+                stopped = await self._terminate_bound_runtime_handle(process, control_state)
+                # An explicit stop can already have confirmed cleanup.
+                termination_confirmed = control_state["terminated"] if vibe else stopped
                 current_handle = self._bind_runtime_handle_controls(
                     current_handle, process=process, control_state=control_state
                 )
@@ -3952,7 +3949,8 @@ class CodexCliRuntime:
                     )
             raise
         else:
-            returncode = await process.wait()
+            if not vibe:
+                returncode = await process.wait()
             process_finished = True
             answer = "" if yielded_final else self._load_output_message(output_path)
             missing_answer = self._requires_answer and returncode == 0 and not last_content.strip()
@@ -3961,7 +3959,6 @@ class CodexCliRuntime:
                 missing_answer = not answer.strip()
             # A child can exit before process-tree cleanup confirms a Vibe stop.
             async with control_state["stop_lock"]:
-                vibe = self._runtime_backend == "vibe"
                 vibe_stopped = vibe and control_state["terminated"]
                 unconfirmed = vibe and control_state["runtime_status"] == "termination_unconfirmed"
                 failed = vibe_stopped or unconfirmed or returncode != 0 or missing_answer
@@ -4065,6 +4062,9 @@ class CodexCliRuntime:
                 resume_handle=current_handle,
             )
         finally:
+            if delivery is not None:
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
             if process is not None:
                 if (
                     not process_finished

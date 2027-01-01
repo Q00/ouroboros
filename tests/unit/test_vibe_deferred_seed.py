@@ -1,6 +1,7 @@
 """Exercise packaged Vibe commands with only the CLI processes offline."""
 
 import asyncio
+from dataclasses import replace
 import json
 import subprocess
 from unittest.mock import AsyncMock, Mock
@@ -104,7 +105,7 @@ async def ready_interview(offline, tmp_path):
     return state.interview_id
 
 
-@pytest.mark.parametrize("mode", ["factory", "direct", "result_only"])
+@pytest.mark.parametrize("mode", ["factory", "direct", "result_only", "mcp_meta"])
 @pytest.mark.parametrize("stage", ["ambiguity", "seed_generation"])
 async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, mode, stage):
     if stage == "ambiguity":
@@ -117,11 +118,16 @@ async def test_deferred_seed_stays_local(offline, tmp_path, ready_interview, mod
         runtime = VibeCliRuntime(cwd=tmp_path, cli_path=tmp_path / "vibe")
     else:
         runtime = create_agent_runtime(cwd=tmp_path)
-    if mode == "result_only":
+    if mode in {"result_only", "mcp_meta"}:
         dispatch = runtime._skill_dispatcher
 
         async def final_only(request, handle):
-            return (await dispatch(request, handle))[-1:]
+            final = (await dispatch(request, handle))[-1]
+            if mode == "mcp_meta":
+                data = dict(final.data)
+                data["mcp_meta"] = data.pop("meta")
+                final = replace(final, data=data)
+            return (final,)
 
         runtime._skill_dispatcher = final_only
     assert runtime.runtime_backend == "vibe_cli" and runtime.llm_backend == "deferred"

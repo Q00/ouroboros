@@ -218,9 +218,17 @@ class VibeCliRuntime(CodexCliRuntime):
         if request.mcp_tool not in {"ouroboros_generate_seed", "ouroboros_interview"}:
             return None
         final = messages[-1]
-        if final.is_final and final.resume_handle is None:
-            restored = InterviewSessionTransition(request, handle).resume_handle(
-                final.data,
+        incoming = InterviewSessionTransition(request, handle)
+        returned = InterviewSessionTransition(request, final.resume_handle)
+        if final.is_final and (
+            final.resume_handle is None
+            or (request.mcp_tool == "ouroboros_interview" and not returned.session_id)
+        ):
+            metadata = final.data
+            if incoming.session_id and not metadata.get("session_id"):
+                metadata = {**metadata, "session_id": incoming.session_id}
+            restored = (returned if final.resume_handle else incoming).resume_handle(
+                metadata,
                 backend=self.runtime_backend,
                 cwd=self.working_directory,
                 approval_mode=self.permission_mode,
@@ -231,9 +239,10 @@ class VibeCliRuntime(CodexCliRuntime):
         if request.mcp_tool == "ouroboros_generate_seed":
             error = self._extract_recoverable_dispatch_error(messages)
             if error and error.data.get("error_type") == "MCPToolError":
-                meta = error.data.get("meta")
-                if isinstance(meta, Mapping) and meta.get("provider") == "deferred":
-                    return messages
+                for key in ("meta", "mcp_meta"):
+                    meta = error.data.get(key)
+                    if isinstance(meta, Mapping) and meta.get("provider") == "deferred":
+                        return messages
             return None
         if self._llm_backend != "deferred":
             error = self._extract_recoverable_dispatch_error(messages)

@@ -404,3 +404,29 @@ def test_vibe_runner_approval_is_scoped_to_worker(tmp_path):
     assert worker._build_permission_args() == ["--approval-policy", "auto-approve"]
     direct = VibeCliRuntime(cli_path=sys.executable, cwd=tmp_path)
     assert direct._build_permission_args() == ["--approval-policy", "accept-edits"]
+
+
+@pytest.mark.parametrize("provider", [None, "deferred", "gemini", "claude_code"])
+def test_vibe_only_config_defers_completion(tmp_path, monkeypatch, provider):
+    from ouroboros.cli.commands.init import _resolve_init_llm_backend
+    from ouroboros.config import loader
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for key in ("OUROBOROS_LLM_BACKEND", "OUROBOROS_RUNTIME", "OUROBOROS_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    config = tmp_path / ".ouroboros/config.yaml"
+    config.parent.mkdir(exist_ok=True)
+    settings = {"orchestrator": {"runtime_backend": "vibe"}}
+    if provider:
+        settings["llm"] = {"backend": provider}
+    config.write_text(yaml.safe_dump(settings))
+    expected = provider or "deferred"
+    assert loader.get_llm_backend() == _resolve_init_llm_backend(False) == expected
+    for role in ("interview", "seed_generation"):
+        assert loader.get_llm_backend_for_role(role, fallback_runtime_backend="vibe") == expected
+    runtime = create_agent_runtime(backend="vibe", cwd=tmp_path, cli_path=tmp_path / "vibe")
+    assert runtime.llm_backend == expected
+    assert yaml.safe_load(config.read_text()) == settings
+    monkeypatch.setenv("OUROBOROS_LLM_BACKEND", "codex")
+    assert loader.get_llm_backend() == "codex"

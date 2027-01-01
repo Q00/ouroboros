@@ -91,6 +91,9 @@ llm:
   backend: deferred
 ```
 
+If the configuration selects Vibe and omits `llm.backend`, completion defaults
+to `deferred`. Explicit provider settings still take precedence.
+
 **Review permissions first.** Runner-driven execution can request
 `bypassPermissions`, which requests Vibe's `auto-approve` policy. This can
 run shell commands and change files without prompting. Direct adapter calls

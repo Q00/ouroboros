@@ -482,3 +482,41 @@ time.sleep(4)
         assert result.is_error and result.data["error_type"] == "TimeoutError"
     await stream.aclose()
     assert child.returncode == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("stall", [False, True])
+async def test_vibe_output_before_input_and_exit_after_eof(tmp_path, stall):
+    exe = tmp_path / "vibe"
+    exe.write_text(f"""#!{sys.executable}
+import json, sys, time
+if sys.argv[1:] == ["--version"]:
+    print("vibe fixture")
+    sys.exit(0)
+event = {EFFECT!r}
+event["state"]["outputText"] = "a" * 4096
+for i in range(256):
+    event["toolCallId"] = str(i)
+    print(json.dumps(event), flush=True)
+assert len(sys.stdin.read()) == 1048576
+print({json.dumps(ANSWER)!r}, flush=True)
+import os
+os.close(1)
+if {stall!r}:
+    time.sleep(5)
+""")
+    exe.chmod(0o700)
+    runtime = VibeCliRuntime(
+        cli_path=exe,
+        cwd=tmp_path,
+        startup_output_timeout_seconds=3,
+        stdout_idle_timeout_seconds=0.5,
+    )
+    async with asyncio.timeout(8):
+        messages = [m async for m in runtime.execute_task("x" * 1048576)]
+    assert messages[-2].content == "answer"
+    result = messages[-1]
+    assert result.is_error is stall
+    if stall:
+        assert result.data["error_type"] == "TimeoutError"
+    else:
+        assert result.content == "answer" and result.data["returncode"] == 0
