@@ -317,16 +317,18 @@ def _source_snapshot(root: Path) -> dict[str, str | bytes]:
             name = path.relative_to(root).as_posix()
             with path.open("rb") as source:
                 data = source.read(512 * 1024 + 1)
-            if len(data) <= 512 * 1024:
-                files[name] = data.decode("utf-8")
-            else:
-                # Track large UTF-8 edits without retaining their contents in the snapshot.
-                digest = hashlib.sha256()
-                with path.open(encoding="utf-8", newline="") as text:
-                    while block := text.read(64 * 1024):
-                        digest.update(block.encode("utf-8"))
-                files[name] = digest.digest()
-        except (OSError, UnicodeDecodeError):
+                if len(data) <= 512 * 1024:
+                    try:
+                        files[name] = data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        files[name] = hashlib.sha256(data).digest()
+                else:
+                    # Include edits beyond the prefix without retaining the whole file.
+                    digest = hashlib.sha256(data)
+                    while block := source.read(64 * 1024):
+                        digest.update(block)
+                    files[name] = digest.digest()
+        except OSError:
             continue
     return files
 

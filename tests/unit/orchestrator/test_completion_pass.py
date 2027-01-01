@@ -249,6 +249,31 @@ async def test_recheck_covers_late_worker_edits_when_diff_is_bounded(tmp_path, l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 600 * 1024])
+async def test_recheck_names_non_utf8_page_alongside_css_diff(tmp_path, padding) -> None:
+    page = tmp_path / "index.html"
+    prefix = '<meta charset="windows-1252"><title>Café</title>' + " " * padding
+    original = (prefix + "<script>list.hidden = !hasItems</script>").encode("cp1252")
+    page.write_bytes(original)
+    (tmp_path / "unchanged.html").write_bytes(original)
+
+    async def edit() -> None:
+        page.write_bytes(original.replace(b"!hasItems", b"hasItems"))
+        (tmp_path / "style.css").write_text("[hidden] { display: block; }")
+
+    factory = _Factory(["- index.html: broken list", "done", "NONE"], actions={1: edit})
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    summary = prompt.split("Changed code to inspect:\n", 1)[1].split("\nReply with", 1)[0]
+    assert "index.html" in summary
+    assert "Inspect every listed file" in summary
+    assert "+[hidden] { display: block; }" in summary
+    assert "unchanged.html" not in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+@pytest.mark.asyncio
 async def test_recheck_names_large_worker_edits_alongside_small_changes(tmp_path) -> None:
     prefix = "//" + "x" * (600 * 1024) + "\n"
     (tmp_path / "bundle.js").write_text(prefix + "list.hidden = !hasItems")
