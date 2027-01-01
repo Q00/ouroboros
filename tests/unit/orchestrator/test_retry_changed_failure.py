@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -89,6 +90,10 @@ async def test_a_changing_reason_keeps_the_whole_budget(tmp_path: Any) -> None:
         ("9 failed", "9 failed"),
         ("9 failed in 1.2s", "9 failed in 3.41s"),
         ("Ran 3 tests in 0.001s\n\nFAILED", "Ran 3 tests in 0.214s\n\nFAILED"),
+        (
+            "E  assert 1 == 2\n=== 1 failed, 12 passed, 2 warnings in 59.90s ===\n",
+            "E  assert 1 == 2\n=== 1 failed, 12 passed, 2 warnings in 61.20s (0:01:01) ===\n",
+        ),
     ],
 )
 async def test_the_same_failure_twice_stops_early(tmp_path: Any, first: str, second: str) -> None:
@@ -133,3 +138,66 @@ async def test_an_attempt_without_check_output_is_still_listed(tmp_path: Any) ->
     )
 
     assert "- Attempt 1: no check output" in prompts[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "line",
+    [
+        "AssertionError: expected 'retry in 5s', got 'retry in {}s'",
+        "build finished in {}s",
+        "3 jobs in {}s",
+        "log: 1 failed in {}s, limit 5s",
+    ],
+)
+async def test_a_time_the_program_prints_is_a_change(tmp_path: Any, line: str) -> None:
+    outputs = [line.format(seconds) for seconds in (1, 2, 3, 4)]
+    assert await _dispatches(tmp_path, [_rejected(output) for output in outputs]) == 4
+
+
+@pytest.mark.asyncio
+async def test_an_entry_with_many_lines_keeps_the_bound(tmp_path: Any) -> None:
+    outputs = ["x\n" * 499 + "yy", "second", "third", "fourth"]
+    prompts = await _prompts(tmp_path, [_rejected(output) for output in outputs])
+
+    entry = prompts[2].split("- Attempt 1: ")[1].split("\nCompare these with")[0]
+    assert len(entry) == 1_000
+    assert entry.endswith("x\n  yy")
+
+
+@pytest.mark.asyncio
+async def test_each_criterion_keeps_its_own_history(tmp_path: Any) -> None:
+    executor = ParallelACExecutor(
+        adapter=_StubAdapter(str(tmp_path)),
+        event_store=AsyncMock(),
+        console=MagicMock(),
+        enable_decomposition=False,
+        run_verify_commands=False,
+        ac_retry_attempts=2,
+    )
+    prompts: list[dict[int, str]] = []
+
+    async def fake_batch(**kwargs: Any) -> list[ACExecutionResult]:
+        prompts.append(kwargs.get("retry_prompts") or {})
+        return [
+            replace(_rejected(f"criterion {index} try {len(prompts)}"), ac_index=index)
+            for index in kwargs["batch_indices"]
+        ]
+
+    executor._execute_ac_batch = fake_batch  # type: ignore[method-assign]
+    await executor._run_batch_with_verify_and_retry(
+        seed=_seed_with_specs("first", "second"),
+        batch_executable=[0, 1],
+        session_id="s",
+        execution_id="e",
+        tools=[],
+        tool_catalog=None,
+        system_prompt="sys",
+        level_contexts=[],
+        ac_retry_attempts={0: 0, 1: 0},
+        execution_counters=None,
+    )
+
+    for index in (0, 1):
+        assert f"- Attempt 1: criterion {index} try 1" in prompts[2][index]
+        assert f"criterion {1 - index}" not in prompts[2][index]

@@ -152,8 +152,9 @@ def _earlier_attempts(
     outcome = result.verify_gate_outcome
     shown = ""
     if outcome is not None and not outcome.passed and package_repair(result) is None:
-        shown = _sanitize_fragment(outcome.output_tail, spec)[-_MAX_EARLIER_FAILURE_CHARS:].strip()
-    earlier.append(shown.replace("\n", "\n  ") or "no check output")
+        # Redacted first and cut last, so a cut never leaves part of a hidden value.
+        shown = _sanitize_fragment(outcome.output_tail, spec).strip().replace("\n", "\n  ")
+    earlier.append(shown[-_MAX_EARLIER_FAILURE_CHARS:] or "no check output")
     if not entries:
         return ""
     return (
@@ -243,8 +244,13 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
     return None
 
 
-# The run time a test runner prints differs between two otherwise equal runs.
-_RUN_TIME_RE = re.compile(r"\bin \d+(?:\.\d+)?\s?m?s\b")
+# The run time in the summary line of pytest or unittest differs between two
+# otherwise equal runs. A time anywhere else may be what the check is about.
+_RUN_TIME_RE = re.compile(
+    r"^((?:=+ )?\d+ (?:failed|passed|skipped|deselected|xfailed|xpassed|errors?|warnings?|rerun)"
+    r"(?:, \d+ [a-z]+)* in |Ran \d+ tests? in )\d+(?:\.\d+)?s(?: \(\d+:\d\d:\d\d\))?(?=(?: =+)?\s*$)",
+    re.MULTILINE,
+)
 
 
 def failure_signature(result: ACExecutionResult | BaseException) -> tuple[object, ...] | None:
@@ -267,7 +273,7 @@ def failure_signature(result: ACExecutionResult | BaseException) -> tuple[object
         outcome.reason,
         outcome.missing_artifacts,
         outcome.workspace_mutated,
-        _RUN_TIME_RE.sub("in <time>", outcome.output_tail),
+        _RUN_TIME_RE.sub(r"\1<time>", outcome.output_tail),
     )
 
 
