@@ -10640,6 +10640,7 @@ Respond with either ATOMIC or the structured JSON object only.
         is_final_attempt: bool,
         manifest: EvidenceManifest | None = None,
         spec: AcceptanceCriterionSpec | None = None,
+        earlier: list[str] | None = None,
     ) -> str:
         """Build the enriched retry prompt section for a re-dispatched AC (PR-V V3/V4)."""
         failure_class = self._failure_class_for_result(result)
@@ -10655,6 +10656,7 @@ Respond with either ATOMIC or the structured JSON object only.
             is_final_attempt=is_final_attempt,
             manifest=manifest,
             spec=spec,
+            earlier=earlier,
         )
 
     async def _run_batch_with_verify_and_retry(
@@ -10756,15 +10758,16 @@ Respond with either ATOMIC or the structured JSON object only.
             return results
 
         # V3 retry loop: re-dispatch non-stall failures up to the configured
-        # attempts. Kill criterion: stop early when the failure class repeats.
+        # attempts. Kill criterion: stop early when the same failure repeats.
         position_by_idx = {ac_idx: position for position, ac_idx in enumerate(batch_executable)}
         pending = {
             ac_idx
             for position, ac_idx in enumerate(batch_executable)
             if retry_hints.is_retryable_failure(results[position])
         }
-        last_failure_class = {
-            ac_idx: self._failure_class_for_result(results[position_by_idx[ac_idx]])
+        earlier_failures: dict[int, list[str]] = {}
+        last_failure = {
+            ac_idx: retry_hints.failure_signature(results[position_by_idx[ac_idx]])
             for ac_idx in pending
         }
 
@@ -10793,6 +10796,7 @@ Respond with either ATOMIC or the structured JSON object only.
                         is_final_attempt=is_final,
                         manifest=manifest,
                         spec=spec if isinstance(spec, AcceptanceCriterionSpec) else None,
+                        earlier=earlier_failures.setdefault(ac_idx, []),
                     )
 
             # Pending ACs advance their retry counter in lockstep, so the batch
@@ -10846,15 +10850,11 @@ Respond with either ATOMIC or the structured JSON object only.
                         retry_termination_reasons[ac_idx] = "not_retryable"
                     pending.discard(ac_idx)
                     continue
-                new_class = (
-                    self._failure_class_for_result(gated)
-                    if isinstance(gated, ACExecutionResult)
-                    else None
-                )
+                new_failure = retry_hints.failure_signature(gated)
                 if (
-                    new_class is not None
-                    and last_failure_class.get(ac_idx) is not None
-                    and new_class == last_failure_class[ac_idx]
+                    new_failure is not None
+                    and last_failure.get(ac_idx) is not None
+                    and new_failure == last_failure[ac_idx]
                 ):
                     model_support = getattr(
                         getattr(self._adapter, "capabilities", None),
@@ -10911,15 +10911,15 @@ Respond with either ATOMIC or the structured JSON object only.
                         # The next scheduled retry escalates to a stronger model.
                         # Identical weak-model failures are not evidence that the
                         # escalation itself is futile.
-                        last_failure_class[ac_idx] = new_class
+                        last_failure[ac_idx] = new_failure
                         continue
-                    # Identical failure class on every attempt: stop early
+                    # The same failure twice in a row: stop early
                     # rather than burning the last attempt.
                     log.info(
                         "parallel_executor.ac.retry_early_stop",
                         session_id=session_id,
                         ac_index=ac_idx,
-                        failure_class=new_class,
+                        failure_class=self._failure_class_for_result(gated),
                     )
                     retry_termination_reasons[ac_idx] = "repeated_failure_early_stop"
                     # The same-runtime path has given up before the retry cap, so
@@ -10962,7 +10962,7 @@ Respond with either ATOMIC or the structured JSON object only.
                             )
                     pending.discard(ac_idx)
                     continue
-                last_failure_class[ac_idx] = new_class
+                last_failure[ac_idx] = new_failure
                 if ac_retry_attempts[ac_idx] >= self._ac_retry_attempts:
                     retry_termination_reasons.setdefault(ac_idx, "budget_exhausted")
                     pending.discard(ac_idx)
@@ -11171,6 +11171,7 @@ Respond with either ATOMIC or the structured JSON object only.
             for ac_idx, state in self._parallel_route_resumes.items()
             if ac_idx in pending
         }
+        earlier_failures: dict[int, list[str]] = {}
 
         while pending:
             await self._raise_if_parallel_cancellation_requested(
@@ -11570,6 +11571,7 @@ Respond with either ATOMIC or the structured JSON object only.
                         is_final_attempt=not decision.remaining_route_ids,
                         manifest=manifest,
                         spec=spec if isinstance(spec, AcceptanceCriterionSpec) else None,
+                        earlier=earlier_failures.setdefault(ac_idx, []),
                     )
                     continue
 
@@ -11637,7 +11639,8 @@ Respond with either ATOMIC or the structured JSON object only.
             session_id=session_id,
             execution_id=execution_id,
         )
-        last_failure_class = self._failure_class_for_result(current)
+        earlier_failures: dict[int, list[str]] = {}
+        last_failure = retry_hints.failure_signature(current)
         termination_reason = "not_retryable"
 
         while (
@@ -11671,6 +11674,7 @@ Respond with either ATOMIC or the structured JSON object only.
                         is_final_attempt=is_final,
                         manifest=manifest,
                         spec=spec if isinstance(spec, AcceptanceCriterionSpec) else None,
+                        earlier=earlier_failures.setdefault(ac_idx, []),
                     )
                 },
                 same_runtime_budget_exhausted=is_final,
@@ -11698,12 +11702,8 @@ Respond with either ATOMIC or the structured JSON object only.
                 termination_reason = "not_retryable"
                 break
 
-            new_failure_class = self._failure_class_for_result(current)
-            if (
-                new_failure_class is not None
-                and last_failure_class is not None
-                and new_failure_class == last_failure_class
-            ):
+            new_failure = retry_hints.failure_signature(current)
+            if new_failure is not None and last_failure is not None and new_failure == last_failure:
                 model_support = getattr(
                     getattr(self._adapter, "capabilities", None),
                     "model_override_support",
@@ -11767,7 +11767,7 @@ Respond with either ATOMIC or the structured JSON object only.
                                 execution_id=execution_id,
                             )
                     break
-            last_failure_class = new_failure_class
+            last_failure = new_failure
             termination_reason = "budget_exhausted"
 
         await self._emit_recovery_exhausted(

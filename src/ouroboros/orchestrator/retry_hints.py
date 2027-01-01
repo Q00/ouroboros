@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import re
 from typing import TYPE_CHECKING, Any
 
 from ouroboros.core.seed import AcceptanceCriterionSpec
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 _MAX_HINT_CHARS = 4_000
 _MAX_TRACE_FACTS = 12
+_MAX_EARLIER_FAILURE_CHARS = 1_000
 log = get_logger(__name__)
 
 
@@ -137,6 +139,30 @@ def build_assertion_safe_retry_hint(
     return redact_and_truncate_text("\n\n".join(sections), max_chars=_MAX_HINT_CHARS)
 
 
+def _earlier_attempts(
+    earlier: list[str], result: ACExecutionResult, spec: AcceptanceCriterionSpec | None
+) -> str:
+    """Render the failures before the latest one, then add the latest to ``earlier``.
+
+    An entry is the end of the check output as the hint for its own attempt showed
+    it, redacted the same way, so the list exposes nothing new to a worker.
+    """
+
+    entries = "\n".join(f"- Attempt {number}: {text}" for number, text in enumerate(earlier, 1))
+    outcome = result.verify_gate_outcome
+    shown = ""
+    if outcome is not None and not outcome.passed and package_repair(result) is None:
+        shown = _sanitize_fragment(outcome.output_tail, spec)[-_MAX_EARLIER_FAILURE_CHARS:].strip()
+    earlier.append(shown.replace("\n", "\n  ") or "no check output")
+    if not entries:
+        return ""
+    return (
+        f"### Earlier attempts\n{entries}\n"
+        "Compare these with the latest failure below. Keep what already works, and do "
+        "not repeat a fix this log shows failing."
+    )
+
+
 def build_ac_retry_prompt(
     *,
     failure_class: str | None,
@@ -146,14 +172,21 @@ def build_ac_retry_prompt(
     is_final_attempt: bool,
     manifest: EvidenceManifest | None = None,
     spec: AcceptanceCriterionSpec | None = None,
+    earlier: list[str] | None = None,
 ) -> str:
-    """Build assertion-safe retry coaching for one re-dispatched AC."""
+    """Build assertion-safe retry coaching for one re-dispatched AC.
+
+    ``earlier`` holds what the previous attempts of this criterion failed on. The
+    caller keeps one list per criterion; each call adds the latest failure to it.
+    """
 
     # Keep the call signature, but let AtomicPromptBuilder supply the outcome.
     # The Seed's raw criterion can be hidden, or just one of a shared attempt's
     # criteria. Repeating it as the retry objective would change the assignment.
     del ac_content
     parts: list[str] = []
+    if earlier is not None and (log_section := _earlier_attempts(earlier, result, spec)):
+        parts.append(log_section)
     if failure_class:
         parts.append(f"### Prior failure classification\n{failure_class}")
     if repair := package_repair(result):
@@ -208,6 +241,34 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
     if result.error == _STALL_SENTINEL:
         return FailureClass.STALL.value
     return None
+
+
+# The run time a test runner prints differs between two otherwise equal runs.
+_RUN_TIME_RE = re.compile(r"\bin \d+(?:\.\d+)?\s?m?s\b")
+
+
+def failure_signature(result: ACExecutionResult | BaseException) -> tuple[object, ...] | None:
+    """Return what two attempts must share to count as the same failure.
+
+    Every rejection by the verify gate has one class, so the class alone cannot
+    tell ten failing tests from one. What the gate observed has to match as well.
+    """
+
+    if not isinstance(result, ACExecutionResult):
+        return None
+    failure_class = failure_class_for_result(result)
+    if failure_class is None:
+        return None
+    outcome = result.verify_gate_outcome
+    if outcome is None or outcome.passed:
+        return (failure_class,)
+    return (
+        failure_class,
+        outcome.reason,
+        outcome.missing_artifacts,
+        outcome.workspace_mutated,
+        _RUN_TIME_RE.sub("in <time>", outcome.output_tail),
+    )
 
 
 def _has_terminal_hermes_configuration_error(result: ACExecutionResult) -> bool:

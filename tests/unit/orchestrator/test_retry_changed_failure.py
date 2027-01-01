@@ -1,0 +1,135 @@
+"""The retry loop keeps its budget while a failure changes and stops when it repeats."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from ouroboros.core.seed import AcceptanceCriterionSpec
+from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
+from ouroboros.orchestrator.parallel_executor_models import ACExecutionOutcome, ACExecutionResult
+from ouroboros.orchestrator.verifier import VerifierVerdict
+from ouroboros.orchestrator.verify_gate_outcome import _VerifyGateOutcome
+from tests.unit.orchestrator.test_parallel_executor_verify_by_default import (
+    _seed_with_specs,
+    _StubAdapter,
+)
+
+
+def _rejected(output: str, reason: str = "verify_command exited 1") -> ACExecutionResult:
+    """A result as the verify gate returns it: one failure class for every rejection."""
+    return ACExecutionResult(
+        ac_index=0,
+        ac_content="ac",
+        success=False,
+        error=reason,
+        outcome=ACExecutionOutcome.FAILED,
+        atomic_verifier_verdict=VerifierVerdict(
+            passed=False, reasons=(reason,), failure_class="EVIDENCE_MISSING"
+        ),
+        verify_gate_outcome=_VerifyGateOutcome(passed=False, reason=reason, output_tail=output),
+    )
+
+
+async def _prompts(
+    tmp_path: Any, results: list[ACExecutionResult], criterion: Any = "ac"
+) -> list[str]:
+    executor = ParallelACExecutor(
+        adapter=_StubAdapter(str(tmp_path)),
+        event_store=AsyncMock(),
+        console=MagicMock(),
+        enable_decomposition=False,
+        run_verify_commands=False,
+        ac_retry_attempts=3,
+    )
+    prompts: list[str] = []
+
+    async def fake_batch(**kwargs: Any) -> list[ACExecutionResult]:
+        prompts.append((kwargs.get("retry_prompts") or {}).get(0, ""))
+        return [results[len(prompts) - 1]]
+
+    executor._execute_ac_batch = fake_batch  # type: ignore[method-assign]
+    await executor._run_batch_with_verify_and_retry(
+        seed=_seed_with_specs(criterion),
+        batch_executable=[0],
+        session_id="s",
+        execution_id="e",
+        tools=[],
+        tool_catalog=None,
+        system_prompt="sys",
+        level_contexts=[],
+        ac_retry_attempts={0: 0},
+        execution_counters=None,
+    )
+    return prompts
+
+
+async def _dispatches(tmp_path: Any, results: list[ACExecutionResult]) -> int:
+    return len(await _prompts(tmp_path, results))
+
+
+@pytest.mark.asyncio
+async def test_a_changing_failure_keeps_the_whole_budget(tmp_path: Any) -> None:
+    outputs = ["10 failed", "4 failed", "1 failed", "2 failed"]
+    assert await _dispatches(tmp_path, [_rejected(output) for output in outputs]) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_changing_reason_keeps_the_whole_budget(tmp_path: Any) -> None:
+    reasons = ["exited 2", "exited 1", "output_assertion not found", "exited 1"]
+    assert await _dispatches(tmp_path, [_rejected("", reason) for reason in reasons]) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("9 failed", "9 failed"),
+        ("9 failed in 1.2s", "9 failed in 3.41s"),
+        ("Ran 3 tests in 0.001s\n\nFAILED", "Ran 3 tests in 0.214s\n\nFAILED"),
+    ],
+)
+async def test_the_same_failure_twice_stops_early(tmp_path: Any, first: str, second: str) -> None:
+    assert await _dispatches(tmp_path, [_rejected(first), _rejected(second)]) == 2
+
+
+@pytest.mark.asyncio
+async def test_progress_then_the_same_failure_stops_early(tmp_path: Any) -> None:
+    outputs = ["9 failed", "2 failed", "2 failed"]
+    assert await _dispatches(tmp_path, [_rejected(output) for output in outputs]) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_retry_sees_every_earlier_failure_once(tmp_path: Any) -> None:
+    outputs = ["expected 45s", "expected 1m 05s", "expected -5s", "expected 0s"]
+    prompts = await _prompts(tmp_path, [_rejected(output) for output in outputs])
+
+    assert "### Earlier attempts" not in prompts[0] + prompts[1]
+    assert "- Attempt 1: expected 45s" in prompts[2] and "Attempt 2" not in prompts[2]
+    assert "- Attempt 1: expected 45s" in prompts[3]
+    assert "- Attempt 2: expected 1m 05s" in prompts[3] and "Attempt 3" not in prompts[3]
+    assert prompts[3].count("expected -5s") == 1
+
+
+@pytest.mark.asyncio
+async def test_earlier_failures_are_redacted_and_bounded(tmp_path: Any) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="run-hidden-check --strict", output_assertion="SECRET_42"
+    )
+    outputs = ["want SECRET_42 now", "run-hidden-check --strict failed", "x " * 5_000, "last"]
+    prompts = await _prompts(tmp_path, [_rejected(output) for output in outputs], spec)
+
+    assert "SECRET_42" not in "".join(prompts)
+    assert "run-hidden-check" not in "".join(prompts)
+    assert len(prompts[3].split("Compare these with")[0]) < 3_200
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_without_check_output_is_still_listed(tmp_path: Any) -> None:
+    prompts = await _prompts(
+        tmp_path, [_rejected(""), _rejected("1 failed"), _rejected(""), _rejected("2")]
+    )
+
+    assert "- Attempt 1: no check output" in prompts[2]
