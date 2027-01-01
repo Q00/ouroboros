@@ -62,7 +62,7 @@ _ESCAPED_BYTE_RUN_RE = re.compile(r"(?:\\[xX][0-9a-fA-F]{2})+")
 _ESCAPED_OCTAL_RUN_RE = re.compile(r"(?:\\[0-7]{1,3})+")
 _PERCENT_BYTE_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _LINE_PREFIX_RE = re.compile(r"(?m)^[ \t]*(?:[EIWF][ \t]+|[+>~-][ \t]?)")
-_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWFeiwf][^\S\n]+|[+>~-][^\S\n]?))+")
+_LINE_PREFIX_RUN_RE = re.compile(r"(?m)^(?:[^\S\n]*(?:[EIWFeiwf](?:[^\S\n]+|$)|[+>~-][^\S\n]?))+")
 # Everything ``str.splitlines`` ends a line at.
 _LINE_BREAK_RE = re.compile("\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _STYLE = r"(?:\x1b\[[0-9;:]*m)"
@@ -80,7 +80,7 @@ _LINE_BREAK = r"(?:\r\n?|[\n\v\f\x1c-\x1e\x85\u2028\u2029])"
 _CUT_RE = re.compile(
     rf"{_CUT_ENCODING}(?:(?:{_STYLE}|[\ue010-\ue033])*(?P<break>{_LINE_BREAK})(?:{_STYLE}|\s)*|{_STYLE}+)"
 )
-_CUT_PREFIX_RE = re.compile(rf"(?:[EIWFeiwf](?={_STYLE}*[ \t])|[+>~-])(?:{_STYLE}|\s)*")
+_CUT_PREFIX_RE = re.compile(rf"(?:[EIWFeiwf](?={_STYLE}*(?:\s|$))|[+>~-])(?:{_STYLE}|\s)*")
 _CUT_AGAIN_RE = re.compile(rf"{_CUT_ENCODING}(?:{_STYLE}|{_LINE_BREAK})")
 _WHOLE_ENCODING_RE = re.compile(
     # ``\u`` in capitals is ``\U`` with four digits, which no text can be decoded with.
@@ -143,6 +143,12 @@ _ENCODED_CHAR_RE = re.compile(
 )
 # What every encoded character opens with, after the possible first letter of a prefix.
 _ENCODED_START_RE = re.compile(rf"(?:[EIWFeiwf]{_STYLE}*)?[%&\\]")
+# A hexadecimal digit, or what opens or ends an encoded character, encoded itself.
+_ENCODED_DIGIT = (
+    r"(?:(?:%|\\x|\\u00|\\U000000|&\#x0*)(?:3[0-9b]|[46][1-6]|2[56]|5c)"
+    r"|&\#0*(?:4[89]|5[0-79]|6[5-9]|70|9[7-9]|10[0-2]|3[78]|92)(?!\d)"
+    r"|\\(?:0?6[0-7]|0?7[013]|1[04][1-6]|0?4[56]|134))"
+)
 _MALFORMED_ENCODING_RE = re.compile(
     r"(?ix)(?:"
     r"\\x(?![0-9a-f]{2})"
@@ -151,6 +157,8 @@ _MALFORMED_ENCODING_RE = re.compile(
     r"|%(?=[0-9a-z]{2})(?=[0-9a-z]?\d)(?![0-9a-f]{2})"
     r"|&\#x(?![0-9a-f]+;?)"
     r"|&\#(?!x?[0-9a-f]+;?)"
+    # Part of one character is encoded again: the rest would be decoded without it.
+    rf"|(?:&\#(?:\d+|x[0-9a-f]+)|%[0-9a-f]|\\[0-7]{{1,2}}(?!\\)){_ENCODED_DIGIT}"
     # A letter or, in another letter case, a mark: it cannot be told which.
     r"|&edot;"
     r")"
@@ -209,7 +217,8 @@ def _decode_html_entities(text: str) -> str | None:
     decoded_text = text
     for _ in range(_MAX_HTML_ENTITY_DECODE_PASSES):
         numeric_decoded = _NUMERIC_ENTITY_RE.sub(decode_numeric, decoded_text)
-        if invalid:
+        # What was just decoded can open a character whose rest is still encoded.
+        if invalid or _MALFORMED_ENCODING_RE.search(numeric_decoded):
             return None
         decoded = html.unescape(_NAMED_ENTITY_RE.sub(_decode_named_entity, numeric_decoded))
         if decoded == decoded_text:

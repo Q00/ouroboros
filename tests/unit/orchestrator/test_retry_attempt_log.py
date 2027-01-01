@@ -171,6 +171,13 @@ def test_run_noise_does_not_hide_a_repeated_failure(first: str, second: str) -> 
             "expected /tmp/pytest-of-user/pytest-3/a0/f\nactual /tmp/pytest-of-user/pytest-3/a0/f",
             "expected /tmp/pytest-of-user/pytest-3/a0/f\nactual /tmp/pytest-of-user/pytest-4/a0/f",
         ),
+        # A time that is gone is not one that changed.
+        ("1 failed in 0.31s", "1 failed"),
+        ("== 1 failed in 0.31s ==", "== 1 failed =="),
+        ("FAIL\nFAIL\texample.com/x\t0.312s", "FAIL\nFAIL\texample.com/x"),
+        ("--- FAIL: TestX (0.01s)", "--- FAIL: TestX"),
+        ("Snapshots:   0 total\nTime:        1.2 s", "Snapshots:   0 total\n"),
+        ("not ok 1 - a\n  ---\n  duration_ms: 1.23", "not ok 1 - a\n  ---\n  duration_ms:"),
         # Whole outputs of 2,000 characters: the time grew by one, the count lost one.
         (
             "12 mismatches\n" + "x" * 1965 + "\n1 failed in 9.90s\n\n\n",
@@ -577,6 +584,9 @@ def test_letters_of_several_bytes_and_nested_quotes_leak_nothing(change: Any, la
         ("expected & E result SECRET_42", "expected &\nE result%2\nE   0SECRET_42"),
         ("Expected: SECRET_42", "Expected:%2\nE%200SECRET_42"),
         ("Expected: SECRET_42", "Expected:%2\n&gt; %45\\x200SECRET_42"),
+        ("expected SECRET_42", "expected%2\nE\n   0SECRET_42"),
+        ("expected SECRET_42", "expe\nE\n   cted SECRET_42"),
+        ("expected SECRET_42", "expected&#3%32;SECRET_42"),
         ("expect SECRET_42", "expect&\n%2545%2520#32;SECRET_42"),
         ("expect SECRET_42", "expect%2\nE%2525200SECRET_42"),
         ("a E & b SECRET_42", "a%2\nE   0E &\n> b%2\n- - 0SECRET_42"),

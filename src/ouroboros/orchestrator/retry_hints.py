@@ -289,39 +289,45 @@ _RUN_NOISE: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], 
     # Runner summaries: "1 failed in 0.31s (0:01:02)", "Ran 3 tests in 0.004s".
     (
         re.compile(rf"(?m)^({_PYTEST_COUNTS}|Ran \d+ tests?) in \d+(?:\.\d+)?s{_PYTEST_CLOCK}$"),
-        r"\1",
+        r"\1 in <time>",
     ),
     # The same between signs that fill the line, so that a longer time takes some away.
     (
         re.compile(rf"(?m)^=+ ({_PYTEST_COUNTS}) in \d+(?:\.\d+)?s{_PYTEST_CLOCK} =+$"),
-        r"= \1 =",
+        r"= \1 in <time> =",
     ),
     # Go: "--- FAIL: TestX (0.01s)", and "FAIL example.com/x 0.312s" set with tabs.
-    (re.compile(r"(?m)^((?:(?:FAIL|exit status \d+)\nFAIL|ok  )\t\S+)\t\d+\.\d{3}s$"), r"\1"),
+    (
+        re.compile(r"(?m)^((?:(?:FAIL|exit status \d+)\nFAIL|ok  )\t\S+)\t\d+\.\d{3}s$"),
+        r"\1\t<time>",
+    ),
     (
         re.compile(
             r"(?m)^( *--- (?:FAIL|PASS|SKIP): (?:Test|Example|Fuzz|Benchmark)\S*) \(\d+\.\d{2}s\)$"
         ),
-        r"\1",
+        r"\1 (<time>)",
     ),
     # Jest, Vitest and Node, only next to the lines the runner prints around them:
     # a program can report a measurement of its own under the same name.
     (
         re.compile(
-            r"(?m)^(Snapshots: +(?:\d+ [a-z]+, )*\d+ total\n)Time: {2,}\d+(?:\.\d+)? m?s(?:, estimated \d+(?:\.\d+)? m?s)?$"
+            r"(?m)^(Snapshots: +(?:\d+ [a-z]+, )*\d+ total\nTime: {2,})\d+(?:\.\d+)? m?s(?:(, estimated) \d+(?:\.\d+)? m?s)?$"
         ),
-        r"\1",
+        r"\1<time>\2",
     ),
     (
         re.compile(
-            r"(?m)^ +Start at  \d{2}:\d{2}:\d{2}\n +Duration  \d+(?:\.\d+)?m?s (?=\(transform \d+(?:\.\d+)?m?s"
+            r"(?m)^( +Start at  )\d{2}:\d{2}:\d{2}(\n +Duration  )\d+(?:\.\d+)?m?s (?=\(transform \d+(?:\.\d+)?m?s"
             r"(?:, (?:setup|collect|import|tests|environment|prepare|typecheck) \d+(?:\.\d+)?m?s)+\)$)(.*)"
         ),
         # Which phases ran is part of the result.
-        lambda summary: re.sub(r" \d+(?:\.\d+)?m?s", "", summary[1]),
+        lambda summary: (
+            f"{summary[1]}<time>{summary[2]}<time> "
+            + re.sub(r" \d+(?:\.\d+)?m?s", " <time>", summary[3])
+        ),
     ),
-    (re.compile(r"(?m)^( *(?:not )?ok \d+.*\n +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1"),
-    (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1"),
+    (re.compile(r"(?m)^( *(?:not )?ok \d+.*\n +---\n +duration_ms:) \d+(?:\.\d+)?$"), r"\1 <time>"),
+    (re.compile(r"(?m)^([#ℹ] todo \d+\n[#ℹ] duration_ms) \d+(?:\.\d+)?$"), r"\1 <time>"),
 )
 _MAX_LOG_ENTRY_CHARS = 600
 
