@@ -520,3 +520,74 @@ if {stall!r}:
         assert result.data["error_type"] == "TimeoutError"
     else:
         assert result.content == "answer" and result.data["returncode"] == 0
+
+
+@pytest.mark.parametrize("close_output", [False, True])
+async def test_vibe_buffered_delivery_deadline(tmp_path, monkeypatch, close_output):
+    exe = tmp_path / "vibe"
+    exe.write_text(f"""#!{sys.executable}
+import os, sys, time
+if sys.argv[1:] == ["--version"]:
+    print("vibe fixture")
+    sys.exit(0)
+print({json.dumps(EFFECT)!r}, flush=True)
+if {close_output}:
+    print("early diagnostic", file=sys.stderr, flush=True)
+    os.close(1)
+time.sleep(2)
+sys.stdin.read()
+print({json.dumps(ANSWER)!r})
+""")
+    exe.chmod(0o700)
+    launch = asyncio.create_subprocess_exec
+
+    async def capture(*args, **kwargs):
+        child = await launch(*args, **kwargs)
+        child.stdin.transport.set_write_buffer_limits(high=2097152)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    runtime = VibeCliRuntime(cli_path=exe, cwd=tmp_path, startup_output_timeout_seconds=0.6)
+    result = [m async for m in runtime.execute_task("x" * 1048576)][-1]
+    assert result.is_error and result.data["error_type"] == "TimeoutError"
+    assert "startup deadline expired during prompt delivery" in result.content
+    if close_output:
+        assert "early diagnostic" in result.content
+
+
+async def test_vibe_unconfirmed_resume_timeout(worker, worker_cli, tmp_path, monkeypatch):
+    prior = [m async for m in worker([ANSWER], 0)][-1].resume_handle
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path, stdout_idle_timeout_seconds=0.25)
+
+    async def unconfirmed(process):
+        process.terminate()
+        await process.wait()
+        return False
+
+    monkeypatch.setattr(runtime, "_terminate_process", unconfirmed)
+    result = [m async for m in runtime.execute_task("stall 3", resume_handle=prior)][-1]
+    assert result.is_error and not result.data["termination_confirmed"]
+    live = await result.resume_handle.observe()
+    assert live["lifecycle_state"] == "termination_unconfirmed"
+    assert live["returncode"] == 3
+    restored = RuntimeHandle.from_dict(result.resume_handle.to_session_state_dict())
+    assert restored.runtime_event_type == "run.failed"
+    assert prior.runtime_event_type == "run.completed"
+
+
+@pytest.mark.parametrize("code", [0, 3])
+async def test_vibe_stderr_inherited_after_exit(worker, monkeypatch, code):
+    launch = asyncio.create_subprocess_exec
+    held = asyncio.StreamReader()
+    held.feed_data(b"worker diagnostic\n")
+
+    async def capture(*args, **kwargs):
+        child = await launch(*args, **kwargs)
+        child.stderr = held
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    async with asyncio.timeout(3):
+        result = [m async for m in worker([] if code else [ANSWER], code)][-1]
+    assert result.is_error == bool(code)
+    assert result.content == ("worker diagnostic" if code else "answer")

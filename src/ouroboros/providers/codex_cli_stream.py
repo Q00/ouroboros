@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 import contextlib
 import json
@@ -195,15 +196,21 @@ async def _write_vibe_prompt(
 ) -> None:
     try:
         async with asyncio.timeout(budget):
-            stream.write(prompt.encode("utf-8"))
-            await stream.drain()
+            try:
+                stream.write(prompt.encode("utf-8"))
+                await stream.drain()
+            finally:
+                stream.close()
+            # drain() may return below the high-water mark with bytes still
+            # queued. Closing flushes them. Keep the protocol's close future
+            # alive for subprocess cleanup if this deadline fires first.
+            if isinstance(stream, asyncio.StreamWriter):
+                await asyncio.shield(stream.wait_closed())
     except (BrokenPipeError, ConnectionResetError):
         # An answer may already be waiting on stdout.
         pass
     except TimeoutError as exc:
         raise TimeoutError("Vibe startup deadline expired during prompt delivery") from exc
-    finally:
-        stream.close()
 
 
 async def duplex_lines(
@@ -229,16 +236,42 @@ async def duplex_lines(
         yield line
 
 
+async def finish_runtime_stderr(
+    task: asyncio.Task[list[str]], captured: deque[str], vibe: bool, idle: float | None
+) -> list[str]:
+    """Bound the final drain when a Vibe descendant inherits stderr."""
+    if vibe and not task.done():
+        await asyncio.wait({task}, timeout=min(idle or 0.1, 0.1))
+        if not task.done():
+            task.cancel()
+            return list(captured)
+    return await task
+
+
 async def finish_vibe_output(
     process: Any, delivery: asyncio.Task[None] | None, idle: float | None
 ) -> int:
     """EOF alone does not establish a successful worker exit."""
+    window = asyncio.timeout(idle)
     try:
-        async with asyncio.timeout(idle):
+        async with window:
             if delivery is not None:
                 await delivery
-            return await process.wait()
+            # asyncio can hold wait() until inherited pipes close even after
+            # the child watcher has recorded the worker's exit.
+            waiter = asyncio.create_task(process.wait())
+            try:
+                while not waiter.done():
+                    await asyncio.wait({waiter}, timeout=0.05)
+                    if not waiter.done() and isinstance(process.returncode, int):
+                        return process.returncode
+                return await waiter
+            finally:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
     except TimeoutError as exc:
+        if not window.expired():
+            raise
         raise TimeoutError("Vibe exceeded its idle window after stdout closed") from exc
 
 

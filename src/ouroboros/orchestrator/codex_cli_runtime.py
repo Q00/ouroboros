@@ -82,6 +82,7 @@ from ouroboros.orchestrator.tooling_guidance import render_tooling_guidance
 from ouroboros.providers.base import CompletionConfig
 from ouroboros.providers.codex_cli_stream import (
     duplex_lines,
+    finish_runtime_stderr,
     finish_vibe_output,
     iter_runtime_stream_lines,
     parse_json_event,
@@ -2172,15 +2173,11 @@ class CodexCliRuntime:
         stream: asyncio.StreamReader | None,
         *,
         max_lines: int | None = None,
+        lines: deque[str] | None = None,
     ) -> list[str]:
-        """Drain a subprocess stream without blocking the main event loop."""
-        if stream is None:
-            return []
-
-        if max_lines is not None and max_lines > 0:
-            lines: deque[str] = deque(maxlen=max_lines)
-        else:
-            lines = deque()
+        """Keep the latest stderr lines available even before EOF."""
+        if lines is None:
+            lines = deque(maxlen=max_lines if max_lines and max_lines > 0 else None)
         async for line in self._iter_stream_lines(stream):
             if line:
                 lines.append(line)
@@ -3704,7 +3701,6 @@ class CodexCliRuntime:
             has_resume_handle=current_handle is not None,
         )
 
-        stderr_lines: list[str] = []
         last_content = ""
         saw_runtime_event = False
         yielded_final = False  # Track if a final (type="result") message was already emitted
@@ -3713,7 +3709,6 @@ class CodexCliRuntime:
         process_terminated = False
         process_group_id: int | None = None
         control_state: dict[str, Any] | None = None
-        stderr_task: asyncio.Task[list[str]] | None = None
 
         try:
             process = await asyncio.create_subprocess_exec(
@@ -3764,11 +3759,13 @@ class CodexCliRuntime:
         current_handle = self._bind_runtime_handle_controls(
             current_handle, process=process, control_state=control_state
         )
-        stderr_task = asyncio.create_task(
-            self._collect_stream_lines(process.stderr, max_lines=self._max_stderr_lines)
-        )
-
         vibe = self._runtime_backend == "vibe"
+        captured: deque[str] = deque(maxlen=self._max_stderr_lines)
+        stderr_task = asyncio.create_task(
+            self._collect_stream_lines(process.stderr, lines=captured)
+            if vibe
+            else self._collect_stream_lines(process.stderr, max_lines=self._max_stderr_lines)
+        )
         delivery = None
         codex_answer = ""
         try:
@@ -3908,14 +3905,18 @@ class CodexCliRuntime:
                 stopped = await self._terminate_bound_runtime_handle(process, control_state)
                 # An explicit stop can already have confirmed cleanup.
                 termination_confirmed = control_state["terminated"] if vibe else stopped
+                if vibe and not termination_confirmed:
+                    control_state["failed"] = True
+                    control_state["returncode"] = getattr(process, "returncode", None)
                 current_handle = self._bind_runtime_handle_controls(
                     current_handle, process=process, control_state=control_state
                 )
             process_finished = getattr(process, "returncode", None) is not None
             process_terminated = True
-            if stderr_task is not None:
-                stderr_lines = await stderr_task
+            stderr_lines = await finish_runtime_stderr(stderr_task, captured, vibe, idle)
             final_message = "\n".join(stderr_lines).strip()
+            if vibe and final_message:
+                final_message = f"{e}\n{final_message}"
             if not final_message:
                 cleanup = (
                     "was terminated" if termination_confirmed else "termination was not confirmed"
@@ -3972,7 +3973,7 @@ class CodexCliRuntime:
                 current_handle = self._bind_runtime_handle_controls(
                     current_handle, process=process, control_state=control_state
                 )
-            stderr_lines = await stderr_task
+            stderr_lines = await finish_runtime_stderr(stderr_task, captured, vibe, idle)
 
             if yielded_final:
                 return
@@ -4082,7 +4083,7 @@ class CodexCliRuntime:
                 elif process_finished:
                     await self._cleanup_completed_process_group(process, process_group_id)
                 await self._close_process_stdin(process)
-            if stderr_task is not None and not stderr_task.done():
+            if not stderr_task.done():
                 stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_task
