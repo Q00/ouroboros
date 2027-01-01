@@ -318,6 +318,10 @@ def _source_snapshot(root: Path) -> dict[str, str | bytes]:
             with path.open("rb") as source:
                 data = source.read(512 * 1024 + 1)
                 if len(data) <= 512 * 1024:
+                    # CLI runtimes cannot pass embedded NULs in prompt arguments.
+                    if b"\x00" in data:
+                        files[name] = hashlib.sha256(data).digest()
+                        continue
                     try:
                         files[name] = data.decode("utf-8")
                     except UnicodeDecodeError:
@@ -357,15 +361,15 @@ def _changed_source_summary(before: Mapping[str, str | bytes], root: Path) -> st
         if isinstance(old, bytes) or isinstance(new, bytes):
             omitted = True
             continue
-        old_lines, new_lines = old.splitlines(), new.splitlines()
-        if old_lines == new_lines:
+        if old.splitlines() == new.splitlines():
             # Empty files and separator-only edits have no visible diff.
             # Keep the full-review fallback when there is no other change.
             omitted = omitted or len(names) > 1
             continue
         for line in difflib.unified_diff(
-            old_lines,
-            new_lines,
+            # Preserve form feeds inside JS comments even alongside other edits.
+            old.split("\n"),
+            new.split("\n"),
             fromfile=f"a/{name}",
             tofile=f"b/{name}",
             lineterm="",

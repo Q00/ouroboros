@@ -274,6 +274,52 @@ async def test_recheck_names_non_utf8_page_alongside_css_diff(tmp_path, padding)
 
 
 @pytest.mark.asyncio
+async def test_recheck_includes_script_separator_edit_beside_inline_style_edit(tmp_path) -> None:
+    page = tmp_path / "index.html"
+    original = (
+        "<style>body { color: blue; }</style>\n"
+        + "<div></div>\n" * 8
+        + "<script>// diagnostic\flist.hidden = hasItems;</script>"
+    )
+    page.write_text(original)
+
+    async def edit() -> None:
+        page.write_text(original.replace("blue", "green").replace("\f", "\n"))
+
+    factory = _Factory(["- app: broken list", "done", "NONE"], actions={1: edit})
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    assert "+<style>body { color: green; }</style>" in prompt
+    assert "+list.hidden = hasItems;" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True])
+async def test_recheck_keeps_wasm_name_without_nul_bytes_alongside_css(tmp_path, delete) -> None:
+    module = tmp_path / "app.wasm"
+    wasm = b"\x00asm\x01\x00\x00\x00"
+    if delete:
+        module.write_bytes(wasm)
+
+    async def edit() -> None:
+        if delete:
+            module.unlink()
+        else:
+            module.write_bytes(wasm)
+        (tmp_path / "style.css").write_text("body {}")
+
+    factory = _Factory(["- app: broken list", "done", "NONE"], actions={1: edit})
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    assert "\x00" not in prompt
+    assert "app.wasm" in prompt
+    assert "Inspect every listed file" in prompt
+    assert "+body {}" in prompt
+
+
+@pytest.mark.asyncio
 async def test_recheck_names_large_worker_edits_alongside_small_changes(tmp_path) -> None:
     prefix = "//" + "x" * (600 * 1024) + "\n"
     (tmp_path / "bundle.js").write_text(prefix + "list.hidden = !hasItems")
