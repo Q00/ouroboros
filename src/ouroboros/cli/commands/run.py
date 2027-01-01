@@ -399,6 +399,17 @@ def _resolve_cli_project_dir(
         # the containment check above still surfaces escapes. Honor the
         # detected root directly.
         return project_root
+    if reject_unavailable_target and seed_file.parent in stable_base.parents:
+        # Desktop retries change cwd. Keep an ordinary Seed's directory hint
+        # anchored to the file after checking containment in the open workspace.
+        # File references resolve to the base itself and do not select a folder.
+        anchored = resolve_seed_project_path(seed, stable_base=seed_file.parent)
+        if (
+            anchored.path is not None
+            and anchored.path != seed_file.parent
+            and stable_base.is_relative_to(anchored.path)
+        ):
+            return anchored.path
     if resolution.path is not None:
         return _directory_for_runtime(resolution.path)
     return stable_base
@@ -1285,6 +1296,19 @@ def vibe_desktop(
             path = Path(raw_target).expanduser()
             if not path.is_absolute() and (target / path).resolve() != target:
                 relative_field = "brownfield_context.target_dir"
+        elif seed_file.parent != workspace and target.is_relative_to(workspace):
+            # A loose Seed kept elsewhere may have no stable directory anchor.
+            # Check the proposed retry before telling the user to move.
+            retry = _resolve_cli_project_dir(
+                seed, seed_file, seed_data=raw, fallback_dir=target, reject_unavailable_target=True
+            )
+            if retry != target:
+                raise typer.BadParameter(
+                    f"Changing folders would change the Seed project ({target}). "
+                    "In a local Seed copy, set brownfield_context.target_dir to the intended "
+                    "project's absolute path. Open that project in Vibe Desktop and retry "
+                    "from its root with the copy."
+                )
         if relative_field:
             raise typer.BadParameter(
                 f"Relative {relative_field} uses the terminal's current directory, "

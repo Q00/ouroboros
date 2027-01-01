@@ -103,6 +103,39 @@ def directory_seed(seed_data):
     return seed_data
 
 
+def test_desktop_retry_keeps_primary_directory(directory_seed, monkeypatch):
+    seed = Path.cwd() / "seed.yaml"
+    target = Path.cwd() / "src"
+    nested = target / "src"
+    nested.mkdir()
+    first = _handoff(directory_seed, seed)
+    assert first.exit_code == 2
+    assert "Open the Seed project" in first.output
+
+    monkeypatch.chdir(target)
+    retry = CliRunner().invoke(app, ["run", "vibe-desktop", str(seed)])
+    assert retry.exit_code == 0, retry.output
+    assert json.loads(retry.stdout.split("\n", 1)[1])["workspace"] == str(target)
+
+    monkeypatch.chdir(nested)
+    wrong = CliRunner().invoke(app, ["run", "vibe-desktop", str(seed)])
+    assert wrong.exit_code == 2
+    assert "Execute this Ouroboros Seed" not in wrong.stdout
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_desktop_unrelated_seed_folder_does_not_select_workspace(directory_seed, nested):
+    if nested:
+        (Path.cwd() / "src/src").mkdir()
+    archive = Path.cwd().parent / "archive"
+    (archive / "src").mkdir(parents=True)
+    result = _handoff(directory_seed, archive / "seed.yaml")
+    assert result.exit_code == 2
+    visible = "".join(Text.from_ansi(result.output).plain.replace("│", "").split())
+    assert f"({Path.cwd() / 'src'})" in visible
+    assert ("absolutepath" in visible) == nested
+
+
 @pytest.mark.parametrize("root", ["global", "target"])
 def test_desktop_keeps_project_root_over_directory_reference(directory_seed, root):
     path = Path("seed.yaml")
