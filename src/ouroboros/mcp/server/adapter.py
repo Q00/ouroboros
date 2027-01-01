@@ -2233,6 +2233,7 @@ def create_ouroboros_server(
         event_store,
         durable_jobs=durable_jobs,
         forced_inline_job_id=forced_inline_job_id,
+        server_backends=(resolved_runtime_backend, llm_backend),
     )
     session_signal_hub = SessionSignalHub(event_store=event_store)
     session_signal_target_resolver = EventStoreSessionSignalTargetResolver(
@@ -2333,7 +2334,6 @@ def create_ouroboros_server(
     )
     start_execute_seed = StartExecuteSeedHandler(
         execute_handler=execute_seed,
-        detached_llm_backend=llm_backend,
         event_store=event_store,
         job_manager=job_manager,
         agent_runtime_backend=execute_runtime_backend,

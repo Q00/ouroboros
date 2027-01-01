@@ -10,7 +10,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 import inspect
 from pathlib import Path
-from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -2360,10 +2359,20 @@ class ExecuteSeedHandler(BridgeAwareMixin):
 class StartExecuteSeedHandler:
     """Start a seed execution asynchronously and return a job ID immediately.
 
-    Reusing an ``idempotency_key`` returns the original job metadata without
-    re-enqueuing (#774). Different keys start independent jobs. The cache
-    lives only for this process; after restart, recovery handles orphaned
-    jobs but resubmitting the same key may enqueue a new execution.
+    Idempotency contract (Q00/ouroboros#774):
+
+    Callers may pass an ``idempotency_key`` argument. The handler maintains
+    an in-memory ``dict[str, ExecutionMeta]`` keyed by ``idempotency_key``.
+    On a second call with the same key, the handler returns the original
+    execution metadata (``job_id`` / ``session_id`` / ``execution_id``) and
+    does NOT enqueue a new background execution. Different keys produce
+    independent executions.
+
+    **Non-goal**: persistence across server restarts. The map TTL is the
+    process lifetime; on restart the key map is empty and a duplicate
+    request *can* enqueue a new execution. This is an intentional scope
+    bound — auto-side state recovery on the same restart will surface
+    the duplicate. See the issue for the full rationale.
     """
 
     execute_handler: ExecuteSeedHandler | None = field(default=None, repr=False)
@@ -2373,10 +2382,6 @@ class StartExecuteSeedHandler:
     opencode_mode: str | None = field(default=None, repr=False)
     start_evaluate_handler: "StartEvaluateHandler | None" = field(default=None, repr=False)
     seed_handoff_registry: "SeedHandoffRegistry | None" = field(default=None, repr=False)
-
-    # Standalone handlers inherit their executor's backend. A composed server
-    # passes its explicit override, including None to keep role routing active.
-    detached_llm_backend: str | None | EllipsisType = field(default=..., repr=False)
 
     def __post_init__(self) -> None:
         self._event_store = self.event_store or EventStore()
@@ -2787,11 +2792,7 @@ class StartExecuteSeedHandler:
                 else {**arguments, "efficiency_mode": execution_preferences.efficiency_mode.value}
             ),
             runtime_backend=self.agent_runtime_backend,
-            llm_backend=(
-                self._execute_handler.llm_backend
-                if self.detached_llm_backend is ...
-                else self.detached_llm_backend
-            ),
+            llm_backend=self._execute_handler.llm_backend,
             opencode_mode=self.opencode_mode,
         )
 

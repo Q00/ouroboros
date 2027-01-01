@@ -2349,7 +2349,6 @@ def _execution_start_handler(
         agent_runtime_backend=agent_runtime_backend,
         opencode_mode=opencode_mode,
         start_evaluate_handler=resolve_run_successor_handler(handler, execute_seed, job_manager),
-        detached_llm_backend=getattr(handler, "detached_llm_backend", ...),
         seed_handoff_registry=getattr(handler, "seed_handoff_registry", None),
     )
 

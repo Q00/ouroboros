@@ -194,8 +194,9 @@ async def start_background_tool_job(
         detached_tool_name: Public Start* tool to re-enter in the detached
             owner process when durable jobs are enabled.
         detached_arguments: JSON-safe arguments for ``detached_tool_name``.
-        runtime_backend: Runtime override reproduced in the worker composition.
-        llm_backend: LLM override reproduced in the worker composition.
+        runtime_backend: Stage runtime for the in-process decision. Also the
+            worker fallback when no server composition is attached.
+        llm_backend: LLM override for standalone handlers.
         opencode_mode: OpenCode integration mode reproduced in the worker.
         project_dir: Optional effective project directory for worker composition.
             The worker process still starts in the original launcher directory.
@@ -266,6 +267,12 @@ async def start_background_tool_job(
                 f"Durable background job {job_type!r} is missing its detached invocation"
             )
         try:
+            # Detached workers rebuild the entire server, including successors.
+            # Preserve its fallback runtime and optional LLM override together.
+            # The profile will resolve each stage again inside the worker.
+            server_backends = getattr(job_manager, "server_backends", None)
+            if isinstance(server_backends, tuple):
+                runtime_backend, llm_backend = server_backends
             request = DetachedJobRequest(
                 job_id=job_id,
                 tool_name=detached_tool_name,

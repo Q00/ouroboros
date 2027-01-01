@@ -400,16 +400,13 @@ class JobManager:
         *,
         durable_jobs: bool = False,
         forced_inline_job_id: str | None = None,
+        server_backends: tuple[str, str | None] | None = None,
     ) -> None:
         self._event_store = event_store or EventStore()
         self._checkpoint_store = checkpoint_store
-        # MCP stdio servers are intentionally short-lived: one Codex/Claude
-        # turn may tear the process down while an execution is still active.
-        # Production composition enables ``durable_jobs`` so Start* handlers
-        # transfer ownership to a detached worker process instead of keeping
-        # the runner on this event loop.  Directly-constructed managers keep
-        # the historical in-process default, which is useful for embedding and
-        # deterministic unit tests.
+        # Short-lived stdio servers detach work. Embedded managers default to
+        # inline execution and have no server-wide backend settings.
+        self.server_backends = server_backends
         self._durable_jobs = durable_jobs
         # A detached worker re-enters the exact same Start* handler.  Its first
         # background allocation must use the job id accepted by the parent and

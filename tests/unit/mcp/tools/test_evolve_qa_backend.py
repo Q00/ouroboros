@@ -10,20 +10,41 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from ouroboros.config import get_llm_backend_for_role
 from ouroboros.core.lineage import ACResult, EvaluationSummary
 from ouroboros.core.seed import OntologySchema, Seed, SeedMetadata
 from ouroboros.core.types import Result
 from ouroboros.evolution.loop import EvolutionaryLoop
+from ouroboros.mcp.job_manager import JobManager
 from ouroboros.mcp.server.adapter import create_ouroboros_server
+from ouroboros.mcp.tools.auto_handler import StartAutoHandler, _execution_start_handler
 from ouroboros.persistence.event_store import EventStore, sqlite_database_url
 from ouroboros.providers.base import CompletionResponse, UsageInfo
 
 
+@pytest.fixture
+def stage_profile():
+    return {}
+
+
 @pytest.fixture(params=["opencode", None], ids=["explicit", "role-default"])
-async def configured_server(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def configured_server(
+    request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage_profile
+):
     monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("OUROBOROS_LLM_BACKEND", raising=False)
+    monkeypatch.delenv("OUROBOROS_RUNTIME", raising=False)
     monkeypatch.setenv("OUROBOROS_AGENT_RUNTIME", "claude")
+    if stage_profile:
+        config = home / ".ouroboros" / "config.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(
+            json.dumps({"orchestrator": {"runtime_profile": {"stages": stage_profile}}})
+        )
     store = EventStore(sqlite_database_url(tmp_path / "events.db"))
     server = create_ouroboros_server(
         runtime_backend="codex",
@@ -63,17 +84,42 @@ async def _capture_request(invocation):
     return launch.await_args.kwargs["request"]
 
 
-async def test_parent_jobs_keep_stage_defaults_out_of_worker_overrides(configured_server, tmp_path):
-    server, store, override = configured_server
-    execute = server._tool_handlers["ouroboros_start_execute_seed"]
-    execution = await _capture_request(
-        execute.handle(
-            {"seed_content": "goal: example\n", "cwd": str(tmp_path), "auto_evaluate": True}
-        )
+async def test_standalone_start_keeps_its_own_backends(configured_server):
+    _, store, override = configured_server
+    handler = StartAutoHandler(
+        event_store=store,
+        job_manager=JobManager(store, durable_jobs=True),
+        agent_runtime_backend="claude",
+        llm_backend=override,
     )
-    assert execution.llm_backend == override
+    request = await _capture_request(handler.handle({"goal": "Build a CLI"}))
+    assert request.runtime_backend == "claude"
+    assert request.llm_backend == override
+
+
+@pytest.mark.parametrize(
+    ("via_auto", "stage_profile"),
+    [
+        (False, {}),
+        (True, {}),
+        (False, {"execute": "claude"}),
+        (True, {"execute": "claude"}),
+        (True, {"interview": "claude", "reflect": "claude", "evaluate": "claude"}),
+    ],
+    ids=["direct", "auto", "direct-execute", "auto-execute", "auto-mixed"],
+)
+async def test_parent_jobs_keep_stage_defaults_out_of_worker_overrides(
+    configured_server, tmp_path, via_auto, stage_profile
+):
+    server, store, override = configured_server
+    execution_runtime = stage_profile.get("execute", "codex")
+    evaluation_backend = override or stage_profile.get("evaluate", "codex")
+
+    expected_qa = get_llm_backend_for_role("qa", explicit_backend=override)
 
     def worker(request):
+        assert request.runtime_backend == "codex"
+        assert request.llm_backend == override
         instance = create_ouroboros_server(
             runtime_backend=request.runtime_backend,
             llm_backend=request.llm_backend,
@@ -88,19 +134,42 @@ async def test_parent_jobs_keep_stage_defaults_out_of_worker_overrides(configure
     # The worker reconstructs the server from the request, not from the
     # original handler objects. The evaluation fallback must remain local.
     async with AsyncExitStack() as workers:
-        evaluate = worker(execution).start_evaluate_handler
-        assert evaluate.evaluate_handler.llm_backend == (override or "codex")
+        if via_auto:
+            auto = await _capture_request(
+                server.call_tool("ouroboros_start_auto", {"goal": "Build a CLI"})
+            )
+            auto_worker = worker(auto)
+            execute = _execution_start_handler(
+                auto_worker.start_execute_seed_handler,
+                llm_backend=auto_worker.llm_backend,
+                agent_runtime_backend=execution_runtime,
+                opencode_mode=auto_worker.opencode_mode,
+                mcp_manager=None,
+                mcp_tool_prefix="rebuild_",
+            )
+            assert execute is not auto_worker.start_execute_seed_handler
+        else:
+            execute = server._tool_handlers["ouroboros_start_execute_seed"]
+        assert execute.agent_runtime_backend == execution_runtime
+        execution = await _capture_request(
+            execute.handle(
+                {"seed_content": "goal: example\n", "cwd": str(tmp_path), "auto_evaluate": True}
+            )
+        )
+        execution_worker = worker(execution)
+        assert execution_worker.agent_runtime_backend == execution_runtime
+        evaluate = execution_worker.start_evaluate_handler
+        assert evaluate.evaluate_handler.llm_backend == evaluation_backend
         evaluation = await _capture_request(
             evaluate.handle(
                 {"session_id": "ses_example", "artifact": "Sample", "auto_evolve": True}
             )
         )
-        assert evaluation.llm_backend == override
         ralph = worker(evaluation).start_ralph_handler
         successor = await _capture_request(ralph.handle({"lineage_id": "example"}))
-        assert successor.llm_backend == override
         evolve = worker(successor).evolve_handler
-        await _assert_qa_backend(evolve, store, override, tmp_path)
+        assert evolve.agent_runtime_backend == execution_runtime
+        await _assert_qa_backend(evolve, store, expected_qa, tmp_path)
 
 
 @pytest.mark.parametrize("parent_owned", [False, True], ids=["public", "parent"])
@@ -115,10 +184,10 @@ async def test_evolve_qa_resolves_backend_at_provider_boundary(
         evolve = handlers["ouroboros_evolve_step"]
         assert handlers["ouroboros_ralph"].evolve_handler is evolve
 
-    await _assert_qa_backend(evolve, store, override, tmp_path)
+    await _assert_qa_backend(evolve, store, override or "claude_code", tmp_path)
 
 
-async def _assert_qa_backend(evolve, store, override, tmp_path):
+async def _assert_qa_backend(evolve, store, expected_backend, tmp_path):
     (tmp_path / ".ouroboros").mkdir(exist_ok=True)
     (tmp_path / ".ouroboros" / "mechanical.toml").write_text("[commands]\n")
     seed = Seed(
@@ -150,6 +219,6 @@ async def _assert_qa_backend(evolve, store, override, tmp_path):
         )
 
     assert result.is_ok, result.error
-    assert factory.call_args.kwargs["backend"] == (override or "claude_code")
+    assert factory.call_args.kwargs["backend"] == expected_backend
     assert result.value.meta["qa"]["passed"] is False
     assert result.value.meta["qa"]["pass_threshold"] == 0.8
