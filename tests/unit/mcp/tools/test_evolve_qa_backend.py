@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack
 import json
 from pathlib import Path
@@ -199,6 +200,70 @@ async def test_previous_auto_session_keeps_saved_fallback(
     restart = await _capture_request(start.handle(resume))
     assert restart.runtime_backend == request.runtime_backend
     assert restart.llm_backend == override
+
+
+@pytest.mark.parametrize(
+    ("saved", "stage_profile"), [("claude", {"execute": "host"}), ("opencode", {})]
+)
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_resumed_starters_share_execution_receipts(
+    configured_server, tmp_path, saved, stage_profile, concurrent
+):
+    server, store, _ = configured_server
+    start = server._tool_handlers["ouroboros_start_auto"]
+    state = start._preallocate_state(
+        {"cwd": str(tmp_path)}, "Retry execution", pipeline_timeout_seconds=None
+    )
+    state.runtime_backend = saved
+    state.opencode_mode = "plugin" if saved == "opencode" else None
+    start._store.save(state)
+    resume = {"resume": state.auto_session_id}
+    direct = await _planned_execute(server._tool_handlers["ouroboros_auto"], resume)
+    retry = await _planned_execute(start._inner_auto, resume)
+    assert (
+        direct.agent_runtime_backend
+        == retry.agent_runtime_backend
+        == stage_profile.get("execute", saved)
+    )
+
+    args = {
+        "seed_content": "goal: sample\n",
+        "cwd": str(tmp_path),
+        "idempotency_key": state.auto_session_id,
+    }
+    enqueued = []
+
+    async def accept(*, runner, links, **kwargs):
+        runner.close()
+        job_id = f"job_{len(enqueued)}"
+        enqueued.append(job_id)
+        # Let a concurrent retry observe the cache miss if the lock is not shared.
+        await asyncio.sleep(0)
+        snapshot = MagicMock(job_id=job_id, cursor=0, links=links)
+        snapshot.status.value = "queued"
+        return snapshot
+
+    with (
+        patch.object(server.job_manager, "start_job", side_effect=accept),
+        patch("ouroboros.mcp.tools.background.launch_detached_job", new=AsyncMock()) as launch,
+    ):
+        if concurrent:
+            first, second = await asyncio.gather(direct.handle(args), retry.handle(args))
+        else:
+            first = await direct.handle(args)
+            second = await retry.handle(args)
+        launch.assert_not_awaited()
+
+    assert first.is_ok and second.is_ok
+    if saved == "opencode":
+        assert not enqueued
+        assert first.value.meta["_subagent"] == second.value.meta["_subagent"]
+        events, _ = await store.get_events_after("subagent", first.value.meta["session_id"])
+        assert sum(event.type == "subagent.dispatched" for event in events) == 1
+    else:
+        assert enqueued == ["job_0"]
+        assert first.value.meta["job_id"] == second.value.meta["job_id"] == enqueued[0]
+    assert first.value.meta == second.value.meta
 
 
 @pytest.mark.parametrize(

@@ -2304,7 +2304,7 @@ def _compose_ouroboros(
         start_execute_seed.worker_runtime_backend = resolved_runtime_backend
         start_evaluate_handler.worker_runtime_backend = resolved_runtime_backend
         parent_start_ralph_handler.worker_runtime_backend = resolved_runtime_backend
-        return start_execute_seed
+        return start_execute_seed.with_idempotency_from(resume_owner)
 
     # Materialize the default runtime once so composition validates backend wiring.
     default_execute_runtime = runtime_adapter

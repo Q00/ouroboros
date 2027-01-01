@@ -2368,7 +2368,7 @@ def _execution_start_handler(
         opencode_mode=opencode_mode,
         start_evaluate_handler=resolve_run_successor_handler(handler, execute_seed, job_manager),
         seed_handoff_registry=getattr(handler, "seed_handoff_registry", None),
-    )
+    ).with_idempotency_from(handler)
 
 
 def _format_result(result: AutoPipelineResult) -> str:

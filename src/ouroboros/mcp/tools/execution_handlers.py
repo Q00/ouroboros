@@ -2390,18 +2390,17 @@ class StartExecuteSeedHandler:
             agent_runtime_backend=self.agent_runtime_backend,
             opencode_mode=self.opencode_mode,
         )
-        # Process-lifetime idempotency map: idempotency_key -> tool result
-        # meta dict. Entries are added once on first call and reused on
-        # subsequent calls with the same key.
         self._idempotency_meta: dict[str, dict[str, Any]] = {}
-        # Parallel cache for plugin-dispatch entries — stores the original
-        # SubagentPayload + response_shape so a retry re-emits an identical
-        # ``_subagent`` envelope without triggering a second
-        # subagent_dispatched event.  Keyed by idempotency_key.
         self._idempotency_plugin_payload: dict[str, dict[str, Any]] = {}
-        # Serialize calls sharing an idempotency key so only one dispatches on a cache miss.
-        # In single-threaded asyncio, setdefault creates or gets the lock without a yield.
         self._idempotency_locks: dict[str, asyncio.Lock] = {}
+
+    def with_idempotency_from(self, owner: Self | None) -> Self:
+        """Bind a rebuilt starter to its owner's receipts and per-key dispatch locks."""
+        if isinstance(owner, StartExecuteSeedHandler):
+            self._idempotency_meta = owner._idempotency_meta
+            self._idempotency_plugin_payload = owner._idempotency_plugin_payload
+            self._idempotency_locks = owner._idempotency_locks
+        return self
 
     @property
     def definition(self) -> MCPToolDefinition:
