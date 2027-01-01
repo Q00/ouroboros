@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+import os
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +13,7 @@ import pytest
 
 from ouroboros.core.types import Result
 from ouroboros.events.base import BaseEvent
+from ouroboros.orchestrator import heartbeat
 from ouroboros.orchestrator.adapter import AgentMessage
 from ouroboros.orchestrator.runner import (
     CANCELLATION_CHECK_INTERVAL,
@@ -23,6 +26,7 @@ from ouroboros.orchestrator.runner import (
     request_cancellation,
 )
 from ouroboros.orchestrator.session import SessionTracker
+from tests.unit.orchestrator.cancellation_fixtures import isolated_session_leases
 
 # =============================================================================
 # Fixtures
@@ -84,12 +88,13 @@ def runner(
 
 
 @pytest.fixture(autouse=True)
-def _clean_cancellation_registry():
-    """Ensure cancellation registry is clean before/after each test."""
+def _clean_cancellation_registry(tmp_path_factory: pytest.TempPathFactory):
+    """Isolate the in-memory registry and the leases acquired by this test."""
     from ouroboros.orchestrator.runner import _cancellation_registry
 
     _cancellation_registry.clear()
-    yield
+    with isolated_session_leases(tmp_path_factory.mktemp("cancellation")):
+        yield
     _cancellation_registry.clear()
 
 
@@ -202,16 +207,31 @@ class TestSessionRegistration:
         assert "exec_1" in runner.active_sessions
         assert runner.active_sessions["exec_1"] == "sess_1"
 
+    def test_session_lease_cleanup_preserves_existing_lease(self, tmp_path: Path) -> None:
+        heartbeat.acquire("sess_1")
+        original_fd = heartbeat._HELD_LEASE_FDS["sess_1"]
+        original_path = heartbeat.lock_path("sess_1")
+
+        with pytest.raises(RuntimeError, match="interrupted"), isolated_session_leases(tmp_path):
+            heartbeat.acquire("sess_1")
+            fd = heartbeat._HELD_LEASE_FDS["sess_1"]
+            path = heartbeat.lock_path("sess_1")
+            raise RuntimeError("interrupted")
+
+        with pytest.raises(OSError):
+            os.fstat(fd)
+        assert not path.exists()
+        with isolated_session_leases(tmp_path):
+            assert "sess_1" not in heartbeat._HELD_LEASE_FDS
+            heartbeat.acquire("sess_1")
+        assert not path.exists()
+        assert heartbeat._HELD_LEASE_FDS["sess_1"] == original_fd
+        assert os.path.samestat(os.fstat(original_fd), original_path.stat())
+
     def test_register_session_does_not_publish_when_lease_acquisition_fails(
-        self,
-        runner: OrchestratorRunner,
-        tmp_path,
-        monkeypatch,
+        self, runner: OrchestratorRunner
     ) -> None:
         """A rejected foreign lease must not leave a cancel route behind."""
-        from ouroboros.orchestrator import heartbeat
-
-        monkeypatch.setattr(heartbeat, "LOCK_DIR", tmp_path)
         path = heartbeat.lock_path("sess_held_elsewhere")
         path.write_text("999999:0")
 

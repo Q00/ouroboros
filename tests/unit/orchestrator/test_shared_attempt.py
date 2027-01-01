@@ -12,6 +12,7 @@ binding criteria are the Seed's criteria, each leaf sees only its own.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -66,6 +67,21 @@ class _CountingRuntime:
     ) -> Any:
         del tools, system_prompt, resume_handle, resume_session_id
         self.prompts.append(prompt)
+        if "Whole Product Integration Contract" in prompt:
+            yield AgentMessage(
+                type="result",
+                content='{"integration_passed":true,"review_summary":"cohesive","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}',
+                data={"subtype": "success"},
+                resume_handle=RuntimeHandle(
+                    backend="opencode",
+                    kind="implementation_session",
+                    native_session_id=f"session-{len(self.prompts)}",
+                    cwd=self.working_directory,
+                    metadata={},
+                ),
+            )
+            return
         yield AgentMessage(
             type="tool",
             content="Edit src/app.py",
@@ -113,7 +129,9 @@ def _seed(
     )
 
 
-def _executor(runtime: _CountingRuntime) -> ParallelACExecutor:
+def _executor(
+    runtime: _CountingRuntime, *, enable_integration_ownership: bool = False
+) -> ParallelACExecutor:
     return ParallelACExecutor(
         adapter=runtime,  # type: ignore[arg-type]
         event_store=_event_store(),
@@ -125,6 +143,7 @@ def _executor(runtime: _CountingRuntime) -> ParallelACExecutor:
         run_verify_commands=False,
         ac_retry_attempts=0,
         task_cwd=runtime.working_directory,
+        enable_integration_ownership=enable_integration_ownership,
     )
 
 
@@ -145,6 +164,7 @@ def _event_store() -> AsyncMock:
 
     store.append.side_effect = _append
     store.replay.side_effect = _replay
+    store.query_events = AsyncMock(return_value=[])
     return store
 
 
@@ -323,7 +343,11 @@ async def test_aligned_binding_criteria_run_one_leaf_each_with_its_own_criterion
 
     assert len(runtime.prompts) == 2
     by_criterion = {
-        criterion: [prompt for prompt in runtime.prompts if criterion in prompt]
+        criterion: [
+            prompt
+            for prompt in runtime.prompts
+            if criterion in prompt and "Whole Product Integration Contract" not in prompt
+        ]
         for criterion in criteria
     }
     assert all(len(prompts) == 1 for prompts in by_criterion.values())
@@ -430,3 +454,15 @@ async def test_a_seed_without_sourced_scope_reports_its_leaves_as_before(tmp_pat
         ("Executing", ("completed", "executing", "executing")),
         ("Level 2 complete", ("completed", "completed", "completed")),
     ]
+
+
+@pytest.mark.asyncio
+async def test_shared_attempt_explicit_integration_review_follows_worker(tmp_path: Path) -> None:
+    runtime = _CountingRuntime(str(tmp_path))
+    result = await _execute(_executor(runtime, enable_integration_ownership=True), _seed())
+
+    assert len(runtime.prompts) == 2
+    assert "Whole Product Integration Contract" not in runtime.prompts[0]
+    assert "Whole Product Integration Contract" in runtime.prompts[1]
+    assert result.integration_ownership is not None
+    assert result.integration_ownership.status.value == "cohesive"

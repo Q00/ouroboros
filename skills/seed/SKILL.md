@@ -24,6 +24,12 @@ ooo seed [session_id]
 
 ## Instructions
 
+### Planning inside the agreed scope
+
+Keep the user's outcomes, constraints and exclusions fixed. For open or delegated choices, explore original ways to achieve those outcomes. Prefer a coherent design that preserves the requested ambition. Drop rejected ideas and any proposal that needs a change of scope or permission.
+
+When drafting YAML yourself, place recommendations only in `assumptions`, each tied to an existing acceptance criterion by number with its benefit and cost. When the server supplies the Seed, preserve it as returned. Present any design options separately from approved requirements. Never put a suggestion in `approved_constraints` or `session_context` as a user decision.
+
 ### Python Runtime (Required)
 
 Define this resolver in the same shell before running any shell snippet below, and call `ouroboros_python` with every argument quoted. It accepts only Python 3.12 or newer and falls back to uv.
@@ -86,7 +92,10 @@ Load `ouroboros_generate_seed` before choosing a path: if it is callable, use **
    Tool: ouroboros_generate_seed
    Arguments:
      session_id: <interview session ID>
+     client_gates: [seed_ready_acceptance_guard, restate_goal_approved]
+     approved_constraints: <optional list of the exact constraints explicitly approved at Restate>
    ```
+   Acknowledge only gates that ran. Send `approved_constraints` only when the tool supports it, Seed generation is server-side, and the completed interview has no reference cues. Use the constraints as shown and approved at Restate. Keep delegated defaults and suggestions that the user did not confirm out of this list. The server preserves these entries verbatim in Seed constraints. Verify their coverage in the generated acceptance criteria before execution.
    The tool extracts requirements from persisted interview state, scores ambiguity (must be <= 0.2), and returns Seed YAML.
 
 3. If no Seed YAML results, stop and ask the user to resume generation or supply the artifact. Never fabricate a Seed.

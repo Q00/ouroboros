@@ -74,33 +74,50 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    stat = Path(f"/proc/{pid}/stat")
-    if stat.exists():
-        try:
-            contents = stat.read_text()
-        except (FileNotFoundError, ProcessLookupError):
-            # The process can exit after both earlier existence checks.
-            return False
-        return contents.rpartition(")")[2].split()[0] not in {"Z", "X"}
-    return True
+    # Check procfs using our own PID. The target can disappear after kill(0).
+    try:
+        Path("/proc/self/stat").stat()
+    except FileNotFoundError:
+        return True
+    try:
+        contents = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return contents.rpartition(")")[2].split()[0] not in {"Z", "X"}
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="Linux /proc lookup")
+def test_alive_handles_child_reaped_after_pid_probe() -> None:
+    """Reap a real child between the successful PID probe and the proc lookup."""
+    probe = os.kill
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+
+        def reap_after_probe(pid: int, sig: int) -> None:
+            probe(pid, sig)
+            child.wait(timeout=10)
+
+        with patch.object(os, "kill", reap_after_probe):
+            assert not _alive(child.pid)
+        assert child.returncode == 0
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])
 def test_alive_handles_process_exit_during_stat_read(error: type[OSError]) -> None:
-    """A process can disappear after both kill(0) and stat.exists() succeed."""
+    """A process can disappear after the PID probe succeeds."""
     with (
         patch.object(os, "kill"),
-        patch.object(Path, "exists", return_value=True),
+        patch.object(Path, "stat", autospec=True) as stat,
         patch.object(Path, "read_text", side_effect=error),
     ):
         assert not _alive(123)
+        stat.assert_called_once_with(Path("/proc/self/stat"))
 
 
 @pytest.mark.parametrize(("state", "expected"), [("S", True), ("Z", False), ("X", False)])
 def test_alive_checks_process_state(state: str, expected: bool) -> None:
     with (
         patch.object(os, "kill"),
-        patch.object(Path, "exists", return_value=True),
+        patch.object(Path, "stat"),
         patch.object(Path, "read_text", return_value=f"123 (worker) {state} 1"),
     ):
         assert _alive(123) is expected
@@ -110,7 +127,7 @@ def test_alive_without_proc_uses_kill_probe() -> None:
     """POSIX platforms without /proc retain the successful kill(0) result."""
     with (
         patch.object(os, "kill") as kill,
-        patch.object(Path, "exists", return_value=False),
+        patch.object(Path, "stat", side_effect=FileNotFoundError),
         patch.object(Path, "read_text") as read_text,
     ):
         assert _alive(123)
@@ -121,10 +138,10 @@ def test_alive_without_proc_uses_kill_probe() -> None:
 def test_alive_returns_false_when_kill_probe_finds_no_process() -> None:
     with (
         patch.object(os, "kill", side_effect=ProcessLookupError),
-        patch.object(Path, "exists") as exists,
+        patch.object(Path, "stat") as stat,
     ):
         assert not _alive(123)
-        exists.assert_not_called()
+        stat.assert_not_called()
 
 
 @pytest.mark.parametrize("stage", ["kill", "read"])
@@ -133,18 +150,19 @@ def test_alive_observation_preserves_permission_errors(monkeypatch, stage):
         raise PermissionError("unknown process state")
 
     monkeypatch.setattr(os, "kill", denied if stage == "kill" else lambda *_args: None)
-    monkeypatch.setattr(Path, "exists", lambda _path: True)
+    monkeypatch.setattr(Path, "stat", lambda _path: None)
     monkeypatch.setattr(Path, "read_text", denied)
     with pytest.raises(PermissionError):
         _alive(123)
 
 
+@pytest.mark.parametrize("stage", ["stat", "read_text"])
 @pytest.mark.parametrize("error", [PermissionError, OSError])
-def test_alive_preserves_unexpected_stat_errors(error: type[OSError]) -> None:
+def test_alive_preserves_unexpected_stat_errors(stage: str, error: type[OSError]) -> None:
     with (
         patch.object(os, "kill"),
-        patch.object(Path, "exists", return_value=True),
-        patch.object(Path, "read_text", side_effect=error),
+        patch.object(Path, "stat", side_effect=error if stage == "stat" else None),
+        patch.object(Path, "read_text", side_effect=error if stage == "read_text" else None),
         pytest.raises(error),
     ):
         _alive(123)

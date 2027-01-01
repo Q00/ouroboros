@@ -4,6 +4,7 @@ Check system status and execution history.
 """
 
 import asyncio
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -704,6 +705,9 @@ def _candidate_cli_paths(backend: str, data: dict) -> list[str]:
         env_path = os.environ.get(env_key, "").strip()
         if env_path:
             candidates.append(str(Path(env_path).expanduser()))
+            # get_codex_cli_path() uses the override even if the executable is missing.
+            if backend == "codex":
+                return candidates
 
     capability = get_backend_capability(backend)
     config_key = capability.cli_config_key if capability is not None else None
@@ -741,7 +745,7 @@ def _check_runtime_backend(data: dict) -> dict[str, str]:
     capability = get_backend_capability(backend)
     candidates = _candidate_cli_paths(backend, data)
     if backend == "claude" and not candidates:
-        return _health_row("Runtime backend", "ok", "claude: SDK default")
+        return _runtime_backend_health_row(backend, "claude: SDK default")
 
     for candidate in candidates:
         if not candidate:
@@ -775,7 +779,7 @@ def _check_runtime_backend(data: dict) -> dict[str, str]:
 
 
 def _runtime_backend_health_row(backend: str, detail: str) -> dict[str, str]:
-    """Augment the zcode runtime row with the CLI's own model readiness.
+    """Check the Claude SDK or zcode CLI's own model readiness.
 
     Finding the zcode executable is necessary but not sufficient: every
     headless invocation also needs ``model.main`` in ``~/.zcode/cli/config.json``
@@ -783,6 +787,13 @@ def _runtime_backend_health_row(backend: str, detail: str) -> dict[str, str]:
     has already launched it.
     """
 
+    if backend == "claude":
+        try:
+            sdk_available = importlib.util.find_spec("claude_agent_sdk") is not None
+        except (ImportError, ValueError):
+            sdk_available = False
+        if not sdk_available:
+            return _health_row("Runtime backend", "error", "Claude Agent SDK is not installed")
     if backend != "zcode":
         return _health_row("Runtime backend", "ok", detail)
     zcode_model = inspect_zcode_model_config()
@@ -806,13 +817,25 @@ def _credential_provider_for_backend(backend: str) -> str | None:
 
 
 def _codex_auth_file_exists() -> bool:
-    auth_base = os.environ.get("CODEX_HOME")
-    if not auth_base:
-        home = os.environ.get("HOME")
-        if not home:
+    codex_home = os.environ.get("CODEX_HOME")
+    home = os.environ.get("HOME")
+    auth_dir = Path(codex_home) if codex_home else Path(home or "~") / ".codex"
+    uses_home = auth_dir.is_relative_to("~")
+    try:
+        if uses_home and os.name == "posix" and not home:
+            # POSIX expanduser treats HOME="" as /, unlike an unset HOME.
+            import pwd
+
+            account_home = pwd.getpwuid(os.getuid()).pw_dir
+            auth_dir = Path(account_home) / auth_dir.relative_to("~")
+        else:
+            auth_dir = auth_dir.expanduser()
+        # An empty account home or USERPROFILE must not select the working directory.
+        if uses_home and not auth_dir.is_absolute():
             return False
-        auth_base = str(Path(home).expanduser() / ".codex")
-    return (Path(auth_base).expanduser() / "auth.json").is_file()
+        return (auth_dir / "auth.json").is_file()
+    except (ImportError, KeyError, OSError, RuntimeError):
+        return False
 
 
 def _provider_env_key_present(provider: str) -> bool:
@@ -839,6 +862,13 @@ def _effective_llm_backend(data: dict) -> str:
 
 def _check_credentials(data: dict, config_path: Path) -> dict[str, str]:
     backend = _effective_llm_backend(data)
+    if backend == "deferred":
+        return _health_row(
+            "Credentials",
+            "warning",
+            "Completion provider deferred (execution only). Set llm.backend or "
+            "OUROBOROS_LLM_BACKEND (for example codex or gemini) before starting an interview.",
+        )
     try:
         canonical_backend = resolve_llm_backend_name(backend)
     except ValueError as exc:

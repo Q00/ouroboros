@@ -13,6 +13,12 @@ Guided Ouroboros setup inside a Claude Code session.
 > `ouroboros setup --runtime copilot`. See
 > [Getting Started](https://github.com/Q00/ouroboros/blob/main/docs/getting-started.md).
 
+> In an Antigravity session, do not run the Claude-specific wizard below. Run
+> `ouroboros setup --runtime antigravity --non-interactive` instead. This
+> configures an execution runtime; it does not install Ouroboros skills or an
+> MCP integration in agy. A separate supported host and completion backend
+> may still be needed. See the Antigravity runtime guide.
+
 ## Usage
 
 ```
@@ -112,8 +118,9 @@ import-compatible. Report what was found, then:
 | No package runner or Ouroboros package | Install uv (below), then re-run `ooo setup` |
 
 Prefer package managers for uv: `pipx install uv`, `pip install --user uv`, or
-`brew install uv`; the vendor one-liner
-`curl -LsSf https://astral.sh/uv/install.sh | sh` is the last resort.
+`brew install uv`. If none is available, point the user to the official uv
+installation guide (https://docs.astral.sh/uv/getting-started/installation/)
+instead of piping a remote script into a shell on their behalf.
 
 Never install `[mcp,claude]`, `[mcp,claude-sdk]`, or `[all,mcp]` together: the
 Claude SDK extras pin MCP 1.x, `[mcp]` pins MCP 2, and the two cannot share one
@@ -185,7 +192,7 @@ block (pipeline, command table, agent catalog) to the project's CLAUDE.md. On
 
 ````markdown
 <!-- ooo:START -->
-<!-- ooo:VERSION:0.65.7 -->
+<!-- ooo:VERSION:0.65.12 -->
 # Ouroboros — Specification-First AI Development
 
 > Before telling AI what to build, define what should be built.

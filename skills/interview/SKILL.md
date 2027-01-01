@@ -34,6 +34,12 @@ Socratic interview that turns a vague request into the goals, constraints, and a
 
 The server names the last two `seed_ready_acceptance_guard` and `restate_goal_approved` in `required_client_gates`.
 
+## Design space
+
+Use the existing ledger to separate fixed outcomes, constraints and exclusions from open choices. Clarify an uncertain boundary before relying on it. Within those limits, invent ways to make the result better, even ones the user never named. Preserve the requested ambition and, in an existing project, leave unrelated behavior alone.
+
+When a decision matters, offer distinct options with a concrete trade-off in the current question or its advisory. Respect exact server questions and stored choices. If the user delegated the choice, recommend a direction without adding a confirmation round. Record the delegation or the user's actual choice in their answer. Keep your proposal and unselected alternatives out of user decisions and Restate constraints.
+
 ## Usage
 
 ```
@@ -337,8 +343,8 @@ partial protocol. If the schema or opt-in is unavailable, use the normal path.
 
    Closure is blocked when the `closer` verdict is not `seed_ready` or any `contrarian` / `gap_hunter` severity is `high`. Then override the signal ("MCP says seed-ready, but I am not accepting it yet because <gap>."), explain the gap briefly, and ask the single highest-impact blocking question through PATH 2 or PATH 3.
 
-9. **Restate gate** (after the Seed-ready Acceptance Guard passes). Restate the agreed goal as one sentence and ask through `ask_user`: "goal: <one-sentence restatement>. If someone else read only this line, would they arrive at the outcome you have in mind?" Options: `Yes, generate seed`, `Adjust wording`, `Missing scope`.
-   - `Yes, generate seed`: suggest `ooo seed`.
+9. **Restate gate** (after the Seed-ready Acceptance Guard passes). Restate the agreed goal as one sentence and ask through `ask_user`: "goal: <one-sentence restatement>. If someone else read only this line, would they arrive at the outcome you have in mind?" Show separately any concrete constraints whose exact wording should carry into the Seed, and ask the user to approve the goal and those constraints together. Options: `Yes, generate seed`, `Adjust wording`, `Missing scope`.
+   - `Yes, generate seed`: suggest `ooo seed`. Retain the exact wording of any constraints separately shown and explicitly approved with this restatement for the Seed handoff. Include only approved wording from this interview.
    - `Adjust wording` / `Missing scope`: ask for the replacement wording or the missing condition or boundary. This is a real interview correction: run the Refine gate on it, with Decision set to the corrected goal line verbatim, Reasoning carrying the user's correction text unparaphrased, and any constraints, out-of-scope items, or verified codebase context it introduces. Send it as `[from-user][refined]` with `last_question` set to the exact Restate follow-up you asked; the handler rejects a reopen without `last_question`. Return to step 7 so MCP updates its state and step 8 runs again; never go to `ooo seed` from pre-correction state.
    - Then ask the Restate gate again with the corrected line. Do not loop more than twice; if alignment is still not reached, ask a targeted PATH 2 question instead of forcing a goal line.
 

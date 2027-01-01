@@ -167,7 +167,7 @@ _EXPECTED_OUROBOROS_REQUIRED_CONTEXT_KEYS = {
     "ouroboros_evolve_rewind": ("lineage_id", "to_generation"),
     "ouroboros_evolve_step": ("lineage_id",),
     "ouroboros_execute_seed": (),
-    "ouroboros_generate_seed": ("session_id", "session_context"),
+    "ouroboros_generate_seed": ("session_id", "session_context", "approved_constraints"),
     "ouroboros_interview": (
         "calibration_input",
         "initial_context",
@@ -1611,6 +1611,33 @@ def test_owned_required_context_keys_union_definition_and_skill_usage(
         "cwd",
         "last_question",
     )
+
+
+def test_seed_capability_exposes_approved_handoff_without_requiring_it() -> None:
+    metadata = ouroboros_tool_capability_registry()["ouroboros_generate_seed"]
+    schema = metadata.input_schema
+    validator = Draft202012Validator(schema)
+
+    # Skill context usage includes the optional handoff; it must not make
+    # either existing entrance require newly introduced arguments.
+    assert "approved_constraints" in metadata.required_context_keys
+    assert "approved_constraints" not in schema["required"]
+    assert schema["properties"]["approved_constraints"]["items"] == {"type": "string"}
+    validator.validate({"session_id": "interview-demo"})
+    validator.validate(
+        {"session_context": {"goal": "Print a name", "acceptance_criteria": ["Name is printed"]}}
+    )
+    validator.validate(
+        {
+            "session_id": "interview-demo",
+            "client_gates": ["seed_ready_acceptance_guard", "restate_goal_approved"],
+            "approved_constraints": ["Return exit code 2 for invalid names."],
+        }
+    )
+    assert not validator.is_valid(
+        {"session_id": "interview-demo", "approved_constraints": "Unstructured text"}
+    )
+    assert not validator.is_valid({"session_id": "interview-demo", "approved_constraints": [2]})
 
 
 def test_packaged_skill_tool_mappings_are_stored_apart_from_descriptors() -> None:

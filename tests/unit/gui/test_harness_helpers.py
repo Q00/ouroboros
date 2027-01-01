@@ -28,6 +28,26 @@ def test_workspace_problem_reports_missing_repo_and_commit(tmp_path: Path) -> No
     assert _problem(tmp_path) is None
 
 
+def test_run_result_does_not_depend_on_the_code_page(tmp_path: Path, monkeypatch) -> None:
+    project = tmp_path / "한글"
+    project.mkdir()
+    _git(project, "init", "-q")
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    _git(project, *identity, "commit", "-qm", "init", "--allow-empty")
+    worktree = tmp_path / "문서" / "orch_1"
+    _git(project, "worktree", "add", "-q", "-b", "ooo/run", str(worktree))
+    (worktree / "a.txt").write_text("a")
+    # Exercise the shared workspace runner with Korean Windows defaults.
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp949")
+
+    result = harness._run_result(str(project), "orch_1")
+
+    assert result is not None
+    assert Path(result["worktree"]) == worktree.resolve()
+    assert result["branch"] == "ooo/run"
+    assert result["files"] == ["a.txt"]
+
+
 def test_item_text_prefers_description() -> None:
     assert (
         harness._item_text({"description": "Returns True", "verify_command": "x"}) == "Returns True"

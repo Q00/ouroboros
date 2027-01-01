@@ -10,6 +10,7 @@ import pytest
 
 from ouroboros.evaluation.mechanical import CommandResult, MechanicalConfig
 from ouroboros.evaluation.verification_artifacts import (
+    VerificationArtifacts,
     _auto_detect_mechanical_toml,
     build_verification_artifacts,
 )
@@ -29,8 +30,62 @@ def _git_diff_side_effect(command: tuple[str, ...]) -> str:
     raise AssertionError(f"Unexpected git command: {command}")
 
 
+async def _build_with_test_output(tmp_path: Path, result: CommandResult) -> VerificationArtifacts:
+    config = MechanicalConfig(test_command=("pytest",), working_dir=tmp_path)
+
+    async def run(command: tuple[str, ...], **_kwargs: object) -> CommandResult:
+        if command == ("pytest",):
+            return result
+        return CommandResult(0, _git_diff_side_effect(command), "")
+
+    with (
+        patch("ouroboros.evaluation.verification_artifacts._ARTIFACT_BASE_DIR", tmp_path),
+        patch("ouroboros.evaluation.verification_artifacts.has_mechanical_toml", return_value=True),
+        patch(
+            "ouroboros.evaluation.verification_artifacts.build_mechanical_config",
+            return_value=config,
+        ),
+        patch("ouroboros.evaluation.verification_artifacts.run_command", new=run),
+    ):
+        return await build_verification_artifacts("measured", "", tmp_path)
+
+
 class TestBuildVerificationArtifacts:
     """Tests for raw-log verification artifact generation."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    async def test_qa_receives_middle_measurement(self, tmp_path: Path, stream: str) -> None:
+        from ouroboros.mcp.tools.qa import _build_qa_user_prompt
+
+        measurement = "CASE_17: observed=42"
+        output = "setup\n" * 100 + measurement + "\n" + "tail\n" * 500
+        result = (
+            CommandResult(0, output, "") if stream == "stdout" else CommandResult(0, "", output)
+        )
+        evidence = await _build_with_test_output(tmp_path, result)
+
+        prompt = _build_qa_user_prompt(
+            evidence.artifact, "test_output", "Verify case 17", reference=evidence.reference
+        )
+        assert measurement not in evidence.artifact
+        assert output in evidence.reference
+        assert measurement in prompt
+
+    @pytest.mark.asyncio
+    async def test_large_single_line_preserves_raw_log_and_failure_tail(
+        self, tmp_path: Path
+    ) -> None:
+        output = "start" + "λ" * 10000 + "failure detail"
+        evidence = await _build_with_test_output(tmp_path, CommandResult(1, "", output))
+
+        (run,) = evidence.runs
+        assert not run.passed
+        assert Path(run.stderr_path).read_text(encoding="utf-8") == output
+        omitted = len(output) - 8192
+        marker = f"\n\n... (truncated, {omitted} characters omitted) ...\n\n"
+        assert run.stderr_excerpt == output[:2048] + marker + output[-6144:]
+        assert run.final_outcome == output[:500] + "\n\n... (truncated) ...\n\n" + output[-2000:]
 
     @pytest.mark.asyncio
     async def test_persists_raw_outputs_and_renders_canonical_summary(
@@ -455,6 +510,72 @@ class TestBuildVerificationArtifacts:
         assert second_manifest["execution_id"] == "lin_test-gen-3"
         assert first_manifest["artifact_key"] == second_manifest["artifact_key"]
         assert first_manifest["artifact_run_id"] != second_manifest["artifact_run_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("size", [3200, 4096, 8192, 8193, 100_000])
+async def test_qa_prompt_keeps_modest_logs_and_bounds_oversized_output(
+    tmp_path: Path, stream: str, size: int
+) -> None:
+    """A measurement outside both old excerpts must reach QA for a modest log."""
+    from ouroboros.mcp.tools.qa import _build_qa_user_prompt
+
+    oversized = size > 8192
+    start, measurement, end = (
+        "CHECK START",
+        "sample 9 = 37 μs",
+        "CHECK FAILED" if oversized else "OK",
+    )
+    # Keep the measurement out of the final eight lines for normal logs. A
+    # single huge line must not re-enter the prompt through Final Outcome.
+    prefix = start.ljust(810, ".") + measurement
+    filler = "x" if oversized else "x\n"
+    gap = size - len(prefix) - len(end)
+    output = prefix + (filler * gap)[:gap] + end
+    result = CommandResult(
+        return_code=1 if oversized else 0,
+        stdout=output if stream == "stdout" else "",
+        stderr=output if stream == "stderr" else "",
+    )
+    config = MechanicalConfig(test_command=("check",), working_dir=tmp_path)
+    with (
+        patch("ouroboros.evaluation.verification_artifacts._ARTIFACT_BASE_DIR", tmp_path / "logs"),
+        patch("ouroboros.evaluation.verification_artifacts.has_mechanical_toml", return_value=True),
+        patch(
+            "ouroboros.evaluation.verification_artifacts.build_mechanical_config",
+            return_value=config,
+        ),
+        patch(
+            "ouroboros.evaluation.verification_artifacts._capture_git_state",
+            return_value=((), "", "", True, None),
+        ),
+        patch("ouroboros.evaluation.verification_artifacts.run_command", return_value=result),
+    ):
+        artifacts = await build_verification_artifacts("qa-check", "", tmp_path)
+
+    (run,) = artifacts.runs
+    raw = run.stdout_path if stream == "stdout" else run.stderr_path
+    assert Path(raw).read_text(encoding="utf-8") == output
+    prompt = _build_qa_user_prompt(
+        artifacts.artifact, "test_output", "Check the measurement", reference=artifacts.reference
+    )
+    assert start in prompt and end in prompt
+    if oversized:
+        assert not run.passed
+        omission = "1 character omitted" if size == 8193 else "91808 characters omitted"
+        assert omission in artifacts.reference
+        assert output[:2048] in artifacts.reference
+        assert output[-6144:] in artifacts.reference
+        assert "CHECK FAILED" in artifacts.artifact
+        assert len(run.final_outcome) < 2600
+        assert len(run.stdout_excerpt or run.stderr_excerpt) < 8300
+        assert output not in prompt
+    else:
+        assert run.passed
+        assert measurement not in artifacts.artifact
+        assert output in artifacts.reference
+        assert output in prompt
 
 
 class TestAutoDetectIntegration:

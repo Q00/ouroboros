@@ -316,7 +316,10 @@ everything a user of that kind of product expects. For new work (a workspace
 with no existing code), `ooo auto` researches that list once, beside the
 interview: `auto/expectations.py` runs one read-only agent session, with live
 web search where the backend offers it, and the Seed carries the result as
-`SourcedScope.expected_experience`. The run's worker is told to build to it.
+`SourcedScope.expected_experience`. The list covers capabilities and what the
+product looks and feels like in use. When typical products of the requested
+scope share a quantity, size, speed, or visual treatment, the research includes
+it so the worker and the review can check it.
 
 One worker attempt can still miss lines of that list, or break the request's
 basic use while it adds them, and the formal evaluation judges only the Seed's
@@ -331,7 +334,9 @@ criteria. So after a run of such a Seed completes, and before evaluation,
    writes a short first-time-user play script, `orchestrator/playtest.py` runs
    it in that browser headless over `--remote-debugging-pipe`, serving the app
    read-only on a loopback port, and a reviewer looks at the screenshots and
-   lists what that user sees broken. The play also notes what the reviewer
+   lists what that user sees broken. The reviewer flags text too small or faint
+   to read at a glance and required controls that appear only on hover, so the
+   worker sees both in the repair list. The play also notes what the reviewer
    should not take for the app's fault: typing that reached no text field, and
    a step during which the page drew far fewer frames than at its best (it
    counts them from an isolated world the page cannot see). It counts the
@@ -361,16 +366,26 @@ criteria. So after a run of such a Seed completes, and before evaluation,
    version it becomes the best so far. The best is written back at the end;
    files made after it stay, and a write that fails part-way is undone.
 
-Each play is bounded (180 s, then the browser is killed); each session has a
-hang guard and one retry after a provider error. A delegated run's parent
-bounds both sessions as it bounded the run. The pass is best effort and never
-changes the run verdict: a Seed without expected experience, a run that did not
-complete, a backend that dispatches through a host plugin, or a failed session
-leaves the product as the run left it. It adds a `completion_pass` record to
-the run result and an `execution.completion_pass.updated` event each time a
-stage starts, a retry included, then `done`
-([events](./events.md#executioncompletion_passupdated)). The module docstrings
-are the contract.
+**Limits and skip conditions**
+
+The research timeout is the smaller of the interview budget and
+`OUROBOROS_AUTO_EXPECTATIONS_TIMEOUT` (default 180 s). Set the variable to
+`0` to disable research. An interview backend that delegates to a host plugin
+also skips research. See [research outcomes](./events.md#autoexpectationsresearched)
+for the events to expect.
+
+The completion pass requires a completed run, a Seed with expected experience
+and a runtime that can run the sessions without host plugin dispatch. A
+delegating parent limits both sessions to its tools. If the worker has no
+writing tool, the pass is skipped.
+
+Each play has a 180 s limit, after which the host stops the browser. Each
+session has a hang guard and one retry after a provider error. The pass
+leaves the run verdict unchanged, even if the review fails. When it runs,
+it adds a `completion_pass` record to the run result and announces each
+stage, including retries and the final `done`, with an
+[`execution.completion_pass.updated` event](./events.md#executioncompletion_passupdated).
+The module docstrings are the contract.
 
 ### Phase 3: Resilience
 

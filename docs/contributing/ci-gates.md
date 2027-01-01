@@ -70,7 +70,7 @@ defect, not as noise.
 ```bash
 uv run ruff format src/ tests/ && uv run ruff check src/ tests/ --fix
 uv run mypy src/ouroboros
-uv run pytest
+uv run --group mcp-test pytest
 ```
 
 Run `ruff format` **before** pushing, not after CI complains: the format check

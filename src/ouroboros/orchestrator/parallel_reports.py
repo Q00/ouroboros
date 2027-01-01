@@ -1,13 +1,16 @@
 """Operator-facing reports for :class:`ParallelACExecutor` results.
 
-Moved verbatim from ``parallel_executor`` (module-size budget); the executor
-module re-exports both functions, so existing imports keep working.
+The executor re-exports the verification and completion reports for existing callers.
 """
 
 from __future__ import annotations
 
 import json
 
+from ouroboros.execution.integration_ownership import (
+    IntegrationOwnershipResult,
+    IntegrationOwnershipStatus,
+)
 from ouroboros.orchestrator.decomposition_limits import DEFAULT_MAX_DECOMPOSITION_DEPTH
 from ouroboros.orchestrator.evidence.formatting import _render_ac_section
 from ouroboros.orchestrator.parallel_executor_models import (
@@ -18,6 +21,33 @@ from ouroboros.orchestrator.parallel_executor_models import (
 from ouroboros.orchestrator.verifier import VerifierStatus
 from ouroboros.orchestrator.verify_gate_outcome import _VerifyGateOutcome
 from ouroboros.orchestrator.verify_quarantine import render_unverifiable_summary
+
+
+def _integration_summary(result: ParallelExecutionResult) -> str | None:
+    ownership = getattr(result, "integration_ownership", None)
+    if (
+        not isinstance(ownership, IntegrationOwnershipResult)
+        or ownership.status is IntegrationOwnershipStatus.BYPASSED
+    ):
+        return None
+    if ownership.recoverable_coordinator_pause is not None:
+        return "Integration review paused"
+    if not ownership.passed:
+        return f"Integration review failed: {ownership.error or 'missing verdict'}"
+    return f"Integration review: {ownership.status.value}"
+
+
+def render_parallel_failure_message(result: ParallelExecutionResult) -> str:
+    """Keep the durable failure reason meaningful when every worker succeeded."""
+    if not (result.failure_count or result.blocked_count or result.invalid_count):
+        if integration := _integration_summary(result):
+            return integration
+    return (
+        "Partial failure: "
+        f"{result.failure_count} failed, "
+        f"{result.blocked_count} blocked, "
+        f"{result.invalid_count} invalid"
+    )
 
 
 def render_parallel_verification_report(
@@ -32,6 +62,8 @@ def render_parallel_verification_report(
         "Parallel Execution Verification Report",
         f"Success: {total_satisfied}/{total_acceptance_criteria}",
     ]
+    if integration := _integration_summary(parallel_result):
+        lines.append(integration)
     if parallel_result.externally_satisfied_count > 0:
         lines.append(f"Externally Satisfied: {parallel_result.externally_satisfied_count}")
     if parallel_result.failure_count > 0:
@@ -112,6 +144,8 @@ def render_parallel_completion_message(
         "Parallel Execution Complete",
         f"Success: {total_satisfied}/{total_acceptance_criteria}",
     ]
+    if integration := _integration_summary(parallel_result):
+        lines.append(integration)
     if parallel_result.externally_satisfied_count > 0:
         lines.append(f"Externally Satisfied: {parallel_result.externally_satisfied_count}")
     if parallel_result.failure_count > 0:
@@ -147,5 +181,6 @@ def render_parallel_completion_message(
 
 __all__ = [
     "render_parallel_completion_message",
+    "render_parallel_failure_message",
     "render_parallel_verification_report",
 ]

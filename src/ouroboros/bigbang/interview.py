@@ -112,12 +112,11 @@ AGENT_SDK_CLI_SAFE_PROMPT_CHARS = 14_000
 # that round: in a late round with a stored ambiguity snapshot, the response
 # format was silently dropped from the prompt that needed it most.
 RESPONSE_CONTRACT = (
-    "Response contract: emit exactly ONE question and end with it. "
-    "Never announce implementation work — another agent does that later."
+    "To reduce ambiguity, emit exactly ONE question and end with it. "
+    "Never announce implementation work."
 )
 
 _TOOLLESS_INTERVIEW_BASE_PROMPT = """## Role Boundaries
-- You are only an interviewer.
 - Generate exactly one Socratic question that reduces requirements ambiguity.
 - Do not explore files, commands, repositories, APIs, tools, or external systems.
 - Do not ask to inspect implementation details unless the caller already supplied those details.
@@ -895,12 +894,9 @@ class InterviewEngine:
     _MAX_INITIAL_CONTEXT_TOTAL_CHARS = MAX_PROMPT_SAFE_INITIAL_CONTEXT_CHARS
     _INITIAL_CONTEXT_SUMMARY_QUESTION = INITIAL_CONTEXT_SUMMARY_QUESTION
     suppress_tool_use_prompt_cues: bool = False
-    # When True, ``ask_next_question`` generates three persona candidates
-    # (contrarian / architect / researcher) concurrently and deterministically
-    # selects the one targeting the worst-scoring ambiguity dimension. Defaults
-    # to False so the single-call path — and every existing test — is preserved.
-    # Requires a stored per-dimension ambiguity breakdown; falls back to the
-    # single call when no breakdown or no valid candidate is available.
+    # Generate contrarian, architect and researcher candidates concurrently and
+    # select the one targeting the weakest ambiguity dimension. Without a stored
+    # breakdown or a valid candidate, the panel falls back to one call, no retry.
     question_candidate_panel: bool = False
 
     def __post_init__(self) -> None:
@@ -1142,7 +1138,8 @@ class InterviewEngine:
             if candidate is not None:
                 return Result.ok(candidate)
 
-        result = await self._require_llm_adapter().complete(messages, prepared.config)
+        adapter = self._require_llm_adapter()
+        result = await adapter.complete(messages, prepared.config)
         if result.is_err:
             log.warning(
                 "interview.question_generation_failed",
@@ -1153,6 +1150,31 @@ class InterviewEngine:
             return Result.err(result.error)
 
         question = result.value.content.strip()
+        # A pending repeat takes precedence over an older answer to the same question.
+        answer = next(
+            (r.user_response for r in reversed(state.rounds) if r.question.strip() == question),
+            None,
+        )
+        if not self.question_candidate_panel and question and (answer or "").strip():
+            guidance = (
+                "If the user requested a repeat, return the same question. Respect a request "
+                "to skip it. Otherwise build on prior answers and ask one different question "
+                "about an unresolved decision in the user's language."
+            )
+            retry_messages = [
+                *messages,
+                Message(role=MessageRole.ASSISTANT, content=question),
+                Message(role=MessageRole.USER, content=guidance),
+            ]
+            cost = self._message_budget_cost(retry_messages) + AGENT_SDK_CLI_FIXED_FRAMING_CHARS
+            if cost <= self._MAX_TOTAL_PROMPT_CHARS:
+                try:
+                    retry = await adapter.complete(retry_messages, prepared.config)
+                except Exception as exc:
+                    log.warning("interview.repeat_retry_failed", error_type=type(exc).__name__)
+                else:
+                    if retry.is_ok:
+                        question = retry.value.content.strip() or question
         log.info(
             "interview.question_generated",
             interview_id=state.interview_id,
@@ -1512,24 +1534,21 @@ class InterviewEngine:
         )
         prompt_initial_context = self._initial_context_for_system_prompt(context_for_prompt)
 
-        # For first round, add explicit instruction to start directly with a question
-        if effective_round_number == 1:
-            dynamic_header = (
-                f"You are an expert requirements engineer conducting a Socratic interview.\n\n"
-                f"CRITICAL: Start your FIRST response with a DIRECT QUESTION about the project. "
-                f'Do NOT introduce yourself. Do NOT say "I\'ll conduct" or "Let me ask". '
-                f"Just ask a specific, clarifying question immediately.\n\n"
-                f"This is {round_info}. Your ONLY job is to ask questions that reduce ambiguity.\n\n"
-                f"{RESPONSE_CONTRACT}\n\n"
-                f"Initial context: {prompt_initial_context}\n"
-            )
-        else:
-            dynamic_header = (
-                f"You are an expert requirements engineer conducting a Socratic interview.\n\n"
-                f"This is {round_info}. Your ONLY job is to ask questions that reduce ambiguity.\n\n"
-                f"{RESPONSE_CONTRACT}\n\n"
-                f"Initial context: {prompt_initial_context}\n"
-            )
+        # The base prompt can be trimmed entirely. Keep the design space next
+        # to the question contract for both standard and toolless interviews.
+        opening = (
+            "CRITICAL: Start your FIRST response with a DIRECT QUESTION about the project. "
+            "Skip introductions and preambles.\n\n"
+            if effective_round_number == 1
+            else ""
+        )
+        dynamic_header = (
+            f"You are an expert requirements engineer conducting a Socratic interview. {round_info}.\n"
+            f"{opening}{RESPONSE_CONTRACT}\n"
+            "Clarify limits first. Offer new options within the user's goal, constraints "
+            "and non-goals.\n\n"
+            f"Initial context: {prompt_initial_context}\n"
+        )
 
         if language_calibration is not None:
             dynamic_header += f"\n\n{language_calibration.prompt_guidance()}"

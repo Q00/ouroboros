@@ -224,10 +224,10 @@ foreach ($pair in @(
 # Read the previously configured runtime so upgrades keep the user's choice.
 function Get-SavedRuntime {
     $config = Join-Path $env:USERPROFILE '.ouroboros\config.yaml'
-    if (-not (Test-Path $config)) { return '' }
+    if (-not (Test-Path -LiteralPath $config)) { return '' }
     $supported = @('claude', 'claude_mcp', 'codex', 'opencode', 'hermes', 'gemini', 'goose', 'kiro', 'copilot', 'pi', 'gjc')
     $inOrchestrator = $false
-    foreach ($line in (Get-Content $config -ErrorAction SilentlyContinue)) {
+    foreach ($line in (Get-Content -LiteralPath $config -ErrorAction SilentlyContinue)) {
         if ($line -match '^orchestrator:\s*(#.*)?$') { $inOrchestrator = $true; continue }
         if ($inOrchestrator -and $line -and -not [char]::IsWhiteSpace($line[0])) { break }
         if ($inOrchestrator) {

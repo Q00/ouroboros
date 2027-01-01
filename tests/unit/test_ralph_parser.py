@@ -96,6 +96,22 @@ MINIMAL_TEXT = """\
 class TestParseEvolveText:
     """Test the regex parser for evolve_step text output."""
 
+    @pytest.mark.parametrize("score", [0.0, -0.0, 5e-324, 8e-5, 0.0001, 0.399, 0.799, 0.8, 1.0])
+    def test_embedded_qa_summary_round_trips_the_score(self, score: float) -> None:
+        from ouroboros.mcp.tools.qa import (
+            _determine_loop_action,
+            _format_verdict_text,
+            _parse_qa_response,
+        )
+
+        verdict = _parse_qa_response(f'{{"score": {score}}}').value
+        action = _determine_loop_action(verdict, 0.8)
+        summary = _format_verdict_text(verdict, 0.8, action, 1, "qa-session")
+        qa = parse_evolve_text(f"### QA Verdict\n{summary}")["qa"]
+
+        assert qa["score"] == score
+        assert qa["verdict"] == verdict.verdict
+
     def test_continue_action(self) -> None:
         result = parse_evolve_text(CONTINUE_TEXT)
         assert result["action"] == "continue"

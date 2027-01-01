@@ -33,6 +33,7 @@ from ouroboros.orchestrator.runner import (
     request_cancellation,
 )
 from ouroboros.orchestrator.session import SessionStatus, SessionTracker
+from tests.unit.orchestrator.cancellation_fixtures import isolated_session_leases
 
 # =============================================================================
 # Fixtures
@@ -88,12 +89,13 @@ def runner(
 
 
 @pytest.fixture(autouse=True)
-def _clean_cancellation_registry():
-    """Ensure cancellation registry is clean before/after each test."""
+def _clean_cancellation_registry(tmp_path_factory: pytest.TempPathFactory):
+    """Isolate the in-memory registry and the leases acquired by this test."""
     from ouroboros.orchestrator.runner import _cancellation_registry
 
     _cancellation_registry.clear()
-    yield
+    with isolated_session_leases(tmp_path_factory.mktemp("cancellation")):
+        yield
     _cancellation_registry.clear()
 
 

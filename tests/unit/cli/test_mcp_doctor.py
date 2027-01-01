@@ -377,7 +377,14 @@ class TestCheckLitellmImport:
 
 
 class TestCheckCodexOauthAuth:
-    def test_passes_when_codex_auth_json_exists_without_openai_key(self, tmp_path, monkeypatch):
+    @pytest.fixture(params=["missing", "directory"])
+    def codex_home_without_auth_file(self, tmp_path, request):
+        codex_home = tmp_path / "codex-home"
+        if request.param == "directory":
+            (codex_home / "auth.json").mkdir(parents=True)
+        return codex_home
+
+    def test_regular_auth_json_file_passes_without_openai_key(self, tmp_path, monkeypatch):
         codex_home = tmp_path / "codex-home"
         codex_home.mkdir()
         (codex_home / "auth.json").write_text("{}", encoding="utf-8")
@@ -395,9 +402,10 @@ class TestCheckCodexOauthAuth:
         assert "auth.json" in result.message
         assert "OPENAI_API_KEY not required" in result.message
 
-    def test_fails_when_codex_backend_active_without_auth_json(self, tmp_path, monkeypatch):
-        codex_home = tmp_path / "codex-home"
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    def test_fails_when_codex_backend_active_without_auth_json(
+        self, codex_home_without_auth_file, monkeypatch
+    ):
+        monkeypatch.setenv("CODEX_HOME", str(codex_home_without_auth_file))
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
         with (
@@ -412,10 +420,9 @@ class TestCheckCodexOauthAuth:
         assert "OPENAI_API_KEY" in result.remediation
 
     def test_passes_when_codex_backend_uses_openai_api_key_without_auth_json(
-        self, tmp_path, monkeypatch
+        self, codex_home_without_auth_file, monkeypatch
     ):
-        codex_home = tmp_path / "codex-home"
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+        monkeypatch.setenv("CODEX_HOME", str(codex_home_without_auth_file))
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
 
         with (
@@ -429,9 +436,10 @@ class TestCheckCodexOauthAuth:
         assert "API-key-backed Codex profile" in result.message
         assert "codex login" in result.remediation
 
-    def test_warns_when_codex_backend_inactive_without_auth_json(self, tmp_path, monkeypatch):
-        codex_home = tmp_path / "codex-home"
-        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    def test_warns_when_codex_backend_inactive_without_auth_json(
+        self, codex_home_without_auth_file, monkeypatch
+    ):
+        monkeypatch.setenv("CODEX_HOME", str(codex_home_without_auth_file))
 
         with (
             patch("ouroboros.cli.commands.mcp_doctor._get_runtime_backend", return_value="claude"),

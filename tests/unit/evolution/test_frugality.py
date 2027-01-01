@@ -1,5 +1,8 @@
 """Focused-evolution frugality is paired, measured, and quality-vetoed."""
 
+import os
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +19,7 @@ from ouroboros.evolution.frugality import (
     EvolutionFrugalityStatus,
     ProjectBaseline,
     build_observation,
+    capture_project_baseline,
     comparison_key,
     evaluate_observations,
     evaluate_pair,
@@ -24,6 +28,8 @@ from ouroboros.evolution.frugality import (
 )
 from ouroboros.evolution.provider_usage import ProviderUsageSummary
 from ouroboros.persistence.event_store import EventStore
+
+_POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="CR in filenames requires POSIX")
 
 
 def _observation(
@@ -159,6 +165,40 @@ def _evaluation(*passed: bool, seed: Seed | None = None) -> EvaluationSummary:
             for index, value in enumerate(passed)
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "한글",
+        "문서",
+        "문서\u3000",
+        pytest.param("repo\r", marks=_POSIX_ONLY, id="trailing-cr"),
+        pytest.param("repo\rname", marks=_POSIX_ONLY, id="embedded-cr"),
+    ],
+)
+def test_project_baseline_preserves_utf8_git_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    repo = tmp_path / name
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    subprocess.run(
+        ["git", *identity, "commit", "--allow-empty", "--no-gpg-sign", "-qm", "baseline"],
+        cwd=repo,
+        check=True,
+    )
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo).decode("ascii").strip()
+
+    # Decoding Git's UTF-8 output as CP949 raises for 한글 and silently corrupts 문서.
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp949")
+    baseline = capture_project_baseline(str(repo))
+    assert baseline.workspace_path == repo.resolve().as_posix()
+    assert baseline.git_commit == head
+    assert baseline.clean
+
+    (repo / "untracked.txt").write_text("dirty", encoding="utf-8")
+    assert not capture_project_baseline(str(repo)).clean
 
 
 def test_pair_passes_only_with_measured_savings_and_preserved_quality() -> None:

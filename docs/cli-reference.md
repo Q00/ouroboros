@@ -66,10 +66,41 @@ ouroboros [OPTIONS] COMMAND [ARGS]...
 | `seed` | Generate or inspect seed specifications |
 | `workflow-ir` | Inspect workflow intermediate representation |
 | `zcode` | Convenience wrapper for Zcode (bundles `start`, `qa`, `run` with Zcode pre-selected; for global config use `setup --runtime zcode`) |
+| `cloud` | Run a workspace-local zero-daemon workflow and export/import portable state bundles |
 
 > **Shorthand entry points:** `ooo` and `ouroboros` both launch the main CLI.
 > `ozo` is a standalone shorthand that launches only the Zcode convenience commands
 > (equivalent to `ouroboros zcode ...`).
+
+---
+
+## `ouroboros cloud`
+
+Run a deterministic host-turn workflow in a managed cloud sandbox without a
+background daemon, runtime socket, writable HOME/XDG directory, or private Git
+authentication. State is stored under `<workspace>/.ouroboros-cloud/`.
+
+From an Ouroboros checkout with the test dependencies installed, run one
+`cloud next` per planned step. Inspect the JSON `returncode` after each turn.
+Only record `passed` if that command succeeded. The CLI can report a failed
+command and still exit successfully.
+
+```bash
+ouroboros cloud init --workspace . --seed "Build a report"
+ouroboros cloud plan --workspace . 'python -m compileall -q src' 'python -m pytest tests/unit/cloud -q'
+ouroboros cloud next --workspace .
+ouroboros cloud record-evidence compilation passed --workspace . --step 0
+ouroboros cloud next --workspace .
+ouroboros cloud record-evidence tests passed --workspace . --step 1
+ouroboros cloud verify --workspace .
+```
+
+`cloud bundle export` creates a deterministic, checksum-manifested tar bundle.
+For Git workspaces it also includes an execution patch tied to the recorded
+base revision. `cloud bundle import` verifies the manifest and refuses to
+apply that patch if local `HEAD` moved or the patch no longer applies.
+Imported plans require `ouroboros cloud approve --workspace <path>` before
+`cloud next` can execute their commands.
 
 ---
 
@@ -346,6 +377,24 @@ ouroboros setup [OPTIONS]
 | `--opencode-mode TEXT` | OpenCode integration mode: `plugin` (default, recommended — bridge plugin for interactive sessions) or `subprocess` (headless/CI). Mutually exclusive — see [OpenCode runtime guide](runtime-guides/opencode.md#configuration) |
 | `--non-interactive` | Skip interactive prompts (for scripted installs) |
 | `--mcp-mode TEXT` | Codex MCP config mode: `auto` (default), `preserve`, `stdio`, or native-Windows-only explicit `http` |
+
+For Grok Build and Antigravity, setup asks which provider should handle
+interview questions, seed generation, semantic evaluation and reflection.
+Press Enter to keep the saved choice. With no saved choice, Enter or
+`--non-interactive` saves `llm.backend: deferred`. You can execute runtime
+tasks without a completion provider. A step that requests a completion will
+stop locally and explain how to configure one.
+
+Use `ouroboros setup --runtime grok --llm-backend codex --non-interactive`
+only if you want Codex to handle completions. Substitute `antigravity` for
+`grok` as needed. The setup option accepts the [configured backend values](config-reference.md#llm)
+including `deferred`. Existing files with `claude_code` may reflect an earlier
+default or a deliberate choice. To opt out, explicitly select `deferred`.
+
+Restart your MCP server with `ouroboros mcp serve` to inherit these settings.
+Check environment overrides and launcher arguments first. The repository
+`.mcp.json` passes `--runtime claude-cli --llm-backend claude_code`, which
+overrides the saved selection. Setup leaves host launchers unchanged.
 
 For Pi, setup also installs `~/.pi/agent/extensions/ouroboros-ooo-bridge.ts`.
 Restart Pi or run `/reload` and interactive Pi/roach-pi sessions can dispatch
@@ -1058,8 +1107,13 @@ Safety rules:
   an unreadable record is not evidence that the workspace is idle.
 - Dirty worktrees are never removed, even with `--force`.
 - Branches are only deleted via safe `git branch -d` (fully merged); unmerged branches always survive.
-- Without `--force`, only worktrees whose branch is fully merged are removed.
+- Without `--force`, cleanup requires the expected `ooo/*` branch to be checked
+  out and fully merged. It keeps worktrees on another branch or a detached
+  HEAD, even when the original task branch is merged.
 - State files are pruned only when the session is terminal and its worktree is gone (default: `complete` only).
+- `--dry-run` also lists state files that would become eligible when the same
+  cleanup removes their worktrees. A worktree kept for the same session ID in
+  another repository still protects the state file.
 
 **Options:**
 
@@ -1224,7 +1278,7 @@ ouroboros config show orchestrator
 
 ### `config backend`
 
-Show or switch the runtime backend by delegating to that backend's setup flow. The setup policy decides whether `llm.backend` also changes. Runtime-only backends such as Antigravity, Grok, and Zcode always update only the orchestrator runtime and preserve the existing completion backend.
+Show or switch the runtime backend by delegating to that backend's setup flow. The setup policy decides whether `llm.backend` also changes. Antigravity, Grok, and Zcode preserve an existing completion selection. With no saved selection, Grok and Antigravity defer completions.
 
 ```bash
 ouroboros config backend [BACKEND]
@@ -1309,7 +1363,9 @@ ouroboros config set models.pin true
 
 Restore the configuration before the last successful settings GUI save or
 `config set`. This is a one-step history: run the same command again to redo.
-The backup must pass configuration validation before it can be restored.
+Before swapping the files, `config undo` checks the backup's configuration
+schema and EventStore database path. If either check fails, it exits with
+status `1` and leaves both `config.yaml` and `config.yaml.bak` unchanged.
 
 ```bash
 ouroboros config undo   # Restore the previous configuration
@@ -1573,6 +1629,14 @@ path; additional packages' constraints are left to uv. `--check` remains a
 version-only query and does not inspect the installation receipt. Package upgrade
 success is reported only after the installed version has been verified.
 
+On native Windows, uv cannot replace a running `ooo.exe` or `ouroboros.exe`.
+When an upgrade is available, either launcher stops with exit code 1 before
+changing the installation. Once it exits, run the printed command in the
+same PowerShell session. It uses the tool environment's Python to run
+`-I -X utf8 -m ouroboros update` with your runtime, confirmation and
+prerelease options. This leaves the launchers free for uv to replace.
+`--check` and `--dry-run` still work directly from either launcher.
+
 Older environments without `packaging` can still start the updater, check
 versions, and upgrade unconstrained uv installations. If their receipt contains
 a root constraint or marker, validation stops before mutation with a diagnostic
@@ -1646,12 +1710,34 @@ diagnostics, see [`mcp doctor`](#mcp-doctor).
 ### `doctor install`
 
 Inspect the package, plugin, and MCP install surfaces without writing any
-file: the running package, the Codex personal plugin and its MCP launcher, the
+file: the running package, the Codex plugin and its MCP launcher, the
 Claude Code plugin and its MCP launcher, a user-level `ouroboros` entry in
 `~/.claude/mcp.json`, and the ZCode bridge plugin and launcher. Each surface is
 reported as `OK`, `WARN`, or `FAIL`, with its path, launcher, and a hint when
 one applies. A Codex or Claude Code plugin manifest whose version differs from
 the running package is a warning. The command exits with status 1 if any surface fails.
+
+For Codex, the doctor first queries the configured Codex CLI with
+`plugin list --marketplace ouroboros --json`, using the effective `CODEX_HOME`.
+The read-only query has a five-second timeout. When Codex reports an installed
+version, the doctor checks that version's snapshot in
+`$CODEX_HOME/plugins/cache/ouroboros/ouroboros` (default `~/.codex/plugins/cache/ouroboros/ouroboros`).
+It does not substitute a newer cached version when the installed snapshot is missing.
+Equivalent release spellings such as `v1.2.3` and `1.2.3` match.
+The doctor reads the snapshot's `.codex-plugin/plugin.json` and follows its relative
+`mcpServers` file path, such as `./.mcp.codex.json`; without that field it checks
+`.mcp.json`. A declared path must stay inside the plugin. A missing or invalid
+launcher is reported without falling back to another launcher or an older snapshot.
+If Codex reports the plugin as uninstalled, or the query is unavailable, the
+doctor can still inspect cached files. Without a reported installation it
+chooses the newest snapshot containing a Codex manifest, or checks the legacy
+personal-plugin files if no official snapshot is found. Successful file checks
+remain warnings and say that installation is unconfirmed or reported absent.
+A reported disabled plugin is also a warning. Invalid files still fail.
+Installation metadata and file checks do not prove that a running Codex session
+loaded that snapshot or can call its MCP tools.
+The JSON surface names remain `codex_personal_plugin` and
+`codex_personal_plugin_launcher` for compatibility.
 
 ```bash
 ouroboros doctor install [OPTIONS]
@@ -1759,6 +1845,14 @@ record; malformed CLI limits or workspace values return exit code `64`.
 
 Check local system health. The command validates configuration, checks the configured database path, verifies the effective runtime CLI is reachable after applying `OUROBOROS_AGENT_RUNTIME` / `OUROBOROS_RUNTIME` and runtime-specific `OUROBOROS_*_CLI_PATH` overrides, and confirms that credentials for the active LLM provider are present without printing key material. CLI-authenticated backends such as Copilot are reported as local CLI authentication rather than requiring an API key.
 
+When the effective completion selection is `deferred`, the credentials check
+reports an execution-only warning and skips the credentials file. Set
+`llm.backend` or `OUROBOROS_LLM_BACKEND` to a completion provider before
+starting an interview. Runtime and database errors still fail the command.
+
+For the `claude` runtime, the check also requires the Claude Agent SDK to be
+discoverable. This checks package presence without importing it or contacting a provider.
+
 For file-backed credentials, `status health` reads `credentials.yaml` as UTF-8.
 Invalid UTF-8, invalid YAML, and read failures produce fixed diagnostics without
 including parser excerpts or the underlying read exception. A credential-presence
@@ -1769,6 +1863,18 @@ ouroboros status health
 ```
 
 `status health` exits with status `0` when no check is `error`; it exits with status `1` if any check is `error`. Warnings, such as a missing database file that will be created on first run or an empty template credential value, are rendered in the table but do not fail the command.
+
+For the `codex` runtime, a nonblank `OUROBOROS_CODEX_CLI_PATH` takes precedence
+over `orchestrator.codex_cli_path`. If the override points to a missing executable,
+the check reports that path and exits with status `1`. Unset the override or leave
+it blank to use the saved path.
+
+For the `codex` LLM backend, `status health` checks for `auth.json` in one
+directory. A nonempty `CODEX_HOME` selects that directory. Otherwise the check
+uses `.codex` under `HOME` or, if `HOME` is unset or empty, under the platform
+home directory (normally `USERPROFILE` on Windows). If the file is missing or
+the home directory cannot be resolved, the check looks for `OPENAI_API_KEY`.
+It never reads the contents of `auth.json` or searches another home.
 
 **Representative Output:**
 

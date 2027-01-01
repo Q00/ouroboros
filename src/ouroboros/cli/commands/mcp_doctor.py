@@ -599,7 +599,7 @@ def check_codex_oauth_auth() -> CheckResult:
     openai_key_present = bool(os.environ.get("OPENAI_API_KEY", "").strip())
     codex_active = _codex_backend_active()
 
-    if auth_json.exists():
+    if auth_json.is_file():
         config_note = "config.toml found" if config_toml.exists() else "config.toml missing"
         key_note = "OPENAI_API_KEY present" if openai_key_present else "OPENAI_API_KEY not required"
         return CheckResult(
