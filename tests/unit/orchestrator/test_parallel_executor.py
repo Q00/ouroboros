@@ -3401,12 +3401,27 @@ def _make_executor(
         run_verify_commands=run_verify_commands,
     )
     executor._coordinator.detect_file_conflicts = MagicMock(return_value=[])
+
     executor._event_store.query_events = AsyncMock(return_value=[])
     executor._emit_workflow_progress = AsyncMock()
     executor._emit_level_started = AsyncMock()
     executor._emit_level_completed = AsyncMock()
     executor._emit_subtask_event = AsyncMock()
     return executor
+
+
+async def _cohesive_integration_review(
+    _coordinator: LevelCoordinator,
+    **kwargs: Any,
+) -> CoordinatorReview:
+    return CoordinatorReview(
+        level_number=int(kwargs["level_number"]),
+        review_summary="cohesive",
+        final_output=(
+            '{"integration_passed":true,"review_summary":"cohesive","fixes_applied":[],'
+            '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+        ),
+    )
 
 
 class _CooldownDriftRuntime:
@@ -15416,7 +15431,7 @@ class TestParallelACExecutor:
         assert blocked_completion["outcome"] == StageExecutionOutcome.BLOCKED.value
 
     @pytest.mark.asyncio
-    async def test_runs_serial_stages_in_order(self) -> None:
+    async def test_runs_serial_stages_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The executor should not dispatch the next stage until the current one finishes."""
         seed = _make_seed("Implement parser", "Implement formatter", "Wire runner")
         graph = DependencyGraph(
@@ -15427,6 +15442,7 @@ class TestParallelACExecutor:
             ),
             execution_levels=((0, 1), (2,)),
         )
+        monkeypatch.setattr(LevelCoordinator, "run_review", _cohesive_integration_review)
         executor = _make_executor()
 
         stage_one_started: set[int] = set()
@@ -15482,7 +15498,10 @@ class TestParallelACExecutor:
         assert stage_two_started_after == frozenset({0, 1})
 
     @pytest.mark.asyncio
-    async def test_consumes_stage_batches_sequentially_within_stage_boundaries(self) -> None:
+    async def test_consumes_stage_batches_sequentially_within_stage_boundaries(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Batch-aware stages should run batch-by-batch without crossing stage boundaries."""
         seed = _make_seed(
             "Build parser core",
@@ -15490,6 +15509,7 @@ class TestParallelACExecutor:
             "Assemble shared CLI",
             "Wire end-to-end runner",
         )
+        monkeypatch.setattr(LevelCoordinator, "run_review", _cohesive_integration_review)
         executor = _make_executor()
 
         execution_plan = SimpleNamespace(
@@ -15668,18 +15688,32 @@ class TestParallelACExecutor:
             },
         )
         conflict = FileConflict(file_path="src/shared.py", ac_indices=(0, 1))
+        pressure_review = CoordinatorReview(
+            level_number=1,
+            conflicts_detected=(conflict,),
+            review_summary=pressure.content,
+            final_output=(
+                '{"review_summary":"pressure observed","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+            ),
+            messages=(pressure,),
+        )
+        integration_review = CoordinatorReview(
+            level_number=2,
+            review_summary="integration is cohesive",
+            final_output=(
+                '{"integration_passed":true,"review_summary":"integration is cohesive","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+            ),
+        )
+
+        async def run_review(**kwargs: Any) -> CoordinatorReview:
+            return pressure_review if int(kwargs["level_number"]) == 1 else integration_review
+
         monkeypatch.setattr(
             LevelCoordinator,
             "run_review",
-            AsyncMock(
-                return_value=CoordinatorReview(
-                    level_number=1,
-                    conflicts_detected=(conflict,),
-                    review_summary=pressure.content,
-                    final_output=pressure.content,
-                    messages=(pressure,),
-                )
-            ),
+            AsyncMock(side_effect=run_review),
         )
         seed = _make_seed("Write shared A", "Write shared B", "Consume shared output")
         graph = DependencyGraph(
@@ -15814,10 +15848,14 @@ class TestParallelACExecutor:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("integration_enabled", [False, True])
+    @pytest.mark.parametrize("stage_conflict_resolved", [False, True])
     async def test_restored_coordinator_quota_stops_before_next_stage_provider_effect(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        integration_enabled: bool,
+        stage_conflict_resolved: bool,
     ) -> None:
         """Checkpoint replay consumes the exact pause before opening stage two."""
 
@@ -15830,17 +15868,32 @@ class TestParallelACExecutor:
         execution_id = "execution-restored-coordinator-quota"
         session_id = "session-restored-coordinator-quota"
         runtime_scope = build_level_coordinator_runtime_scope(execution_id, 1)
-        review_provider = AsyncMock(
-            return_value=CoordinatorReview(
-                level_number=1,
-                conflicts_detected=(conflict,),
-                review_summary=quota.content,
-                final_output=quota.content,
-                messages=(quota,),
-                session_scope_id=runtime_scope.aggregate_id,
-                session_state_path=runtime_scope.state_path,
-            )
+        quota_review = CoordinatorReview(
+            level_number=1,
+            conflicts_detected=(replace(conflict, resolved=stage_conflict_resolved),),
+            review_summary=quota.content,
+            final_output=quota.content,
+            messages=(quota,),
+            session_scope_id=runtime_scope.aggregate_id,
+            session_state_path=runtime_scope.state_path,
         )
+        integration_scope = build_level_coordinator_runtime_scope(execution_id, 3)
+        cohesive_integration_review = CoordinatorReview(
+            level_number=3,
+            conflicts_detected=(
+                FileConflict(file_path="(assembled product)", ac_indices=(0, 1, 2))
+                if stage_conflict_resolved
+                else conflict,
+            ),
+            review_summary="integration is cohesive",
+            final_output=(
+                '{"integration_passed":true,"review_summary":"integration is cohesive","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+            ),
+            session_scope_id=integration_scope.aggregate_id,
+            session_state_path=integration_scope.state_path,
+        )
+        review_provider = AsyncMock(side_effect=[quota_review, cohesive_integration_review])
         monkeypatch.setattr(LevelCoordinator, "run_review", review_provider)
         seed = _make_seed("Write shared A", "Write shared B", "Consume shared output")
         graph = DependencyGraph(
@@ -15871,6 +15924,7 @@ class TestParallelACExecutor:
                     final_message="done",
                 )
 
+            executor._enable_integration_ownership = integration_enabled
             executor._coordinator.detect_file_conflicts = MagicMock(
                 side_effect=lambda results: (
                     [conflict] if {result.ac_index for result in results} == {0, 1} else []
@@ -15911,6 +15965,7 @@ class TestParallelACExecutor:
         assert first_checkpoint.is_ok
         assert first_checkpoint.value is not None
         assert first_checkpoint.value.state["completed_levels"] == 1
+        assert ("integration_conflict_files" in first_checkpoint.value.state) is integration_enabled
 
         async def replay_query(*_args: Any, **kwargs: Any) -> list[BaseEvent]:
             event_type = kwargs.get("event_type")
@@ -15966,11 +16021,44 @@ class TestParallelACExecutor:
         assert len(consumed_events) == 1
         assert consumed_events[0].data == published_owner
 
-        replay_events = [*first_events, consumed_events[0]]
+        published_events = [call.args[0] for call in published._event_store.append.await_args_list]
+        integration_events = [
+            event
+            for event in published_events
+            if event.type in {"execution.coordinator.started", "execution.coordinator.completed"}
+        ]
+        if integration_enabled:
+            assert [(event.type, event.aggregate_id) for event in integration_events] == [
+                ("execution.coordinator.started", f"{execution_id}:l2:coord"),
+                ("execution.coordinator.completed", f"{execution_id}:l2:coord"),
+            ]
+            expected_conflict = (
+                FileConflict(file_path="(assembled product)", ac_indices=(0, 1, 2))
+                if stage_conflict_resolved
+                else conflict
+            )
+            assert integration_events[0].data["conflicts"] == [
+                {
+                    "file_path": expected_conflict.file_path,
+                    "ac_indices": list(expected_conflict.ac_indices),
+                }
+            ]
+            assert (
+                integration_events[1].data["conflicts_detected"][0]["file_path"]
+                == expected_conflict.file_path
+            )
+        else:
+            assert integration_events == []
+        replay_events = [*first_events, *published_events]
 
         async def consumed_query(*_args: Any, **kwargs: Any) -> list[BaseEvent]:
             event_type = kwargs.get("event_type")
-            return [event for event in replay_events if event.type == event_type]
+            aggregate_id = kwargs.get("aggregate_id")
+            return [
+                event
+                for event in replay_events
+                if event.type == event_type and event.aggregate_id == aggregate_id
+            ]
 
         after_consumption_crash = _make_executor(run_verify_commands=False)
         after_consumption_crash._checkpoint_store = checkpoint_store
@@ -15981,7 +16069,10 @@ class TestParallelACExecutor:
         assert crash_effects == []
         assert crash_result.recoverable_coordinator_pause is None
         assert len(crash_result.stages) == 0
-        assert review_provider.await_count == 1
+        assert review_provider.await_count == 1 + int(integration_enabled)
+        if integration_enabled:
+            assert crash_result.integration_ownership is not None
+            assert crash_result.integration_ownership.status.value == "cohesive"
 
     @pytest.mark.asyncio
     async def test_coordinator_pause_consumption_rejects_mismatched_owner(self) -> None:
@@ -16108,10 +16199,25 @@ class TestParallelACExecutor:
                 ),
             ),
         )
+        integration_review = replace(
+            coordinator_review,
+            level_number=2,
+            fixes_applied=(),
+            final_output=(
+                '{"integration_passed":true,"review_summary":"cohesive","fixes_applied":[],'
+                '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+            ),
+            session_scope_id="level_2_coordinator",
+            session_state_path=".ouroboros/execution_runtime/level_2_coordinator/session.json",
+        )
+
+        async def run_review(**kwargs: Any) -> CoordinatorReview:
+            return integration_review if kwargs["level_number"] == 2 else coordinator_review
+
         monkeypatch.setattr(
             LevelCoordinator,
             "run_review",
-            AsyncMock(return_value=coordinator_review),
+            AsyncMock(side_effect=run_review),
         )
         executor = _make_executor()
         executor._coordinator.detect_file_conflicts = MagicMock(
@@ -16151,7 +16257,10 @@ class TestParallelACExecutor:
             event for event in appended_events if event.type == "execution.ac.attempt_judged"
         ]
         coordinator_events = [
-            event for event in appended_events if event.type.startswith("execution.coordinator.")
+            event
+            for event in appended_events
+            if event.type.startswith("execution.coordinator.")
+            and event.aggregate_id == "exec_coord_scope:l0:coord"
         ]
 
         assert result.success_count == 2
@@ -16190,9 +16299,11 @@ class TestParallelACExecutor:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("integration_enabled", [False, True])
     async def test_coordinator_persists_all_post_effect_conflicts_without_fixed_cap(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        integration_enabled: bool,
     ) -> None:
         """A valid stage result population stays serializable after provider effects."""
 
@@ -16215,7 +16326,13 @@ class TestParallelACExecutor:
                 duration_seconds=1.0,
                 session_scope_id=runtime_scope.aggregate_id,
                 session_state_path=runtime_scope.state_path,
-                final_output="coordinator final output",
+                final_output=(
+                    '{"integration_passed":true,"review_summary":"complete","fixes_applied":[],'
+                    '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                    if level_number == 2
+                    else '{"review_summary":"complete","fixes_applied":[],'
+                    '"warnings_for_next_level":[],"conflicts_resolved":[]}'
+                ),
             )
 
         monkeypatch.setattr(LevelCoordinator, "run_review", run_review)
@@ -16228,6 +16345,7 @@ class TestParallelACExecutor:
             execution_levels=((0, 1),),
         )
         executor = _make_executor()
+        executor._enable_integration_ownership = integration_enabled
         executor._coordinator.detect_file_conflicts = LevelCoordinator.detect_file_conflicts
 
         async def execute_ac(**kwargs: Any) -> ACExecutionResult:
@@ -16260,15 +16378,39 @@ class TestParallelACExecutor:
             }
         ]
         assert result.success_count == 2
-        assert len(coordinator_events) == 2
-        assert coordinator_events[0].data["conflict_count"] == len(conflict_paths)
-        assert len(coordinator_events[0].data["conflicts"]) == len(conflict_paths)
-        assert len(coordinator_events[1].data["conflicts_detected"]) == len(conflict_paths)
+        assert len(coordinator_events) == 2 + 2 * int(integration_enabled)
+        for stage_index in range(1 + int(integration_enabled)):
+            started, completed = coordinator_events[2 * stage_index : 2 * stage_index + 2]
+            expected_id = f"execution-conflict-population:l{stage_index}:coord"
+            assert (started.type, started.aggregate_id) == (
+                "execution.coordinator.started",
+                expected_id,
+            )
+            assert (completed.type, completed.aggregate_id) == (
+                "execution.coordinator.completed",
+                expected_id,
+            )
+            assert started.data["conflict_count"] == len(conflict_paths)
+            assert {item["file_path"] for item in started.data["conflicts"]} == set(conflict_paths)
+            assert {item["file_path"] for item in completed.data["conflicts_detected"]} == set(
+                conflict_paths
+            )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("integration_enabled", "provider_error"),
+        [
+            (False, None),
+            (True, None),
+            (True, {"subtype": "error"}),
+            (True, {"subtype": "error_during_execution", "is_error": True}),
+        ],
+    )
     async def test_completed_coordinator_event_restores_without_repeating_provider_effect(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        integration_enabled: bool,
+        provider_error: dict[str, object] | None,
     ) -> None:
         """The full started/completed population is the no-checkpoint replay owner."""
 
@@ -16306,7 +16448,36 @@ class TestParallelACExecutor:
             session_state_path=runtime_scope.state_path,
             final_output="coordinator final output",
         )
-        review_provider = AsyncMock(return_value=completed_review)
+        integration_scope = build_level_coordinator_runtime_scope(execution_id, 2)
+        integration_review = CoordinatorReview(
+            level_number=2,
+            conflicts_detected=(FileConflict(file_path="(assembled product)", ac_indices=(0, 1)),),
+            review_summary="Verified /users/{id}",
+            final_output=(
+                '{"integration_passed":true,"review_summary":"Verified /users/{id}",'
+                '"fixes_applied":[],"warnings_for_next_level":[],'
+                '"conflicts_resolved":[]}'
+            ),
+            session_scope_id=integration_scope.aggregate_id,
+            session_state_path=integration_scope.state_path,
+        )
+
+        if provider_error is not None:
+            integration_review = replace(
+                integration_review,
+                messages=(
+                    AgentMessage(
+                        type="result", content=integration_review.final_output, data=provider_error
+                    ),
+                ),
+            )
+
+        async def review_side_effect(**kwargs: Any) -> CoordinatorReview:
+            if int(kwargs["level_number"]) == 1:
+                return completed_review
+            return integration_review
+
+        review_provider = AsyncMock(side_effect=review_side_effect)
         monkeypatch.setattr(LevelCoordinator, "run_review", review_provider)
 
         async def execute_ac(**kwargs: Any) -> ACExecutionResult:
@@ -16320,10 +16491,11 @@ class TestParallelACExecutor:
             )
 
         first = _make_executor(reasoning_effort="low")
+        first._enable_integration_ownership = integration_enabled
         first._event_store.query_events = AsyncMock(return_value=[])
         first._coordinator.detect_file_conflicts = MagicMock(return_value=[conflict])
         first._execute_single_ac = execute_ac  # type: ignore[method-assign]
-        await first.execute_parallel(
+        original = await first.execute_parallel(
             seed=seed,
             execution_plan=graph.to_execution_plan(),
             session_id=session_id,
@@ -16335,9 +16507,15 @@ class TestParallelACExecutor:
 
         async def replay_query(*_args: Any, **kwargs: Any) -> list[BaseEvent]:
             event_type = kwargs.get("event_type")
-            return [event for event in first_events if event.type == event_type]
+            aggregate_id = kwargs.get("aggregate_id")
+            return [
+                event
+                for event in first_events
+                if event.type == event_type and event.aggregate_id == aggregate_id
+            ]
 
         resumed = _make_executor(reasoning_effort="low")
+        resumed._enable_integration_ownership = integration_enabled
         resumed._event_store.query_events = AsyncMock(side_effect=replay_query)
         resumed._coordinator.detect_file_conflicts = MagicMock(return_value=[conflict])
         resumed._execute_single_ac = execute_ac  # type: ignore[method-assign]
@@ -16350,7 +16528,16 @@ class TestParallelACExecutor:
             system_prompt="test",
         )
 
-        assert review_provider.await_count == 1
+        assert review_provider.await_count == 1 + int(integration_enabled)
+        if integration_enabled:
+            for run in (original, replayed):
+                assert run.integration_ownership is not None
+                assert run.all_succeeded is (provider_error is None)
+                if provider_error is None:
+                    assert run.integration_ownership.status.value == "cohesive"
+                else:
+                    assert run.integration_ownership.status.value == "failed"
+                    assert "provider error result" in run.integration_ownership.error
         assert resumed._coordinator._reasoning_effort == "low"
         assert replayed.stages[0].coordinator_review is not None
         assert replayed.stages[0].coordinator_review.review_summary == "Reconciled shared.py once"

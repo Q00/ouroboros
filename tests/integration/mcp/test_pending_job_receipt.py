@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import FrozenInstanceError, dataclass
+from dataclasses import FrozenInstanceError, dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -107,10 +108,17 @@ async def pending_launch(
         assert await store.query_events(aggregate_type="job") == []
         observations = await store.query_events(aggregate_type="job_receipt")
         assert observations[0].event_version == 1
+        private_request = json.loads(spawn.call_args.args[0].read_text())
         assert observations[0].data == {
             "worker_pid": process.pid,
             "startup_timeout_seconds": 0.1,
+            "request_tool_name": "ouroboros_start_auto",
+            "launch_token_digest": hashlib.sha256(
+                private_request["launch_token"].encode("ascii")
+            ).hexdigest(),
         }
+        assert private_request["launch_token"] not in json.dumps(observations[0].data)
+        assert private_request["launch_token"] not in json.dumps(error.details)
         yield _PendingLaunch(store, manager, error.details, process, spawn, work, managers)
     finally:
         for item in reversed(managers):
@@ -724,3 +732,438 @@ async def test_late_worker_acceptance_supersedes_pending_receipt_without_duplica
             assert completed.value.content[0].text == "Finished once"
     finally:
         release.set()
+
+
+def _late_rejection(launch: _PendingLaunch, *, is_retriable: bool = True, **changes: Any) -> Path:
+    request_path = launch.spawn.call_args.args[0]
+    request = json.loads(request_path.read_text())
+    status = {
+        "state": "rejected",
+        "worker_pid": launch.process.pid,
+        "job_id": launch.job_id,
+        "request_tool_name": request["tool_name"],
+        "launch_token": request["launch_token"],
+        "rejection": detached_jobs.encode_tool_error_rejection(
+            MCPToolError(
+                "private rejection prose",
+                tool_name="private_tool",
+                error_code="private_error_code",
+                details={"password": "private detail"},
+                is_retriable=is_retriable,
+            )
+        ),
+    }
+    status.update(changes)
+    detached_jobs.write_private_json(
+        detached_jobs.status_path_for(request_path), status, exclusive=False
+    )
+    return request_path
+
+
+def _assert_rejected(result: Any, job_id: str, *, is_retriable: bool = True) -> None:
+    assert result.is_ok
+    assert result.value.is_error is True
+    assert result.value.meta["job_id"] == job_id
+    assert result.value.meta["status"] == "failed"
+    assert result.value.meta["is_terminal"] is True
+    assert result.value.meta["acceptance_confirmed"] is False
+    assert result.value.meta["error_code"] == "detached_job_start_rejected"
+    assert result.value.meta["is_retriable"] is is_retriable
+    wire = result.value.text_content + json.dumps(result.value.meta)
+    assert "private rejection prose" not in wire
+    assert "private detail" not in wire
+    assert "private_error_code" not in wire
+
+
+@pytest.mark.parametrize("handler_type", _READ_HANDLERS)
+@pytest.mark.parametrize("is_retriable", [False, True])
+async def test_late_rejection_is_consumed_and_replayed_after_accepting_manager_restart(
+    pending_launch: _PendingLaunch, handler_type: Any, is_retriable: bool
+) -> None:
+    launch = pending_launch
+    request_path = _late_rejection(launch, is_retriable=is_retriable)
+    status_path = detached_jobs.status_path_for(request_path)
+    fresh = JobManager(launch.store, durable_jobs=True)
+    launch.managers.append(fresh)
+
+    result = await handler_type(event_store=launch.store, job_manager=fresh).handle(
+        {"job_id": launch.job_id}
+    )
+
+    _assert_rejected(result, launch.job_id, is_retriable=is_retriable)
+    assert not request_path.exists()
+    assert not status_path.exists()
+    assert await launch.store.query_events(aggregate_type="job") == []
+    events = await launch.store.query_events(aggregate_type="job_receipt")
+    assert len(events) == 2
+    terminal = next(event for event in events if event.type == "mcp.job.start_rejection_observed")
+    assert set(terminal.data) == {
+        "worker_pid",
+        "startup_timeout_seconds",
+        "request_tool_name",
+        "launch_token_digest",
+        "is_retriable",
+    }
+    assert "private" not in json.dumps(terminal.data)
+    # The original manager may have cached pending state before another consumer settled it.
+    for reader in _READ_HANDLERS:
+        replay = await reader(event_store=launch.store, job_manager=launch.manager).handle(
+            {"job_id": launch.job_id}
+        )
+        _assert_rejected(replay, launch.job_id, is_retriable=is_retriable)
+    assert await launch.store.count_events() == 2
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"launch_token": "f" * 64},
+        {"launch_token": None},
+        {"worker_pid": 17},
+        {"job_id": "job_other"},
+        {"request_tool_name": "ouroboros_start_other"},
+        {"rejection": {"unsafe": "malformed"}},
+        {"extra": "unexpected"},
+    ],
+)
+async def test_unbound_or_malformed_late_rejection_remains_private_and_pending(
+    pending_launch: _PendingLaunch, changes: dict[str, Any]
+) -> None:
+    launch = pending_launch
+    request_path = _late_rejection(launch, **changes)
+    result = await JobStatusHandler(event_store=launch.store, job_manager=launch.manager).handle(
+        {"job_id": launch.job_id}
+    )
+    _assert_pending(result, launch.job_id)
+    assert request_path.exists()
+    assert detached_jobs.status_path_for(request_path).exists()
+    assert await launch.store.count_events() == 1
+
+
+async def test_failed_terminal_observation_write_preserves_private_rejection_for_retry(
+    pending_launch: _PendingLaunch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = pending_launch
+    request_path = _late_rejection(launch)
+    original = launch.store.append_durable
+    monkeypatch.setattr(
+        launch.store, "append_durable", AsyncMock(side_effect=PersistenceError("failed"))
+    )
+    handler = JobStatusHandler(event_store=launch.store, job_manager=launch.manager)
+    pending = await handler.handle({"job_id": launch.job_id})
+    _assert_pending(pending, launch.job_id)
+    assert detached_jobs.status_path_for(request_path).exists()
+    monkeypatch.setattr(launch.store, "append_durable", original)
+    settled = await handler.handle({"job_id": launch.job_id})
+    _assert_rejected(settled, launch.job_id)
+    assert not detached_jobs.status_path_for(request_path).exists()
+
+
+async def test_older_pending_observation_cannot_authorize_private_status_consumption(
+    pending_launch: _PendingLaunch,
+) -> None:
+    launch = pending_launch
+    request_path = _late_rejection(launch)
+    # A distinct historical observation has no launch capability binding.
+    old_id = "job_old_observation"
+    await launch.store.append(
+        BaseEvent(
+            type="mcp.job.acceptance_pending_observed",
+            aggregate_type="job_receipt",
+            aggregate_id=old_id,
+            data={"worker_pid": launch.process.pid, "startup_timeout_seconds": 0.1},
+        )
+    )
+    status = json.loads(detached_jobs.status_path_for(request_path).read_text())
+    status["job_id"] = old_id
+    old_path = detached_jobs.request_path_for(old_id)
+    detached_jobs.write_private_json(
+        detached_jobs.status_path_for(old_path), status, exclusive=False
+    )
+    result = await JobStatusHandler(event_store=launch.store, job_manager=launch.manager).handle(
+        {"job_id": old_id}
+    )
+    _assert_pending(result, old_id)
+    assert detached_jobs.status_path_for(old_path).exists()
+
+
+async def test_delayed_pending_write_cannot_reopen_same_launch_rejection(
+    pending_launch: _PendingLaunch,
+) -> None:
+    launch = pending_launch
+    stale = launch.manager.pending_receipts.get(launch.job_id)
+    _late_rejection(launch)
+    handler = JobStatusHandler(event_store=launch.store, job_manager=launch.manager)
+    _assert_rejected(await handler.handle({"job_id": launch.job_id}), launch.job_id)
+    await launch.manager.pending_receipts.persist(stale)
+    fresh = JobManager(launch.store, durable_jobs=True)
+    launch.managers.append(fresh)
+    replay = await JobStatusHandler(event_store=launch.store, job_manager=fresh).handle(
+        {"job_id": launch.job_id}
+    )
+    _assert_rejected(replay, launch.job_id)
+
+
+async def test_committed_rejection_can_finish_cleanup_after_consumer_cancellation(
+    pending_launch: _PendingLaunch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = pending_launch
+    request_path = _late_rejection(launch)
+    original = launch.store.append_durable
+
+    async def commit_then_cancel(event: BaseEvent, **kwargs: Any) -> Any:
+        result = await original(event, **kwargs)
+        if event.type == "mcp.job.start_rejection_observed":
+            raise asyncio.CancelledError
+        return result
+
+    monkeypatch.setattr(launch.store, "append_durable", commit_then_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await JobStatusHandler(event_store=launch.store, job_manager=launch.manager).handle(
+            {"job_id": launch.job_id}
+        )
+    assert detached_jobs.status_path_for(request_path).exists()
+    monkeypatch.setattr(launch.store, "append_durable", original)
+    fresh = JobManager(launch.store, durable_jobs=True)
+    launch.managers.append(fresh)
+    replay = await JobStatusHandler(event_store=launch.store, job_manager=fresh).handle(
+        {"job_id": launch.job_id}
+    )
+    _assert_rejected(replay, launch.job_id)
+    assert not detached_jobs.status_path_for(request_path).exists()
+    assert await launch.store.query_events(aggregate_type="job") == []
+
+
+async def test_windows_redirector_late_rejection_still_requires_matching_digest(
+    pending_launch: _PendingLaunch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    launch = pending_launch
+    request_path = _late_rejection(launch, worker_pid=launch.process.pid + 1)
+    # Change only the detached module's platform view; pathlib retains the host's actual OS.
+    monkeypatch.setattr(detached_jobs, "os", SimpleNamespace(name="nt"))
+    result = await JobStatusHandler(event_store=launch.store, job_manager=launch.manager).handle(
+        {"job_id": launch.job_id}
+    )
+    _assert_rejected(result, launch.job_id)
+    assert not detached_jobs.status_path_for(request_path).exists()
+
+
+async def test_real_worker_rejection_after_parent_timeout_has_a_pending_consumer(
+    pending_launch: _PendingLaunch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from ouroboros.core.types import Result
+    from ouroboros.mcp import detached_worker
+
+    launch = pending_launch
+    request_path = launch.spawn.call_args.args[0]
+    manager = MagicMock(spec=JobManager)
+    manager.get_snapshot = AsyncMock(side_effect=ValueError("not accepted"))
+    handler = AsyncMock(
+        return_value=Result.err(
+            MCPToolError(
+                "private rejection prose",
+                details={"password": "private detail"},
+                is_retriable=True,
+            )
+        )
+    )
+    server = SimpleNamespace(
+        job_manager=manager,
+        _tool_handlers={"ouroboros_start_auto": SimpleNamespace(handle=handler)},
+        shutdown=AsyncMock(),
+    )
+    monkeypatch.setattr(detached_worker, "create_ouroboros_server", lambda **_kwargs: server)
+
+    class WorkerOS:
+        def getpid(self):
+            return launch.process.pid
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    monkeypatch.setattr(detached_worker, "os", WorkerOS())
+
+    assert await detached_worker.run_worker(request_path) == 1
+    assert detached_jobs.status_path_for(request_path).exists()
+    result = await JobStatusHandler(event_store=launch.store, job_manager=launch.manager).handle(
+        {"job_id": launch.job_id}
+    )
+    _assert_rejected(result, launch.job_id)
+    assert not detached_jobs.status_path_for(request_path).exists()
+    assert await launch.store.query_events(aggregate_type="job") == []
+
+
+async def test_rejected_observation_replays_in_a_fresh_process_after_artifact_cleanup(
+    pending_launch: _PendingLaunch,
+) -> None:
+    launch = pending_launch
+    request_path = _late_rejection(launch)
+    result = await JobStatusHandler(event_store=launch.store, job_manager=launch.manager).handle(
+        {"job_id": launch.job_id}
+    )
+    _assert_rejected(result, launch.job_id)
+    assert not detached_jobs.status_path_for(request_path).exists()
+    await launch.manager.drain(grace_seconds=0.1)
+    await launch.store.close()
+    script = """
+import asyncio, json, sys
+from ouroboros.mcp.job_manager import JobManager
+from ouroboros.mcp.tools.job_handlers import JobStatusHandler, JobWaitHandler, JobResultHandler
+from ouroboros.persistence.event_store import EventStore
+async def main():
+    store = EventStore(sys.argv[1])
+    manager = JobManager(store, durable_jobs=True)
+    try:
+        for handler in (JobStatusHandler, JobWaitHandler, JobResultHandler):
+            result = await handler(event_store=store, job_manager=manager).handle({'job_id': sys.argv[2]})
+            assert result.is_ok and result.value.is_error
+            assert result.value.meta['status'] == 'failed'
+            assert result.value.meta['acceptance_confirmed'] is False
+            assert result.value.meta['error_code'] == 'detached_job_start_rejected'
+        print('SAFE_REJECTION_REPLAY')
+    finally:
+        await store.close()
+asyncio.run(main())
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        launch.store.database_url,
+        launch.job_id,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.returncode == 0, stderr.decode()
+    assert stdout.decode().strip() == "SAFE_REJECTION_REPLAY"
+
+
+async def test_memory_only_pending_identity_is_durable_before_rejection_cleanup(
+    pending_launch: _PendingLaunch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = pending_launch
+    original = launch.store.append_durable
+    monkeypatch.setattr(
+        launch.store, "append_durable", AsyncMock(side_effect=PersistenceError("failed"))
+    )
+    with pytest.raises(MCPToolError) as raised:
+        await background.start_background_tool_job(
+            **_start_arguments(launch.manager, launch.store, launch.work)
+        )
+    memory = _PendingLaunch(
+        launch.store,
+        launch.manager,
+        raised.value.details,
+        launch.process,
+        launch.spawn,
+        launch.work,
+        launch.managers,
+    )
+    assert memory.receipt["pending_receipt_persisted"] is False
+    request_path = _late_rejection(memory)
+    handler = JobStatusHandler(event_store=launch.store, job_manager=launch.manager)
+    # Retrying the failed identity write still cannot authorize cleanup.
+    _assert_pending(await handler.handle({"job_id": memory.job_id}), memory.job_id)
+    assert detached_jobs.status_path_for(request_path).exists()
+    monkeypatch.setattr(launch.store, "append_durable", original)
+    _assert_rejected(await handler.handle({"job_id": memory.job_id}), memory.job_id)
+    assert not detached_jobs.status_path_for(request_path).exists()
+    events = await launch.store.query_events(
+        aggregate_type="job_receipt", aggregate_id=memory.job_id
+    )
+    assert {event.type for event in events} == {
+        "mcp.job.acceptance_pending_observed",
+        "mcp.job.start_rejection_observed",
+    }
+    fresh = JobManager(launch.store, durable_jobs=True)
+    launch.managers.append(fresh)
+    replay = await JobStatusHandler(event_store=launch.store, job_manager=fresh).handle(
+        {"job_id": memory.job_id}
+    )
+    _assert_rejected(replay, memory.job_id)
+
+
+async def test_concurrent_rejection_consumers_commit_one_bound_terminal_observation(
+    pending_launch: _PendingLaunch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ouroboros.mcp.job_read_state import PendingJobReceipts
+
+    launch = pending_launch
+    request_path = _late_rejection(launch)
+    read_original = PendingJobReceipts.read
+    persist_original = PendingJobReceipts.persist
+    reads = writes = 0
+    both_read = asyncio.Event()
+    both_writing = asyncio.Event()
+
+    async def synchronized_read(self, job_id):
+        nonlocal reads
+        receipt = await read_original(self, job_id)
+        if receipt is not None and receipt.rejection_retriable is None:
+            reads += 1
+            if reads == 2:
+                both_read.set()
+            await asyncio.wait_for(both_read.wait(), 2)
+        return receipt
+
+    async def synchronized_persist(self, receipt):
+        nonlocal writes
+        if receipt.rejection_retriable is not None:
+            writes += 1
+            if writes == 2:
+                both_writing.set()
+            await asyncio.wait_for(both_writing.wait(), 2)
+        await persist_original(self, receipt)
+
+    monkeypatch.setattr(PendingJobReceipts, "read", synchronized_read)
+    monkeypatch.setattr(PendingJobReceipts, "persist", synchronized_persist)
+    managers = [JobManager(launch.store, durable_jobs=True) for _ in range(2)]
+    launch.managers.extend(managers)
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(
+                JobStatusHandler(event_store=launch.store, job_manager=manager).handle(
+                    {"job_id": launch.job_id}
+                )
+                for manager in managers
+            )
+        ),
+        5,
+    )
+    for result in results:
+        _assert_rejected(result, launch.job_id)
+    events = await launch.store.query_events(
+        event_type="mcp.job.start_rejection_observed",
+        aggregate_id=launch.job_id,
+    )
+    assert len(events) == 1
+    assert not detached_jobs.status_path_for(request_path).exists()
+    assert await launch.store.query_events(aggregate_type="job") == []
+
+
+async def test_bound_terminal_id_collision_requires_equivalent_safe_payload(
+    pending_launch: _PendingLaunch,
+) -> None:
+    launch = pending_launch
+    observations = launch.manager.pending_receipts
+    receipt = observations.get(launch.job_id)
+    await observations.persist(replace(receipt, rejection_retriable=True))
+    with pytest.raises(PersistenceError):
+        await observations.persist(replace(receipt, rejection_retriable=False))
+    events = await launch.store.query_events(
+        event_type="mcp.job.start_rejection_observed",
+        aggregate_id=launch.job_id,
+    )
+    assert len(events) == 1
+    assert events[0].data["is_retriable"] is True

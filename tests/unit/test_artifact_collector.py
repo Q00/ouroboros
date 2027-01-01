@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 from pathlib import Path
 import tempfile
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -228,6 +230,51 @@ def test_complete_reported_paths_preserve_spaces_and_quotes(tmp_path, prefix, na
         f"- {prefix} {quote}{source}{quote}\nBash: check", str(tmp_path)
     )
     assert paths == [str(source)]
+
+
+def test_reported_file_takes_priority_over_newer_files(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "main file.py"
+    source.write_text("x = 1", encoding="utf-8")
+    notes = tmp_path / "notes.txt"
+    notes.write_text("unrelated", encoding="utf-8")
+    os.utime(source, (100, 100))
+    os.utime(notes, (200, 200))
+    monkeypatch.setattr(artifact_collector_module, "MAX_TOTAL_CHARS", 8)
+
+    for report in (f'Write: "{source}"', f"Edit: {source.as_posix()}"):
+        bundle = ArtifactCollector().collect(report, project_dir=str(tmp_path))
+        assert [(Path(f.file_path), f.content) for f in bundle.files] == [(source, "x = 1")]
+
+
+@pytest.mark.parametrize("root", [r"C:\project", "C:\\"])
+def test_windows_reports_are_checked_before_filesystem_access(root: str) -> None:
+    source = "C:/project/main file.py"
+    rejected = [
+        r"C:source.py",
+        r"\project\source.py",
+        r"D:\project\source.py",
+        r"\\server\share\file.py",
+        "//server/share/file.py",
+        r"\\?\C:\project\source.py",
+        r"\\.\C:\project\source.py",
+        r"C:\project\..\source.py",
+        r"C:\project\source.py:stream",
+        r"C:\project\credentials.json.",
+        r"C:\project\.env",
+    ]
+    if root != "C:\\":
+        rejected.append(r"C:\project-sibling\source.py")
+    report = "\n".join(f'Write: "{path}"' for path in [*rejected, source])
+    report += "\nWrite: C:/project/other.py "
+    # Use Windows path semantics on every host without probing a real share.
+    with patch.object(artifact_collector_module, "os") as windows:
+        windows.name = "nt"
+        windows.path = Mock(wraps=ntpath)
+        windows.path.realpath.side_effect = ntpath.normpath
+        windows.path.isfile.return_value = True
+        assert ArtifactCollector()._extract_file_paths(report, root) == [source]
+    assert windows.path.realpath.call_args_list == [call(root), call(source)]
+    windows.path.isfile.assert_called_once_with(source)
 
 
 @pytest.mark.parametrize("suffix", [" trailing explanation", '"', "\tinvalid"])

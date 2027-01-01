@@ -11,6 +11,7 @@ https://github.com/Yeachan-Heo/oh-my-codex/commit/6fd5471
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 import json
 import math
 import re
@@ -543,6 +544,15 @@ def _determine_loop_action(verdict: QAVerdict, pass_threshold: float) -> str:
     return "escalate"
 
 
+def _format_qa_number(value: float) -> str:
+    """Preserve the verdict value in the unsigned decimal syntax read by scripts/ralph.py."""
+    rounded = f"{value:z.2f}"  # Display either sign of zero as 0.00.
+    if float(rounded) == value:
+        return rounded
+    # Expand exponents without introducing digits from the binary representation.
+    return format(Decimal(str(value)), "f")
+
+
 def _format_verdict_text(
     verdict: QAVerdict,
     pass_threshold: float,
@@ -556,9 +566,9 @@ def _format_verdict_text(
         f"QA Verdict [Iteration {iteration}]",
         "=" * 60,
         f"Session: {qa_session_id}",
-        f"Score: {verdict.score:.2f} / 1.00 [{status_label}]",
+        f"Score: {_format_qa_number(verdict.score)} / 1.00 [{status_label}]",
         f"Verdict: {verdict.verdict}",
-        f"Threshold: {pass_threshold:.2f}",
+        f"Threshold: {_format_qa_number(pass_threshold)}",
         "",
     ]
 

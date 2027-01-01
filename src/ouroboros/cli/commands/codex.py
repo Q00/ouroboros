@@ -21,6 +21,7 @@ from typing import Annotated, Any, cast
 from rich.markup import escape
 import typer
 
+from ouroboros.cli import windows_codex_mcp
 from ouroboros.cli.formatters.panels import print_error, print_success, print_warning
 from ouroboros.codex import install_codex_artifacts, resolve_codex_home
 from ouroboros.package_profiles import UVX_PYTHON_FLOOR
@@ -791,12 +792,21 @@ def _check_mcp_runtime_dependency_surface(
             failures=failures,
         )
         if check_local_import and importlib.util.find_spec("mcp") is None:
-            failures.append(
-                "current `ouroboros` environment cannot import `mcp`; replace the direct "
-                "launcher with `ouroboros setup --runtime codex --mcp-mode stdio`, or "
-                "reinstall for direct Codex MCP usage with "
-                "`uv tool install --force 'ouroboros-ai[mcp]'`"
-            )
+            if windows_codex_mcp.is_native_windows():
+                repair = (
+                    "install the `ouroboros-ai[mcp]` profile. On native Windows, run "
+                    "`ouroboros setup --runtime codex --mcp-mode http`, then start the "
+                    "loopback server with the printed command before opening Codex Desktop. "
+                    "Alternatively, use WSL 2."
+                )
+            else:
+                repair = (
+                    "replace the direct launcher with "
+                    "`ouroboros setup --runtime codex --mcp-mode stdio`, or "
+                    "reinstall for direct Codex MCP usage with "
+                    "`uv tool install --force 'ouroboros-ai[mcp]'`"
+                )
+            failures.append(f"current `ouroboros` environment cannot import `mcp`; {repair}")
         return
 
     if _command_is_current_python(command):

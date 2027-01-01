@@ -23,6 +23,9 @@ def print_setup_completion(console: Console, runtime: str) -> None:
     console.print("\n[dim]Next steps:[/dim]")
     if runtime in {"host", "host_dispatch"}:
         console.print("  In your MCP host chat, type: ooo run")
+    elif runtime in {"grok", "grok_cli", "grok_build", "antigravity", "agy"}:
+        console.print("  ouroboros mcp serve")
+        console.print("  ouroboros init start requires a configured completion provider.")
     else:
         console.print('  ouroboros init start "your idea here"')
         console.print("  ouroboros run workflow seed.yaml")

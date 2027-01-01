@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -17,7 +18,7 @@ _FAKE = Path(__file__).parents[2] / "fixtures" / "fake_copilot_acp.py"
 def client(tmp_path: Path, mode: str = "normal", **kwargs: object) -> CopilotAcpClient:
     permissions = CopilotAcpPermissions.for_task(str(tmp_path), "acceptEdits", ["Bash"])
     return CopilotAcpClient(
-        [str(_FAKE), "--acp", "--stdio"],
+        [sys.executable, str(_FAKE), "--acp", "--stdio"],
         cwd=str(tmp_path),
         env={
             **os.environ,

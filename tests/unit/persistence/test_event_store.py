@@ -1561,6 +1561,13 @@ class TestEventStoreAppend:
                 }
             )
 
+    @pytest.mark.parametrize("invalid_batch", [None, "", b"", bytearray(), {}])
+    async def test_append_batch_rejects_invalid_containers(
+        self, event_store: EventStore, invalid_batch: object
+    ) -> None:
+        with pytest.raises(PersistenceError, match="requires an iterable of BaseEvent"):
+            await event_store.append_batch(invalid_batch)  # type: ignore[arg-type]
+
     async def test_append_batch_rejects_non_base_event(self, event_store: EventStore) -> None:
         """append_batch() rejects raw dict payloads in place of normalized events."""
         with pytest.raises(PersistenceError, match="BaseEvent"):

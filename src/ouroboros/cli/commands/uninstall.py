@@ -14,12 +14,13 @@ Does NOT remove:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
 import shutil
 import tomllib
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -30,6 +31,7 @@ from ouroboros.cli.formatters.panels import (
     print_warning,
 )
 from ouroboros.cli.opencode_config import (
+    bridge_plugin_path,
     find_opencode_config,
     is_bridge_plugin_entry,
     is_v2_bridge_plugin_entry,
@@ -43,12 +45,28 @@ app = typer.Typer(
 )
 
 
+def _write_claude_text(path: Path, content: str, *, keep_data: bool) -> None:
+    """Edit only the external file when a hard link may share kept data."""
+    info = path.stat() if keep_data else None
+    if info is None or info.st_nlink == 1:
+        path.write_text(content, encoding="utf-8")
+        return
+
+    # The atomic writer copies the mode. Windows cannot remove a read-only temp on failure.
+    if not info.st_mode & 0o222:
+        raise PermissionError(path)
+
+    from ouroboros.cli.commands.setup import _atomic_write_text
+
+    _atomic_write_text(path, content)
+
+
 # ── Removal helpers ──────────────────────────────────────────────
 # Each returns True on success, False on skip/failure.
 # Failures are reported via print_warning — never raise.
 
 
-def _remove_claude_mcp(dry_run: bool) -> bool:
+def _remove_claude_mcp(dry_run: bool, *, keep_data: bool = False) -> bool:
     """Remove ouroboros entry from ~/.claude/mcp.json."""
     mcp_path = Path.home() / ".claude" / "mcp.json"
     if not mcp_path.exists():
@@ -69,7 +87,7 @@ def _remove_claude_mcp(dry_run: bool) -> bool:
 
     del servers["ouroboros"]
     try:
-        mcp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _write_claude_text(mcp_path, json.dumps(data, indent=2) + "\n", keep_data=keep_data)
     except OSError:
         print_warning("Could not write ~/.claude/mcp.json — skipping.")
         return False
@@ -139,12 +157,8 @@ def _remove_codex_mcp(dry_run: bool) -> bool:
     return True
 
 
-def _remove_codex_artifacts(dry_run: bool) -> bool:
-    """Remove Codex rules and skills installed by setup.
-
-    Returns True only if ALL existing artifacts were removed successfully.
-    Returns False if any artifact could not be removed.
-    """
+def _codex_artifact_paths() -> tuple[list[Path], list[Path]]:
+    """Find the existing rule files and skill directories managed by setup."""
     codex_dir = resolve_codex_home()
     try:
         with resolve_packaged_codex_assets() as assets:
@@ -163,6 +177,14 @@ def _remove_codex_artifacts(dry_run: bool) -> bool:
         for relative_path in managed_relative_paths
         if relative_path.parts[:1] == ("skills",) and (codex_dir / relative_path).exists()
     ]
+    return rule_paths, skill_paths
+
+
+def _remove_codex_artifacts(
+    dry_run: bool, *, paths: tuple[list[Path], list[Path]] | None = None
+) -> bool:
+    """Remove only the selected rules and skills, reporting partial failures."""
+    rule_paths, skill_paths = paths if paths is not None else _codex_artifact_paths()
     had_work = False
     all_ok = True
 
@@ -260,9 +282,10 @@ def _write_opencode_uninstall_config(config_path: Path, data: dict, snapshot: ob
     return True
 
 
-def _remove_opencode_mcp(dry_run: bool) -> bool:
+def _remove_opencode_mcp(dry_run: bool, *, config_path: Path | None = None) -> bool:
     """Remove ouroboros entry from OpenCode config (opencode.jsonc or opencode.json)."""
-    config_path = _find_opencode_config()
+    if config_path is None:
+        config_path = _find_opencode_config()
     if config_path is None:
         return False
 
@@ -290,7 +313,7 @@ def _remove_opencode_mcp(dry_run: bool) -> bool:
     return True
 
 
-def _remove_claude_md_block(project_dir: Path, dry_run: bool) -> bool:
+def _remove_claude_md_block(project_dir: Path, dry_run: bool, *, keep_data: bool = False) -> bool:
     """Remove <!-- ooo:START --> … <!-- ooo:END --> block from CLAUDE.md."""
     claude_md = project_dir / "CLAUDE.md"
     if not claude_md.exists():
@@ -315,7 +338,7 @@ def _remove_claude_md_block(project_dir: Path, dry_run: bool) -> bool:
         flags=re.DOTALL,
     )
     try:
-        claude_md.write_text(cleaned, encoding="utf-8")
+        _write_claude_text(claude_md, cleaned, keep_data=keep_data)
     except OSError:
         print_warning(f"Could not write {claude_md} — skipping.")
         return False
@@ -323,9 +346,10 @@ def _remove_claude_md_block(project_dir: Path, dry_run: bool) -> bool:
     return True
 
 
-def _remove_data_dir(dry_run: bool) -> bool:
+def _remove_data_dir(dry_run: bool, *, data_dir: Path | None = None) -> bool:
     """Remove ~/.ouroboros/ directory."""
-    data_dir = Path.home() / ".ouroboros"
+    if data_dir is None:
+        data_dir = Path.home() / ".ouroboros"
     if not data_dir.exists():
         return False
 
@@ -333,7 +357,11 @@ def _remove_data_dir(dry_run: bool) -> bool:
         print_info("[dry-run] Would remove ~/.ouroboros/")
         return True
 
+    from ouroboros.observability.logging import release_file_logging_under
+
     try:
+        # CLI startup can open our own log, which blocks deletion on Windows.
+        release_file_logging_under(data_dir)
         shutil.rmtree(data_dir)
     except OSError:
         print_warning("Could not fully remove ~/.ouroboros/ — partial cleanup.")
@@ -342,11 +370,25 @@ def _remove_data_dir(dry_run: bool) -> bool:
     return True
 
 
-def _remove_opencode_bridge_plugin(dry_run: bool) -> bool:
+@dataclass(frozen=True)
+class _BridgeTargets:
+    """The registration file and plugin directory can be selected independently."""
+
+    config_dir: Path
+    config_path: Path | None
+    plugin_dir: Path | None
+
+
+def _remove_opencode_bridge_plugin(dry_run: bool, *, targets: _BridgeTargets | None = None) -> bool:
     """Remove the installed bridge and its V1 or V2 config registration."""
-    config_dir = opencode_config_dir()
-    plugin_dir = config_dir / "plugins" / "ouroboros-bridge"
-    config_path = find_opencode_config(allow_default=False)
+    if targets is None:
+        config_dir = opencode_config_dir()
+        targets = _BridgeTargets(
+            config_dir, _find_opencode_config(), config_dir / "plugins" / "ouroboros-bridge"
+        )
+    config_dir = targets.config_dir
+    plugin_dir = targets.plugin_dir
+    config_path = targets.config_path
     removed = False
     if config_path is not None:
         loaded = _load_opencode_uninstall_config(config_path)
@@ -379,7 +421,7 @@ def _remove_opencode_bridge_plugin(dry_run: bool) -> bool:
                     return False
                 print_success(f"Removed bridge plugin entry from {config_path}")
                 removed = True
-    if plugin_dir.exists():
+    if plugin_dir is not None and plugin_dir.exists():
         if dry_run:
             print_info(f"[dry-run] Would remove {plugin_dir}/")
             return True
@@ -410,6 +452,238 @@ def _remove_project_dir(project_dir: Path, dry_run: bool) -> bool:
         return False
     print_success(f"Removed {ooo_dir}/")
     return True
+
+
+@dataclass(frozen=True)
+class _Removal:
+    """The entry to remove and the operation permitted on that entry."""
+
+    entry: Path
+    operation: Literal["rmtree", "unlink_file", "unlink_symlink", "rmdir"]
+
+    @property
+    def is_directory_link(self) -> bool:
+        return self.operation in {"unlink_symlink", "rmdir"}
+
+    def describe(self, label: str, display: str) -> str:
+        if self.is_directory_link:
+            return f"{label} (directory link only, {display})"
+        return f"{label} ({display}/)"
+
+
+class _RemovalPlan:
+    """Keep retained paths reachable and select each recursive removal once."""
+
+    def __init__(self, data: Path, project: Path, *, keep_data: bool) -> None:
+        self.manual_cleanup: list[str] = []
+        self._roots: set[Path] = set()
+        self._required: set[tuple[int, int]] = set()
+        self._candidates: dict[Path, _Removal] = {}
+        self.data_routes: tuple[Path, ...] = (data,)
+        self._shared_root: Path | None = None
+        self._shared_dependencies: set[tuple[int, int]] = set()
+
+        # Classify the project before discovering any integration targets.
+        # When both names reach home data, only the home policy owns them.
+        if project.exists():
+            try:
+                if project.samefile(data):
+                    self._shared_root = data.resolve(strict=True)
+                    if project != data:
+                        self.data_routes = (data, project)
+                else:
+                    self.add(project)
+            except FileNotFoundError:
+                # A project can exist without a home data directory.
+                self.add(project)
+            except (OSError, RuntimeError, ValueError):
+                self.manual_cleanup.append(
+                    f"Project config ({project} — could not verify directory identity)"
+                )
+
+        if self._shared_root is not None:
+            # Capture both routes while every intermediate entry still exists.
+            try:
+                for route in self.data_routes:
+                    self._record_dependencies(route, self._shared_dependencies)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print_warning("Could not verify shared data routes — skipping uninstall.")
+                raise typer.Exit(1) from exc
+
+        if keep_data:
+            self.retain_data()
+        elif data.exists():
+            for route in self.data_routes:
+                self.add(route)
+
+    def retain_data(self) -> None:
+        """Keep the entire route through each name, including managed ancestors."""
+        if self._shared_root is None:
+            self.protect(self.data_routes[0])
+            return
+        self._roots.update(self.data_routes)
+        self._roots.add(self._shared_root)
+        self._required.update(self._shared_dependencies)
+
+    @staticmethod
+    def _entry_id(path: Path) -> tuple[int, int]:
+        # Junction targets can use a different spelling (Windows extended paths).
+        info = path.lstat()
+        return info.st_dev, info.st_ino
+
+    def protect(self, path: Path) -> None:
+        """Retain a root and the directory entries needed to reach it."""
+        try:
+            self._protect_route(path.absolute())
+        except (OSError, RuntimeError, ValueError) as exc:
+            print_warning(f"Could not verify the location of {path} — skipping uninstall.")
+            raise typer.Exit(1) from exc
+
+    def _protect_route(self, path: Path) -> None:
+        try:
+            destination = path.resolve(strict=True)
+        except FileNotFoundError:
+            return  # A stale registration has no live destination.
+        self._roots.update((path, destination))
+        self._record_dependencies(path, self._required)
+
+    def _record_dependencies(self, path: Path, required: set[tuple[int, int]]) -> None:
+        pending = [path]
+        while pending:
+            current = pending.pop()
+            for step in (current, *current.parents):
+                if step.name == "..":
+                    # On POSIX a path through dir/.. still requires dir to exist.
+                    parent = step.parent.resolve(strict=True)
+                elif step.is_symlink() or step.is_junction():
+                    entry = self._entry_id(step)
+                    if entry in required:
+                        continue
+                    required.add(entry)
+                    parent = step.parent.resolve(strict=True)
+                    # Follow one hop at a time. resolve() alone hides intermediate links.
+                    pending.append(parent / step.readlink())
+                else:
+                    continue
+                # These ancestors must survive, but their siblings and other
+                # children are still eligible for cleanup.
+                required.update(self._entry_id(p) for p in (parent, *parent.parents))
+
+    def _overlaps(self, path: Path) -> bool:
+        return any(path.is_relative_to(root) or root.is_relative_to(path) for root in self._roots)
+
+    def can_remove(self, path: Path, *, entry_only: bool = False) -> bool:
+        """Editing a file can affect its referent. Unlinking only affects its entry."""
+        if not self._roots:
+            return True
+        if ".." not in path.parts and self._overlaps(path.absolute()):
+            return False
+        try:
+            if self._required and self._entry_id(path) in self._required:
+                return False
+            parent = path.parent.resolve(strict=True)
+            if any(parent.is_relative_to(root) for root in self._roots):
+                return False
+            target = parent / path.name if entry_only else path.resolve(strict=True)
+            return not self._overlaps(target)
+        except (OSError, RuntimeError, ValueError):
+            self.manual_cleanup.append(f"{path} — could not verify location")
+            return False
+
+    def add(self, path: Path, *, rule: bool = False) -> None:
+        """Resolve traversal links, but never authorize recursion through the leaf."""
+        try:
+            entry = path.parent.resolve(strict=True) / path.name
+            if rule:
+                removal = _Removal(entry, "unlink_file")
+            elif entry.is_symlink():
+                removal = _Removal(entry, "unlink_symlink")
+            elif entry.is_junction():
+                removal = _Removal(entry, "rmdir")
+            else:
+                removal = _Removal(entry, "rmtree")
+            self._candidates[path] = removal
+        except (OSError, RuntimeError, ValueError):
+            self.manual_cleanup.append(f"{path} — could not verify location")
+
+    def select(self) -> dict[Path, _Removal]:
+        """Select the same authorized entries for preview and confirmation."""
+        # A retained registration can also prevent removal of the shared tree.
+        if self._shared_root is not None and not self.can_remove(self._shared_root):
+            self.retain_data()
+        selected = self._select_entries()
+        if (
+            self._shared_root is not None
+            and self._home_tree(selected) is not None
+            and self._entry_id(self._shared_root) in self._shared_dependencies
+        ):
+            # There is no safe split if the data itself contains a required
+            # hop. This does not apply to links to an unmanaged external tree.
+            self.manual_cleanup.append(
+                f"Shared data ({self._shared_root} contains its own access route)"
+            )
+            self.retain_data()
+            return self._select_entries()
+        return selected
+
+    def _select_entries(self, *, exclude: Path | None = None) -> dict[Path, _Removal]:
+        """Only a recursive removal covers entries below it."""
+        entries: dict[Path, Path] = {}
+        for path, removal in self._candidates.items():
+            if exclude is not None and removal.entry.is_relative_to(exclude):
+                continue
+            if self.can_remove(path, entry_only=True):
+                entries.setdefault(removal.entry, path)
+        trees = {
+            entry for entry, path in entries.items() if self._candidates[path].operation == "rmtree"
+        }
+        return {
+            path: self._candidates[path]
+            for entry, path in entries.items()
+            if not trees.intersection(entry.parents)
+        }
+
+    def _home_tree(self, selected: dict[Path, _Removal]) -> Path | None:
+        """Identify the selected recursive operation that owns the data removal."""
+        for path, removal in selected.items():
+            if removal.operation != "rmtree":
+                continue
+            if path in self.data_routes:
+                return path
+            # A managed parent may already cover the shared directory. Its
+            # resolved location identifies coverage, never a new deletion target.
+            if self._shared_root is not None and self._shared_root.is_relative_to(removal.entry):
+                return path
+        return None
+
+    def remove_home(self, selected: dict[Path, _Removal]) -> bool:
+        """Consume the data operation once and leave only safe work for the caller."""
+        owner = self._home_tree(selected)
+        if owner is None:
+            return True
+
+        cover = selected[owner].entry
+        target = cover
+        # Only split an authorized tree when removing it could cut off a
+        # surviving data directory. An external link grants no such authority.
+        if (
+            self._shared_root is not None
+            and cover in self._shared_root.parents
+            and self._entry_id(cover) in self._shared_dependencies
+        ):
+            target = self._shared_root
+        else:
+            del selected[owner]
+
+        # A failed rmtree may already have removed entries. Decide the fallback
+        # now, excluding the attempted subtree even if it contained other targets.
+        self.retain_data()
+        independent = self._select_entries(exclude=target)
+        if _remove_data_dir(dry_run=False, data_dir=target):
+            return True
+        selected.clear()
+        selected.update(independent)
+        return False
 
 
 # ── CLI Command ──────────────────────────────────────────────────
@@ -453,12 +727,82 @@ def uninstall(
     """
     console.print("\n[bold red]Ouroboros Uninstall[/bold red]\n")
 
-    # Preview what will be removed
     targets: list[str] = []
-    manual_cleanup: list[str] = []
+    data_dir = Path.home() / ".ouroboros"
+    cwd = Path.cwd()
+    ooo_dir = cwd / ".ouroboros"
+    plan = _RemovalPlan(data_dir, ooo_dir, keep_data=keep_data)
+    manual_cleanup = plan.manual_cleanup
+
+    # OPENCODE_CONFIG and OPENCODE_CONFIG_DIR need not share an ancestor.
+    config_dir = opencode_config_dir()
+    bridge_dir = config_dir / "plugins" / "ouroboros-bridge"
+    opencode_config = _find_opencode_config()
+    edit_config = opencode_config is not None and plan.can_remove(opencode_config)
+    remove_bridge_dir = bridge_dir.exists() and plan.can_remove(bridge_dir, entry_only=True)
+    remove_opencode_mcp = False
+    remove_bridge_entry = False
+    registrations: list[Path] = []
+
+    def retain_registrations() -> None:
+        # V1 suffix matching also recognizes stale entries from other installs.
+        # Only the registered routes and their live destinations need protection.
+        for path in registrations:
+            plan.protect(path)
+
+    if opencode_config is not None:
+        try:
+            preview_data = json.loads(
+                _strip_jsonc(opencode_config.read_text(encoding="utf-8")),
+                object_pairs_hook=_opencode_unique_keys,
+            )
+            if not isinstance(preview_data, dict):
+                raise ValueError("expected config object")
+            v1 = preview_data.get("plugin", [])
+            v2 = preview_data.get("plugins", [])
+            mcp = preview_data.get("mcp", {})
+            parent = opencode_config.parent
+            matching = [e for e in v1 if is_bridge_plugin_entry(e)] if isinstance(v1, list) else []
+            if isinstance(v2, list):
+                matching.extend(e for e in v2 if is_v2_bridge_plugin_entry(e, config_dir, parent))
+            # Two entries may resolve to the same plugin through different links.
+            registrations = [
+                path
+                for entry in matching
+                if (path := bridge_plugin_path(entry, parent)) is not None
+            ]
+            if edit_config and (
+                remove_bridge_dir or matching or (isinstance(mcp, dict) and "ouroboros" in mcp)
+            ):
+                loaded = _load_opencode_uninstall_config(opencode_config)
+                if loaded is None:
+                    edit_config = remove_bridge_dir = False
+                    manual_cleanup.append(
+                        f"OpenCode config ({opencode_config}) and bridge directory"
+                    )
+                else:
+                    remove_bridge_entry = bool(matching)
+                    loaded_mcp = loaded[1].get("mcp", {})
+                    if isinstance(loaded_mcp, dict) and "ouroboros" in loaded_mcp:
+                        remove_opencode_mcp = True
+                        targets.append(f"OpenCode MCP config ({opencode_config})")
+        except (OSError, UnicodeDecodeError, ValueError):
+            if edit_config or remove_bridge_dir:
+                manual_cleanup.append(
+                    f"OpenCode config ({opencode_config} — may be malformed or unreadable) "
+                    "and bridge directory"
+                )
+            edit_config = remove_bridge_dir = False
+        if not edit_config:
+            plan.protect(opencode_config)
+            retain_registrations()
+            if not remove_bridge_dir:
+                # An unreadable config may still depend on the configured bridge.
+                plan.protect(bridge_dir)
 
     mcp_path = Path.home() / ".claude" / "mcp.json"
-    if mcp_path.exists():
+    remove_claude_mcp = mcp_path.exists() and plan.can_remove(mcp_path)
+    if remove_claude_mcp:
         try:
             mcp_data = json.loads(mcp_path.read_text(encoding="utf-8"))
             if "ouroboros" in mcp_data.get("mcpServers", {}):
@@ -467,8 +811,10 @@ def uninstall(
             targets.append("MCP server registration (~/.claude/mcp.json — may be malformed)")
 
     codex_config = resolve_codex_home() / "config.toml"
+    remove_codex_mcp = False
     try:
-        if codex_config.exists():
+        remove_codex_mcp = codex_config.exists() and plan.can_remove(codex_config)
+        if remove_codex_mcp:
             raw_codex_config = codex_config.read_text(encoding="utf-8")
             try:
                 parsed_codex_config = tomllib.loads(raw_codex_config)
@@ -490,99 +836,50 @@ def uninstall(
     except (OSError, UnicodeDecodeError):
         targets.append("Codex MCP config (~/.codex/config.toml — may be unreadable)")
 
-    opencode_config = _find_opencode_config()
-    opencode_data: dict | None = None
-    opencode_editable = True
-    if opencode_config is not None:
-        try:
-            preview_data = json.loads(
-                _strip_jsonc(opencode_config.read_text(encoding="utf-8")),
-                object_pairs_hook=_opencode_unique_keys,
-            )
-            if not isinstance(preview_data, dict):
-                raise ValueError("expected config object")
-            opencode_data = preview_data
-            v1 = preview_data.get("plugin", [])
-            v2 = preview_data.get("plugins", [])
-            mcp = preview_data.get("mcp", {})
-            bridge_dir = opencode_config_dir() / "plugins" / "ouroboros-bridge"
-            has_owned_entry = (
-                (isinstance(mcp, dict) and "ouroboros" in mcp)
-                or (isinstance(v1, list) and any(is_bridge_plugin_entry(e) for e in v1))
-                or (
-                    isinstance(v2, list)
-                    and any(
-                        is_v2_bridge_plugin_entry(e, opencode_config_dir(), opencode_config.parent)
-                        for e in v2
-                    )
-                )
-            )
-            if bridge_dir.exists() or has_owned_entry:
-                loaded = _load_opencode_uninstall_config(opencode_config)
-                if loaded is None:
-                    opencode_editable = False
-                    manual_cleanup.append(
-                        f"OpenCode config ({opencode_config}) and bridge directory"
-                    )
-                else:
-                    _, opencode_data, _ = loaded
-                    loaded_mcp = opencode_data.get("mcp", {})
-                    if isinstance(loaded_mcp, dict) and "ouroboros" in loaded_mcp:
-                        targets.append(f"OpenCode MCP config ({opencode_config})")
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            opencode_editable = False
-            manual_cleanup.append(
-                f"OpenCode config ({opencode_config} — may be malformed or unreadable) "
-                "and bridge directory"
-            )
-
-    codex_dir = resolve_codex_home()
-    try:
-        with resolve_packaged_codex_assets() as assets:
-            managed_relative_paths = set(assets.managed_relative_install_paths)
-    except FileNotFoundError:
-        managed_relative_paths = {Path("rules") / CODEX_RULE_FILENAME}
-    managed_relative_paths.add(Path("skills") / "ouroboros")
-    if any((codex_dir / relative_path).exists() for relative_path in managed_relative_paths):
-        targets.append("Codex rules and skills (~/.codex/)")
-
-    cwd = Path.cwd()
+    rules, skills = _codex_artifact_paths()
     claude_md = cwd / "CLAUDE.md"
+    remove_claude_md = False
     try:
-        if claude_md.exists() and "<!-- ooo:START -->" in claude_md.read_text(encoding="utf-8"):
+        remove_claude_md = claude_md.exists() and plan.can_remove(claude_md)
+        if remove_claude_md and "<!-- ooo:START -->" in claude_md.read_text(encoding="utf-8"):
             targets.append(f"CLAUDE.md integration block ({claude_md})")
     except UnicodeDecodeError:
         print_warning(f"Could not read {claude_md} — skipping.")
     except OSError:
         pass
 
-    ooo_dir = cwd / ".ouroboros"
-    if ooo_dir.exists():
-        targets.append(f"Project config ({ooo_dir}/)")
+    for path in rules:
+        plan.add(path, rule=True)
+    for path in skills:
+        plan.add(path)
+    if remove_bridge_dir:
+        plan.add(bridge_dir)
+    selected = plan.select()
 
-    bridge_plugin_dir = opencode_config_dir() / "plugins" / "ouroboros-bridge"
-    if opencode_editable:
-        if bridge_plugin_dir.exists():
-            targets.append(f"OpenCode bridge plugin ({bridge_plugin_dir}/)")
-        elif opencode_data is not None and opencode_config is not None:
-            # Directory gone but an entry may linger in the selected config.
-            v1 = opencode_data.get("plugin", [])
-            v2 = opencode_data.get("plugins", [])
-            if (isinstance(v1, list) and any(is_bridge_plugin_entry(e) for e in v1)) or (
-                isinstance(v2, list)
-                and any(
-                    is_v2_bridge_plugin_entry(e, opencode_config_dir(), opencode_config.parent)
-                    for e in v2
-                )
-            ):
-                targets.append(f"OpenCode bridge plugin entry in {opencode_config}")
+    if any(path in selected and not selected[path].is_directory_link for path in rules + skills):
+        targets.append("Codex rules and skills (~/.codex/)")
+    for skill in skills:
+        if skill in selected and selected[skill].is_directory_link:
+            targets.append(selected[skill].describe("Codex skill", str(skill)))
+    if ooo_dir in selected and ooo_dir != data_dir:
+        label = "Shared data" if ooo_dir in plan.data_routes else "Project config"
+        targets.append(selected[ooo_dir].describe(label, str(ooo_dir)))
 
-    data_dir = Path.home() / ".ouroboros"
-    if not keep_data and data_dir.exists():
-        targets.append("Data directory (~/.ouroboros/)")
+    if bridge_dir in selected:
+        targets.append(selected[bridge_dir].describe("OpenCode bridge plugin", str(bridge_dir)))
+    elif remove_bridge_entry:
+        targets.append(f"OpenCode bridge plugin entry in {opencode_config}")
+
+    if data_dir in selected and not keep_data:
+        targets.append(selected[data_dir].describe("Data directory", "~/.ouroboros"))
 
     if not targets and not manual_cleanup:
-        console.print("[green]Nothing to remove — Ouroboros is not installed.[/green]\n")
+        if keep_data and data_dir.exists():
+            console.print(
+                "[green]Nothing to remove — keeping ~/.ouroboros/ (--keep-data).[/green]\n"
+            )
+        else:
+            console.print("[green]Nothing to remove — Ouroboros is not installed.[/green]\n")
         raise typer.Exit()
 
     if targets:
@@ -619,39 +916,63 @@ def uninstall(
     console.print()
     failed: list[str] = list(manual_cleanup)
 
-    if not _remove_claude_mcp(dry_run=False):
+    if remove_claude_mcp and not _remove_claude_mcp(dry_run=False, keep_data=keep_data):
         # Only record as failed if we expected to clean it (was in targets)
         if any("mcp.json" in t for t in targets):
             failed.append("~/.claude/mcp.json")
 
-    if not _remove_codex_mcp(dry_run=False):
+    if remove_codex_mcp and not _remove_codex_mcp(dry_run=False):
         if any("codex/config.toml" in t for t in targets):
             failed.append("~/.codex/config.toml")
 
-    if any("OpenCode MCP" in t for t in targets) and not _remove_opencode_mcp(dry_run=False):
+    if remove_opencode_mcp and not _remove_opencode_mcp(dry_run=False, config_path=opencode_config):
         failed.append("OpenCode MCP config")
 
-    if not _remove_codex_artifacts(dry_run=False):
-        if any("Codex rules" in t for t in targets):
-            failed.append("~/.codex/ rules/skills")
+    # Edit the registration before deleting any directory that might contain
+    # the plugin. Retaining an ancestor can uncover independent children.
+    if remove_bridge_entry:
+        registration = _BridgeTargets(config_dir, opencode_config, None)
+        if not _remove_opencode_bridge_plugin(dry_run=False, targets=registration):
+            failed.append("OpenCode bridge plugin entry")
+            retain_registrations()
+            if opencode_config is not None:
+                plan.protect(opencode_config)
+            selected = plan.select()
 
-    if not _remove_claude_md_block(cwd, dry_run=False):
+    if remove_claude_md and not _remove_claude_md_block(cwd, dry_run=False, keep_data=keep_data):
         if any("CLAUDE.md" in t for t in targets):
             failed.append("CLAUDE.md block")
 
-    if not _remove_project_dir(cwd, dry_run=False):
-        if any("Project config" in t for t in targets):
-            failed.append(f"{cwd}/.ouroboros/")
+    if not plan.remove_home(selected):
+        failed.append("~/.ouroboros/")
 
-    if any("OpenCode bridge plugin" in t for t in targets) and not _remove_opencode_bridge_plugin(
-        dry_run=False
-    ):
-        failed.append("OpenCode bridge plugin")
+    # Leave links in place until the real directories have been processed.
+    paths = {path: item.entry for path, item in selected.items() if not item.is_directory_link}
+    if bridge_dir in paths:
+        directory = _BridgeTargets(config_dir, None, paths[bridge_dir])
+        if not _remove_opencode_bridge_plugin(dry_run=False, targets=directory):
+            failed.append("OpenCode bridge plugin")
 
-    if not keep_data:
-        if not _remove_data_dir(dry_run=False):
-            if any("Data directory" in t for t in targets):
-                failed.append("~/.ouroboros/")
+    rules = [paths[path] for path in rules if path in paths]
+    skills = [paths[path] for path in skills if path in paths]
+    if (rules or skills) and not _remove_codex_artifacts(dry_run=False, paths=(rules, skills)):
+        failed.append("~/.codex/ rules/skills")
+
+    if ooo_dir not in plan.data_routes and ooo_dir in paths:
+        if not _remove_project_dir(paths[ooo_dir].parent, dry_run=False):
+            failed.append(f"{ooo_dir}/")
+
+    for path, item in selected.items():
+        if not item.is_directory_link:
+            continue
+        try:
+            if item.operation == "rmdir":
+                item.entry.rmdir()
+            else:
+                item.entry.unlink()
+            print_success(f"Removed directory link {path}")
+        except OSError:
+            failed.append(f"Directory link ({path})")
 
     # Final summary
     console.print()

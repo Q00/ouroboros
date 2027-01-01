@@ -5,9 +5,19 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 import fnmatch
+from importlib.machinery import all_suffixes
 import os
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Literal
+
+import structlog
+
+from ouroboros.evaluation.mechanical_toml_writer import persist_mechanical_toml
+
+_log = structlog.get_logger(__name__)
+_DISCOVER = "python3 -m unittest discover -s tests"
+_MAX_EXPLICIT_COMMAND = 16_384
 
 _MAX_UNITTEST_DISCOVERY_ENTRIES = 512
 _MAX_UNITTEST_DISCOVERY_DEPTH = 12
@@ -30,8 +40,24 @@ def manifest_free_unittest_proposal(working_dir: Path) -> dict[str, str] | None:
     is not enough: unittest exits successfully when discovery finds zero
     tests, so the source is parsed to confirm a real TestCase test method.
     """
+    command = _unittest_command(working_dir, mode="discover")
+    return {"test": command} if command else None
+
+
+def _decline(path: Path, reason: str) -> None:
+    _log.warning("detector.unittest_incomplete", path=str(path), reason=reason)
+
+
+def _unittest_command(
+    working_dir: Path, *, mode: Literal["discover", "detect", "refresh"]
+) -> str | None:
+    """Use explicit targets only when the entire mixed suite can be enumerated."""
+    omitted: list[Path] = []
+    blocker: Path | None = None
     tests_dir = working_dir / "tests"
     if tests_dir.is_symlink() or not tests_dir.is_dir():
+        if mode == "refresh":
+            _decline(tests_dir, "missing or symlinked tests directory")
         return None
 
     test_files: list[Path] = []
@@ -45,49 +71,117 @@ def manifest_free_unittest_proposal(working_dir: Path) -> dict[str, str] | None:
                 for entry in entries:
                     examined_entries += 1
                     if examined_entries > _MAX_UNITTEST_DISCOVERY_ENTRIES:
+                        _decline(directory, "entry budget exceeded")
                         return None
                     children.append(entry)
         except OSError:
+            _decline(directory, "directory unreadable")
             return None
 
         for entry in sorted(children, key=lambda child: child.name):
             path = Path(entry.path)
             try:
                 if entry.is_symlink():
+                    blocker = blocker or path
                     continue
+                # Import precedence can select an extension before a .py file.
+                if entry.name in {"__init__.py", "__init__.pyc"} or entry.name.endswith(
+                    (".so", ".pyd")
+                ):
+                    blocker = blocker or path
                 if entry.is_dir(follow_symlinks=False):
                     init_file = path / "__init__.py"
-                    package = discoverable and init_file.is_file() and not init_file.is_symlink()
+                    package = discoverable and not init_file.is_symlink() and init_file.is_file()
+                    if package:
+                        blocker = blocker or init_file
                     if package and not _package_uses_default_discovery(init_file):
                         continue
                     next_depth = depth + 1
                     if next_depth > _MAX_UNITTEST_DISCOVERY_DEPTH:
+                        _decline(path, "depth budget exceeded")
                         return None
                     importable = package and path.name.isidentifier()
                     pending.append((path, next_depth, importable))
-                elif (
-                    entry.is_file(follow_symlinks=False)
-                    and fnmatch.fnmatchcase(entry.name, "test*.py")
-                    and path.stem.isidentifier()
+                elif entry.is_file(follow_symlinks=False) and fnmatch.fnmatchcase(
+                    entry.name, "test*.py"
                 ):
                     if not discoverable:
-                        return None
-                    test_files.append(path)
+                        if mode == "discover":
+                            return None
+                        omitted.append(path)
+                    elif path.stem.isidentifier():
+                        test_files.append(path)
+                    else:
+                        blocker = blocker or path
             except OSError:
+                _decline(path, "entry unreadable")
                 return None
 
-    found_test_case = False
-    for path in test_files:
-        try:
-            # Let Python honor coding cookies and UTF-8 BOMs just as its
-            # module loader does, rather than pre-decoding every file as UTF-8.
-            tree = ast.parse(path.read_bytes())
-        except (OSError, UnicodeError, SyntaxError):
-            continue
-        if _module_has_unittest_test(tree):
-            found_test_case = True
-            break
-    return {"test": "python3 -m unittest discover -s tests"} if found_test_case else None
+    if not omitted and mode != "refresh":
+        return _DISCOVER if any(_has_test_case(path) for path in test_files) else None
+    if blocker:
+        _decline(blocker, "package, symlink or ambiguous module in mixed suite")
+        return None
+    if not test_files:
+        _decline(omitted[0] if omitted else tests_dir, "no discoverable top-level test")
+        return None
+    return _explicit_command(working_dir, test_files + omitted)
+
+
+def _has_test_case(path: Path) -> bool:
+    try:
+        # Honor source encoding declarations and UTF-8 BOMs.
+        return _module_has_unittest_test(ast.parse(path.read_bytes()))
+    except (OSError, UnicodeError, SyntaxError, RecursionError):
+        return False
+
+
+def _explicit_command(root: Path, files: list[Path]) -> str | None:
+    # Explicit unittest paths are converted to dotted imports. Keep the project
+    # root on sys.path but exclude PYTHONPATH and installed 'tests' packages.
+    command = "python3 -E -S -m unittest -v"
+    for candidate in [root / "unittest", *(root / ("unittest" + ext) for ext in all_suffixes())]:
+        if candidate.exists() or candidate.is_symlink():
+            _decline(candidate, "local unittest import is ambiguous")
+            return None
+    checked: set[Path] = set()
+    for path in files:
+        relative = path.relative_to(root)
+        if not re.fullmatch(r"test[A-Za-z0-9_-]*[.]py", path.name):
+            _decline(path, "unsupported test filename")
+            return None
+        for parent in relative.parents:
+            if not parent.parts or parent in checked:
+                break
+            checked.add(parent)
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?: [A-Za-z0-9_]+)*", parent.name):
+                _decline(path, "unsupported directory name")
+                return None
+            # A sibling module wins over a namespace directory of the same name.
+            for suffix in all_suffixes():
+                sibling = (root / parent).with_suffix(suffix)
+                if sibling.exists() or sibling.is_symlink():
+                    _decline(sibling, "module shadows test directory")
+                    return None
+        if not _has_test_case(path):
+            _decline(path, "cannot establish a unittest case without a loader hook")
+            return None
+        name = relative.as_posix()
+        command += f' "{name}"' if " " in name else " " + name
+        if len(command) > _MAX_EXPLICIT_COMMAND:
+            _decline(path, "explicit test command too long")
+            return None
+    return command
+
+
+def resolve_unittest_suite(working_dir: Path) -> str | None:
+    """Refresh the file selection when reading a detector-authored suite."""
+    from ouroboros.evaluation.detector import _collect_manifests
+
+    if _collect_manifests(working_dir):
+        _decline(working_dir, "project now has a manifest, re-run detection")
+        return None
+    return _unittest_command(working_dir, mode="refresh")
 
 
 def _package_uses_default_discovery(init_file: Path) -> bool:
@@ -325,16 +419,25 @@ def persist_manifest_free_unittest(
     log: Any,
 ) -> bool:
     """Discover, validate, and persist a manifest-free unittest command."""
-    proposal = manifest_free_unittest_proposal(working_dir)
-    if proposal is None:
+    command = _unittest_command(working_dir, mode="detect")
+    if command is None:
         log.info(
             "detector.skipped", reason="no_manifests_or_unittest", working_dir=str(working_dir)
         )
         return False
-    validated = validate_proposal(working_dir, proposal)
+    validated = validate_proposal(working_dir, {"test": command})
     if validated.test is None:
         log.info(
             "detector.skipped", reason="unittest_command_invalid", working_dir=str(working_dir)
         )
         return False
-    return persist_toml(target, validated)
+    if command == _DISCOVER:
+        return persist_toml(target, validated)
+    # Persist the selection rule rather than freezing today's file list.
+    return persist_mechanical_toml(
+        target,
+        validated,
+        lambda _: "# auto-generated by ouroboros evaluate detector\nunittest_discovery = true\n",
+        ("test",),
+        log,
+    )

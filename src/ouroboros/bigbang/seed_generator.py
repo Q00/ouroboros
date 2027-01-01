@@ -27,6 +27,7 @@ from ouroboros.bigbang.acceptance_criteria_parsing import (
 )
 from ouroboros.bigbang.ambiguity import AMBIGUITY_THRESHOLD, AmbiguityScore
 from ouroboros.bigbang.answer_provenance import extraction_rounds
+from ouroboros.bigbang.design_plan import DESIGN_PLAN_TEMPLATE, DESIGN_RULES, design_assumptions
 from ouroboros.bigbang.interview import (
     INITIAL_CONTEXT_SUMMARY_QUESTION,
     InterviewState,
@@ -2058,12 +2059,13 @@ ACCEPTANCE_CRITERIA exempt rule: prefer a real `verify` command for every criter
 
 CONSTRAINTS rule: respond with one single-line JSON array of strings, e.g. ["<constraint 1>", "<constraint 2>"]. Constraint values may contain any characters, including literal | pipes; never use a bare pipe as the list separator.
 ACCEPTANCE_CRITERIA example rule: an output, value, or call quoted in the initial context as an example illustrates the behavior; it is not an exact-output contract. A criterion may require it only in the form the context states as required. Never invent exact strings, separators, argument orders, or byte-for-byte freezes of behavior the context does not ask to keep; put any such form in ASSUMPTIONS.
-ASSUMPTIONS rule: CONSTRAINTS and ACCEPTANCE_CRITERIA hold only what the initial context or a recorded answer states. Anything you would have to guess (a scope limit, a default, an exact value or output nobody required) goes in ASSUMPTIONS, a single-line JSON array of strings, or `[]` when there is none. A withheld answer stays withheld: do not reconstruct it in any field.
+{DESIGN_RULES}
 
 GOAL: <clear goal statement>
 CONSTRAINTS: ["<constraint 1>", "<constraint 2>", ...]
 ASSUMPTIONS: ["<assumption 1>", ...]
 ACCEPTANCE_CRITERIA: [{{"description": "<observable outcome>", "verify": "<single-line command or NONE>", "cwd": "NONE", "artifacts": ["<path>"], "expect": "<literal output or NONE>", "exempt": "<why no command can decide this, only when verify is NONE>"}}]
+{DESIGN_PLAN_TEMPLATE}
 ONTOLOGY_NAME: <name>
 ONTOLOGY_DESCRIPTION: <description>
 ONTOLOGY_FIELDS: [{{"name": "<name>", "type": "<string|number|boolean|array|object>", "description": "<description>"}}, ...]
@@ -2176,12 +2178,13 @@ ACCEPTANCE_CRITERIA exempt rule: prefer a real `verify` command for every criter
 
 CONSTRAINTS rule: respond with one single-line JSON array of strings, e.g. ["<constraint 1>", "<constraint 2>"]. Constraint values may contain any characters, including literal | pipes; never use a bare pipe as the list separator.
 ACCEPTANCE_CRITERIA example rule: an output, value, or call quoted in the initial context as an example illustrates the behavior; it is not an exact-output contract. A criterion may require it only in the form the context states as required. Never invent exact strings, separators, argument orders, or byte-for-byte freezes of behavior the context does not ask to keep; put any such form in ASSUMPTIONS.
-ASSUMPTIONS rule: CONSTRAINTS and ACCEPTANCE_CRITERIA hold only what the initial context or a recorded answer states. Anything you would have to guess (a scope limit, a default, an exact value or output nobody required) goes in ASSUMPTIONS, a single-line JSON array of strings, or `[]` when there is none. A withheld answer stays withheld: do not reconstruct it in any field.
+{DESIGN_RULES}
 
 GOAL: <clear goal statement>
 CONSTRAINTS: ["<constraint 1>", "<constraint 2>", ...]
 ASSUMPTIONS: ["<assumption 1>", ...]
 ACCEPTANCE_CRITERIA: [{{"description": "<observable outcome>", "verify": "<single-line command or NONE>", "cwd": "NONE", "artifacts": ["<path>"], "expect": "<literal output or NONE>", "exempt": "<why no command can decide this, only when verify is NONE>"}}]
+{DESIGN_PLAN_TEMPLATE}
 ONTOLOGY_NAME: <name>
 ONTOLOGY_DESCRIPTION: <description>
 ONTOLOGY_FIELDS: [{{"name": "<name>", "type": "<string|number|boolean|array|object>", "description": "<description>"}}, ...]
@@ -2193,6 +2196,7 @@ EXIT_CONDITIONS: [{{"name": "<name>", "description": "<description>", "criteria"
         "GOAL:",
         "CONSTRAINTS:",
         "ASSUMPTIONS:",
+        "DESIGN_PLAN:",
         "ACCEPTANCE_CRITERIA:",
         "ONTOLOGY_NAME:",
         "ONTOLOGY_DESCRIPTION:",
@@ -2247,7 +2251,6 @@ EXIT_CONDITIONS: [{{"name": "<name>", "description": "<description>", "criteria"
         cleaned = self._preprocess_response(response)
         lines = cleaned.strip().split("\n")
         requirements: dict[str, Any] = {}
-        acceptance_criteria_count = 0
 
         for line in lines:
             line = line.strip()
@@ -2259,10 +2262,8 @@ EXIT_CONDITIONS: [{{"name": "<name>", "description": "<description>", "criteria"
                 if line.startswith(prefix):
                     key = prefix[:-1].lower()  # Remove colon and lowercase
                     value = line[len(prefix) :].strip()
-                    if key == "acceptance_criteria":
-                        acceptance_criteria_count += 1
-                        if acceptance_criteria_count > 1:
-                            raise ValueError("Duplicate top-level ACCEPTANCE_CRITERIA field")
+                    if key in {"acceptance_criteria", "design_plan"} and key in requirements:
+                        raise ValueError(f"Duplicate top-level {key.upper()} field")
                     requirements[key] = value
                     matched_prefix = True
                     break
@@ -2304,6 +2305,13 @@ EXIT_CONDITIONS: [{{"name": "<name>", "description": "<description>", "criteria"
                 requirements[field_name] = _parse_string_array_values(
                     requirements[field_name], field_label=field_label, strict=True
                 )
+        if "design_plan" in requirements:
+            proposals = design_assumptions(
+                requirements.pop("design_plan"),
+                criterion_count=len(requirements["acceptance_criteria"]),
+            )
+            if proposals:
+                requirements["assumptions"] = requirements.get("assumptions", ()) + proposals
         if "evaluation_principles" in requirements:
             requirements["evaluation_principles"] = _parse_evaluation_principles(
                 requirements["evaluation_principles"], strict=True

@@ -321,10 +321,11 @@ def _git(path: Path, *arguments: str) -> str:
         ["git", "-C", str(path), *arguments],
         check=True,
         capture_output=True,
-        text=True,
         timeout=10,
     )
-    return completed.stdout.strip()
+    # Text mode would normalize literal carriage returns in POSIX paths.
+    # Git for Windows emits UTF-8 paths even when Python defaults to CP949.
+    return completed.stdout.removesuffix(b"\n").decode("utf-8", errors="replace")
 
 
 def comparison_key(

@@ -6,7 +6,7 @@ Contains handlers for interview and seed generation tools:
 """
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
@@ -97,6 +97,7 @@ from ouroboros.mcp.tools.interview_transcript import (
     _format_interview_transcript,
     _is_initial_context_length_guard_question,
     _is_question_generation_envelope_violation,
+    _latest_prompt_answer,
     _length_guard_meta_fields,
     _provider_error_type,
 )
@@ -2087,9 +2088,7 @@ class InterviewHandler:
         suggested_interview_id: str | None,
     ) -> Result[MCPToolResult, MCPServerError]:
         """Plugin-passive dispatch: persist state, delegate LLM work to a subagent."""
-        # Plugin mode: persist state server-side WITHOUT creating an LLM adapter.
-        # Only state I/O is needed here — the subagent handles all LLM work.
-        # This avoids importing litellm (optional dep) on plugin-only installs.
+        # Plugin mode persists state without importing a completion provider.
         # Route through ``resolved_state_dir`` so an injected
         # ``InterviewEngine`` with a custom ``state_dir`` keeps plugin
         # writes and the collision check on the same directory
@@ -2215,7 +2214,6 @@ class InterviewHandler:
                     )
                 declare_provenance(state.record_answer(question_text, answer), arguments)
                 plugin_state_changed = True
-            # Build transcript from persisted rounds
             transcript = _format_interview_transcript(state)
 
         if plugin_state is not None:
@@ -2231,7 +2229,7 @@ class InterviewHandler:
             session_id=real_session_id or "new",
             action=action,
             initial_context=initial_context,
-            answer=answer,
+            answer=_latest_prompt_answer(plugin_state, answer),
             cwd=arguments.get("cwd"),
             transcript=transcript,
             turn_context=turn_context,
@@ -2240,6 +2238,8 @@ class InterviewHandler:
                 arguments.get("interview_calibration")
             ),
         )
+        if payload.context.get("answer") != answer:
+            payload = replace(payload, context={**payload.context, "answer": answer})
         return await dispatch_plugin_terminal(
             self.event_store,
             session_id=real_session_id,

@@ -112,6 +112,30 @@ It returns `False` for the failures it handles: no usable manifest-free unittest
 
 > **Go coverage note:** The `go test -cover` output format (`ok  ./... coverage: XX.X% of statements`) is not matched by the coverage parser (which expects `TOTAL ... XX%` or `Coverage: XX%`). This output leaves `coverage_score` as `None` and an enabled threshold **unverified**, so acceptance is withheld. Use the `.ouroboros/mechanical.toml` override to supply a custom coverage command producing a supported measurement row. Setting `coverage_threshold=0.0` disables the threshold; it does not create a measured score.
 
+### Mixed unittest directories
+
+In a manifest-free project, `unittest discover -s tests` can pass after running
+only a top-level test and skipping a nested test with a hyphenated filename.
+For a supported mixed suite, detection writes `unittest_discovery = true` to
+`.ouroboros/mechanical.toml`. Each configuration load scans again and validates
+one command with all selected paths, as in this example.
+
+```bash
+python3 -E -S -m unittest -v tests/test_top.py tests/nested/test-broken.py
+```
+
+This fallback requires a top-level test, no package initializers or symlinks
+in the scanned tree, and a statically recognizable unittest case in every
+matching module. It runs with Python environment variables and site packages
+disabled to limit import collisions. Use an explicit `test` command for projects
+that need those imports, custom loaders or other layouts. An explicit command
+takes precedence, including one saved by earlier detection. Review an existing
+configuration before using `ouroboros detect --force` to replace it.
+
+If the mixed suite cannot be resolved, check the `detector.unittest_incomplete`
+log for the path and reason. Without other executed checks, the result remains
+unverified. Test modules execute project code, so only evaluate trusted projects.
+
 ### Troubleshooting NO CHECKS EXECUTED
 
 A manual run of 477 passing tests is separate evidence; it does not configure Stage 1. First confirm the evaluator's project root and inspect `.ouroboros/mechanical.toml` there. Check detection and parser logs for `mechanical.toml_parse_error` or `mechanical.blocked_executable`. Missing, malformed, or blocked commands can leave all checks skipped. Manifest-free stdlib unittest projects may be detected locally without a provider; detection can still fail or be bypassed. See the failure modes below before retrying evaluation.

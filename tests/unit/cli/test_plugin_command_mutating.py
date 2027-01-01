@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -2589,6 +2590,11 @@ def test_successful_url_refresh_replaces_stale_cache(
     clone_dest = cache_root / "github.com_Q00_ouroboros-plugins.git"
     clone_dest.mkdir(parents=True)
     (clone_dest / "stale.txt").write_text("previous refresh")
+    # Git marks pack files read-only, which prevents a plain unlink on Windows.
+    pack = clone_dest / ".git" / "objects" / "pack" / "pack-old.pack"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"old pack")
+    pack.chmod(stat.S_IREAD)
 
     def _fake_clone(repo_url: str, dest: Path) -> str:
         plugin_dir = dest / "plugins" / "github-pr-ops"
@@ -2623,6 +2629,42 @@ def test_successful_url_refresh_replaces_stale_cache(
         "refresh left staging or backup litter in the cache root"
     )
     assert Lockfile(paths["lockfile"]).read()["github-pr-ops"].source_kind == "git"
+
+
+@pytest.mark.parametrize(
+    ("attributes", "links", "retry"),
+    [
+        (stat.FILE_ATTRIBUTE_READONLY, 1, True),
+        (stat.FILE_ATTRIBUTE_READONLY, 2, False),
+        (stat.FILE_ATTRIBUTE_READONLY | stat.FILE_ATTRIBUTE_REPARSE_POINT, 1, False),
+        (0, 1, False),
+    ],
+    ids=["read-only", "hard-link", "reparse-point", "writable"],
+)
+def test_backup_cleanup_retries_only_private_readonly_files(
+    monkeypatch: pytest.MonkeyPatch, attributes: int, links: int, retry: bool
+) -> None:
+    """Exercise Windows unlink failures even on hosts that can delete read-only files."""
+    from unittest.mock import Mock
+
+    from ouroboros.cli.commands import plugin_cache
+
+    fs = Mock()
+    fs.name = "nt"
+    fs.lstat.return_value = Mock(
+        st_mode=stat.S_IFREG, st_nlink=links, st_file_attributes=attributes
+    )
+    fs.unlink.side_effect = PermissionError("still locked")
+    monkeypatch.setattr(plugin_cache, "os", fs)
+
+    plugin_cache._retry_readonly_unlink(fs.unlink, "old.pack", PermissionError())
+
+    if retry:
+        fs.chmod.assert_called_once_with("old.pack", stat.S_IWRITE)
+        fs.unlink.assert_called_once_with("old.pack")
+    else:
+        fs.chmod.assert_not_called()
+        fs.unlink.assert_not_called()
 
 
 def test_stage_url_cache_refresh_restores_backup_when_promote_fails(

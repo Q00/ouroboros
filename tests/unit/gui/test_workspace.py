@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +59,83 @@ def test_states_are_read_without_changing_the_folder(tmp_path: Path) -> None:
     _git(folder, "add", "a.txt")
     _commit(folder)
     assert workspace.git_state(str(folder)).kind == "ready"
+
+
+@pytest.fixture
+def legacy_code_page(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Decode text output as CP949 unless the console names an encoding, as Korean Windows does.
+
+    The real git still runs, so this also covers hosts whose own locale is
+    UTF-8. Returns the encoding each call asked for.
+    """
+    real = subprocess.run
+    requested: list[object] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        requested.append(kwargs.get("encoding"))
+        return real(argv, **{"encoding": "cp949", **kwargs})  # type: ignore[call-overload]
+
+    monkeypatch.setattr(
+        workspace,
+        "subprocess",
+        SimpleNamespace(
+            run=run, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired
+        ),
+    )
+    return requested
+
+
+@pytest.mark.parametrize("name", ["project", "문서", "한글", "My 프로젝트"])
+def test_states_do_not_depend_on_the_code_page(
+    tmp_path: Path, legacy_code_page: list[object], name: str
+) -> None:
+    folder = _folder(tmp_path, name)
+    _git(folder, "init", "-q")
+    assert workspace.git_state(str(folder)).kind == "no_commits"
+    (folder / "a.txt").write_text("a")
+    _git(folder, "add", "a.txt")
+    _commit(folder)
+
+    state = workspace.git_state(str(folder))
+
+    assert state.kind == "ready"
+    assert workspace.workspace_problem(state) is None  # a hand-off may start here
+    assert set(legacy_code_page) == {"utf-8"}
+
+
+@pytest.mark.usefixtures("legacy_code_page")
+def test_a_broken_git_entry_under_a_korean_path_is_still_unreadable(tmp_path: Path) -> None:
+    parent = _folder(tmp_path, "문서")
+    _git(parent, "init", "-q")
+    folder = _folder(parent, "프로젝트")
+    (folder / ".git").mkdir()  # git skips it and resolves the parent repository
+
+    state = workspace.git_state(str(folder))
+
+    assert state.kind == "unreadable"
+    assert state.detail == f"{folder.resolve() / '.git'} is not a git repository git can use."
+
+
+@pytest.mark.parametrize("name", ["문서", "한글"])
+def test_git_state_under_a_korean_path_with_a_cp949_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    folder = _folder(tmp_path, name)
+    _git(folder, "init", "-q")
+    # Exercise real Git pipes with the Korean Windows default even on UTF-8 hosts.
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp949")
+
+    assert workspace.git_state(str(folder)).kind == "no_commits"
+    assert workspace.prepare_git(str(folder)) == "committed"
+    assert workspace.git_state(str(folder)).kind == "ready"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires byte-oriented filenames")
+def test_git_state_preserves_non_utf8_root_bytes(tmp_path: Path) -> None:
+    folder = _folder(tmp_path, os.fsdecode(b"repo-\xff"))
+    _git(folder, "init", "-q")
+
+    assert workspace.git_state(str(folder)).kind == "no_commits"
 
 
 def test_a_plain_folder_becomes_a_repository_with_one_empty_commit(

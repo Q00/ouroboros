@@ -28,7 +28,10 @@ def test_runtime_setup_with_existing_completion_credentials(tmp_path, runtime, k
     config = yaml.safe_load((tmp_path / "config.yaml").read_text())
     assert config["orchestrator"]["runtime_backend"] == runtime
     assert config["orchestrator"][key] == "/synthetic/runtime"
-    assert config["llm"]["backend"] == fresh_config_data()["llm"]["backend"]
+    expected = (
+        "deferred" if runtime in ("grok", "antigravity") else fresh_config_data()["llm"]["backend"]
+    )
+    assert config["llm"]["backend"] == expected
     assert credentials.read_bytes() == before
 
 
@@ -88,7 +91,10 @@ def test_runtime_setup_creates_fresh_config_and_credentials(tmp_path, runtime, k
     config = yaml.safe_load((tmp_path / "config.yaml").read_text())
     assert config["orchestrator"]["runtime_backend"] == runtime
     assert config["orchestrator"][key] == "/synthetic/runtime"
-    assert config["llm"]["backend"] == fresh_config_data()["llm"]["backend"]
+    expected = (
+        "deferred" if runtime in ("grok", "antigravity") else fresh_config_data()["llm"]["backend"]
+    )
+    assert config["llm"]["backend"] == expected
     assert (tmp_path / "credentials.yaml").is_file()
 
 

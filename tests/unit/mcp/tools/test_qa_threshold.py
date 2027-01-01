@@ -57,3 +57,36 @@ async def test_qa_omitted_threshold_keeps_default():
     assert result.is_ok
     assert result.value.meta["pass_threshold"] == 0.8
     assert result.value.meta["passed"] is True
+
+
+@pytest.mark.parametrize(
+    ("score", "threshold", "verdict", "action"),
+    [
+        ("0.00008", "0.00009", "fail", "escalate"),
+        ("0.00008", "0.00008", "pass", "done"),
+        ("0.00", "0.00", "pass", "done"),
+        ("0.799", "0.80", "revise", "continue"),
+        ("0.80", "0.801", "revise", "continue"),
+        ("0.399", "0.80", "fail", "escalate"),
+        ("0.80", "0.80", "pass", "done"),
+    ],
+)
+async def test_qa_displays_the_values_that_decided_the_verdict(score, threshold, verdict, action):
+    adapter = AsyncMock()
+    adapter.complete.return_value = Result.ok(
+        CompletionResponse(content=f'{{"score": {score}}}', model="fake", usage=UsageInfo(0, 0, 0))
+    )
+    handler = QAHandler(llm_adapter=adapter, llm_backend="claude_code")
+    result = await handler.handle({**_ARGS, "pass_threshold": threshold})
+
+    assert result.is_ok
+    text = result.value.content[0].text.splitlines()
+    assert f"Score: {score} / 1.00 [{verdict.upper()}]" in text
+    assert f"Threshold: {threshold}" in text
+    assert f"Loop Action: {action}" in text
+    meta = result.value.meta
+    assert meta["score"] == float(score)
+    assert meta["pass_threshold"] == float(threshold)
+    assert meta["passed"] is (verdict == "pass")
+    assert meta["verdict"] == verdict
+    assert meta["loop_action"] == action

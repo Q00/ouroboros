@@ -45,8 +45,8 @@ jobs:
 
           assert claude_agent_sdk is not None
           assert mcp is not None
-          assert version("claude-agent-sdk") == "0.2.176"
-          assert version("anthropic") == "2.3.0"
+          assert version("claude-agent-sdk") == "0.2.200"
+          assert version("anthropic") == "2.23.0"
           assert version("mcp").split(".", maxsplit=1)[0] == "1"
           subprocess.run(["uv", "pip", "check", "--python", sys.executable], check=True)
           PY
@@ -296,6 +296,10 @@ jobs:
 
       - name: Run targeted Windows detached worker regressions
         id: detached-worker-tests
+        # Always run after an earlier Windows step fails or the job is
+        # cancelled, so the report can distinguish a skipped test from missing
+        # evidence.
+        if: ${{ always() }}
         shell: pwsh
         env:
           HOME: ${{ runner.temp }}/ooo-detached-worker/home
@@ -323,6 +327,9 @@ jobs:
           $selectedTests = @(
             'tests/integration/mcp/test_detached_probe_process.py',
             'tests/unit/mcp/test_detached_jobs.py',
+            'tests/unit/mcp/test_detached_artifacts.py::test_native_windows_private_artifact_round_trip',
+            'tests/unit/mcp/test_detached_artifacts.py::test_windows_lease_failure_has_no_path_fallback',
+            'tests/unit/mcp/test_detached_artifacts.py::test_request_validation_precedes_consumption',
             'tests/integration/mcp/test_detached_job_worker.py::test_detached_job_survives_accepting_process_exit',
             'tests/integration/mcp/test_detached_job_worker.py::test_external_controller_cancels_detached_owner',
             'tests/integration/mcp/test_detached_job_worker.py::test_nested_handoff_gets_independent_durable_owner',
@@ -360,7 +367,7 @@ jobs:
               passed = len(cases) - failed - skipped
               lines += [f"Observed: {passed} passed, {failed} failed/error, {skipped} skipped.", "",
                         "| Observation | Result | Detail |", "|---|---|---|"]
-              invalid = not cases or passed == 0 or failed > 0
+              invalid = not cases or passed == 0 or failed > 0 or skipped > 0
               checks = (
                   ("Console association", "test_venv_worker_completes_without_allocating_a_console_window"),
                   ("Visible window", "test_venv_worker_completes_without_a_visible_console_window"),
@@ -378,6 +385,7 @@ jobs:
                       elif skip is not None:
                           status = "UNSUPPORTED / NOT VERIFIED"
                           detail = skip.get("message") or skip.text or "Observation unavailable."
+                          invalid = True
                           print(f"::warning::{label}: {status}: {detail}")
                       else:
                           status, detail = "PASS", "Legacy positive control and candidate assertions passed."
@@ -389,7 +397,7 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
               output.write(text)
           print(text)
-          if invalid:
+          if invalid or os.environ["OOO_WORKER_TEST_OUTCOME"] != "success":
               raise SystemExit(1)
 
       - name: Upload detached worker regression evidence

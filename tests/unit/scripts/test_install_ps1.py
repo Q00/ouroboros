@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -74,6 +75,52 @@ def test_ps1_parses_under_pwsh() -> None:
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("shell", ["powershell", "pwsh"])
+@pytest.mark.parametrize(
+    ("saved", "neighbor"),
+    [("hermes", None), ("hermes", "gemini"), (None, "gemini")],
+)
+def test_saved_runtime_uses_literal_profile_path(
+    tmp_path: Path, shell: str, saved: str | None, neighbor: str | None
+) -> None:
+    """Read only the exact profile, even when another path matches the wildcard."""
+    executable = shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} not installed")
+    profile = tmp_path / "profiles[1]" / "tester"
+    other = tmp_path / "profiles1" / "tester"
+    for home, runtime in ((profile, saved), (other, neighbor)):
+        config = home / ".ouroboros" / "config.yaml"
+        config.parent.mkdir(parents=True)
+        if runtime:
+            config.write_text(f"orchestrator:\n  runtime_backend: {runtime}\n", encoding="utf-8")
+
+    # Load only the lookup function, without running installation or setup.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    $env:OOO_TEST_INSTALLER, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors -join '; ') }
+$lookup = $ast.Find({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Get-SavedRuntime'
+}, $true)
+ConvertTo-Json -InputObject (& ($lookup.Body.GetScriptBlock()))
+"""
+    result = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "USERPROFILE": str(profile), "OOO_TEST_INSTALLER": str(INSTALL_PS1)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == (saved or "")
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
