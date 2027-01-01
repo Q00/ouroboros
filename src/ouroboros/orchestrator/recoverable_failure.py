@@ -115,6 +115,10 @@ _LIMIT_PATTERN = re.compile(
     r"\b(?:hit|reached|exceeded|exhausted|depleted|reset|resets)\b",
     re.IGNORECASE,
 )
+_WEEKLY_CREDIT_ERROR = re.compile(
+    r"you['’]ve hit your weekly limit\b.{0,120}\bout of usage credits\b",
+    re.IGNORECASE,
+)
 _CONCURRENCY_LIMIT_PATTERN = re.compile(
     r"\b(?:too\s+many\s+concurrent\s+requests"
     r"|(?:request\s+)?concurrenc(?:y|ies)\s+(?:limit|cap|maximum|exceeded|reached)"
@@ -518,6 +522,11 @@ def is_usage_limit_pause_message(
         return True
 
     for metadata in metadata_rows:
+        # Worker turns can carry only a string error, without a status or
+        # error_type. Do not promote arbitrary task text to a provider pause.
+        error = _metadata_value(metadata, "error")
+        if isinstance(error, str) and _WEEKLY_CREDIT_ERROR.match(error.strip()):
+            return True
         kind = _metadata_value(metadata, "kind")
         if isinstance(kind, str) and kind.strip().lower() in _RECOVERY_KINDS:
             return True
