@@ -2,7 +2,16 @@
 
 from pathlib import Path
 
-from ouroboros.backends.capabilities import render_backend_skill_capability_guide
+import pytest
+
+from ouroboros.backends.capabilities import (
+    _BY_NAME,
+    render_backend_skill_capability_guide,
+)
+
+BACKENDS = sorted(
+    {capability.name for capability in _BY_NAME.values() if capability.skill_execution_capabilities}
+)
 
 
 def test_claude_plugin_ships_rendered_skill_capability_guide() -> None:
@@ -36,7 +45,21 @@ def test_claude_plugin_interview_skill_includes_lateral_review_dispatch() -> Non
     assert "**Milestone lateral-review dispatch**" in skill_text
     assert "meta.lateral_review_tool_args" in skill_text
     assert "required lightweight subagent review" in skill_text
-    assert "Main-session direct-answer assistance" in skill_text
+
+
+def test_interview_skill_asks_without_subagents_by_default() -> None:
+    skill_text = (Path("skills") / "interview" / "SKILL.md").read_text(encoding="utf-8")
+
+    assert "**Answer help (every question, no subagents)**" in skill_text
+    assert "`question_advisory: true`" in skill_text
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_no_backend_guide_orders_a_review_for_an_ordinary_question(backend: str) -> None:
+    guide = render_backend_skill_capability_guide(backend)
+
+    assert "do not start a review for an ordinary interview question" in guide
+    assert "researcher, contrarian, and" not in guide
 
 
 def test_claude_plugin_unstuck_skill_includes_host_capability_contract() -> None:
@@ -57,17 +80,14 @@ def test_claude_plugin_unstuck_skill_includes_host_capability_contract() -> None
     assert 'Debate response (`dispatch_mode = "inline_fallback"`)' not in skill_text
 
 
-def test_interview_skill_pins_seed_ready_guard_lane_output_shapes() -> None:
+def test_interview_skill_runs_the_seed_ready_guard_in_the_main_session() -> None:
     skill_text = (Path("skills") / "interview" / "SKILL.md").read_text(encoding="utf-8")
     step8 = skill_text.split("8. **Seed-ready Acceptance Guard.**", 1)[1].split(
         "9. **Restate gate**", 1
     )[0]
 
-    assert (
-        '{"lane_id": "closer", "verdict": "seed_ready" | "not_ready", "reason": "...", '
-        '"blocking_question": "..." | null}'
-    ) in step8
-    assert (
-        '{"lane_id": "<lane>", "severity": "high" | "medium" | "low", "finding": "...", '
-        '"question": "..." | null}'
-    ) in step8
+    assert "in one pass and without subagents" in step8
+    assert "`orchestrate_subagents`" not in step8
+    for check in ("Closure:", "Assumptions:", "Gaps:", "Ambition:"):
+        assert check in step8
+    assert "blocks closure" in step8

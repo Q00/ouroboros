@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from ouroboros.bigbang.pm_interview import PMInterviewEngine
 
 
@@ -42,3 +44,9 @@ def make_pm_engine_mock(**kwargs) -> PMInterviewEngine:
     engine.check_completion = lambda state: PMInterviewEngine.check_completion(engine, state)
 
     return engine
+
+
+@pytest.fixture
+def advisory_on_every_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt in to the panel on every question; by default a question carries none."""
+    monkeypatch.setenv("OUROBOROS_QUESTION_ADVISORY", "every_question")

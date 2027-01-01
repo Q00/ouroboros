@@ -17,8 +17,8 @@ Socratic interview that turns a vague request into the goals, constraints, and a
 - `ask_user`: ask human-judgment questions through the active runtime's `ask_user` capability.
 - `inspect_code`: answer repo-local factual questions from exact local files before asking the user.
 - `call_mcp`: use Ouroboros MCP tools for persistent interview state and seed generation.
-- `orchestrate_subagents`: run advisory lanes and the Seed-ready Acceptance Guard lanes.
-- `run_lateral_review`: invoke lateral thinking subagents before milestone turns and direct-answer synthesis.
+- `orchestrate_subagents`: run an advisory panel the response carries. Ordinary questions carry none.
+- `run_lateral_review`: run the milestone lateral review when a response requires it.
 - `web_research`: fetch current external facts only when the interview genuinely depends on them.
 - `refine_answer`: confirm structured interpretations of free-text answers before forwarding them (Refine gate).
 - `maintain_ledger`: keep ambiguity, gates, and unresolved decisions visible in the main session.
@@ -239,14 +239,18 @@ partial protocol. If the schema or opt-in is unavailable, use the normal path.
 
 2. **Route each question** through the PATHs below. First check the response:
    - `meta.status="parent_question_required"` or `meta.ask_user_directly=true`: a normal turn, not a failure. Follow the response text: ask one Socratic question yourself, never mention MCP, provider failures, or `reason_code`, and send the user's answer with `last_question` set to the exact question you asked.
-   - `meta.question_advisory_request`: run the question-first advisory fan-out below.
+   - `meta.question_advisory_subagents`: run the advisory panel below. When it is absent, the usual case, use Answer help and spawn nothing.
    - `meta.question_advisory_delivery_mode="question_only_degraded"`: ask the
      question and wait for the user's answer. This host explicitly requested
      question-only delivery; no advisory fan-out was dispatched for this turn.
    - `meta.lateral_review_required=true`: run the milestone lateral-review dispatch below.
    - Errors and `meta.reason == "initial_context_too_large"`: see Retry on failure.
 
-   **Question-first advisory fan-out**: show the interview question first. The advisory helps the human answer; it never hides, replaces, or delays the question, which stays visible while lanes run.
+   **Answer help (every question, no subagents)**: you are the advisor. Read the code, look something up, or measure it with your own tools when that changes the options, then ask at once. Offer 2-4 options that differ in substance, each with its concrete trade-off, and mark the one you recommend. Include a stronger option the user did not name when you see one inside their goal. If the question rests on a hidden assumption or a vague word, say so in one line. Never make the user wait for background work before they can answer.
+
+   **Advisory panel (on request)**: when the user asks for more help, or a choice is hard to undo and your own reading did not settle it, call `ouroboros_interview` with `session_id`, `question_advisory: true`, `last_question` set to the exact question on screen, and no `answer`. It returns the same pending question with a subagent panel. Ask at most once per question. A server set to `clarification.question_advisory: every_question` attaches the panel to every question.
+
+   **Running an attached panel**: show the interview question first. The advisory helps the human answer; it never hides, replaces, or delays the question, which stays visible while lanes run.
 
    When `meta.question_advisory_subagents` is present you MUST process every
    payload: each entry (`title`, `agent`, `prompt`, `context`) is spawn-ready work, and its prompt passes unchanged. Never reconstruct prompts from prose. Obey `meta.question_advisory_host_action`: `spawn_subagents` means parallel support was declared; `dispatch_subagents_if_supported` means native parallel dispatch when available and sequential processing otherwise; `process_payloads_sequentially` requires ordered processing. The stamped `dispatch_mode` (`host_driven`, `dispatch_mode="host_decides"`, `sequential`) says the same. The payloads are the work contract, while the host action selects the execution strategy. For parallel dispatch, start one child per payload through the active runtime's `orchestrate_subagents` capability in a single fan-out turn. Wait for every result, then synthesize.
@@ -274,8 +278,6 @@ partial protocol. If the schema or opt-in is unavailable, use the normal path.
    When `data_needed` is false, the reason describes the lane, never the user's infrastructure; say it in your own words rather than pasting the constant. `not_a_measurement`, `question_too_ambiguous_to_measure`, `answer_would_not_be_an_aggregate`: move on. `no_data_store_described`: mention it only if you know a store exists and the lane was not told about it. `store_described_but_not_callable`: yours to handle, not the user's to hear; check whether the tool is available to you, take the read yourself, or re-dispatch the lane. Do not attach read-only or cost disclaimers to measurements; nothing performs that check.
 
    **Milestone lateral-review dispatch**: `meta.lateral_review_required=true` (older responses carry only `meta.lateral_review_recommended=true`) means the interview crossed an ambiguity milestone (`initial -> progress`, `progress -> refined`, `refined -> ready`). The server raises it at most once per milestone per session. Treat it as a required lightweight subagent review for that turn, and run it silently: after showing the question, call `ouroboros_lateral_think` with `meta.lateral_review_tool_args` and dispatch its persona payloads in the same fan-out turn as the advisory lanes. Do not announce it. Its personas are only those the advisory lanes do not already run, so fold its findings into the same helper (the options or the recommended draft), never a separate block, and mention it only when a finding changes the recommended answer or the next question. If only legacy advisory fields are present, use `personas=["researcher","contrarian","simplifier"]`, a problem context with the session, milestone, and question, and a current approach describing the next interview-routing decision. If lateral tooling is unavailable, continue the interview and say the review could not be run. Lateral review never changes requirements or marks the interview complete by itself.
-
-   **Main-session direct-answer assistance**: when you would otherwise answer the MCP question yourself or compress the user's free text into a decision, the advisory lanes are your lateral review: `ambiguity_contrarian` and `answer_simplifier` run the contrarian and simplifier personas on every question, and `architecture_implications` runs the architect. Build 2-3 concrete options or one recommended draft from their output, then let the user approve, tweak, or switch to auto. Do not call `ouroboros_lateral_think` again for a question that carried advisory lanes. Only when the response carried none (for example a `meta.ask_user_directly=true` turn where you write the question yourself) and you are about to synthesize a product, UX, or architecture answer from partial input, call it at most once for that question with one persona: `contrarian` for tradeoffs, priorities, non-goals, risk, or success criteria; `architect` when the answer changes system shape or ownership; `simplifier` when the user seems busy or terse. The same silence rule applies.
 
    **PATH 1: Code Answer** (current state: stack, frameworks, dependencies, patterns, architecture, file layout). Use `inspect_code`. Description, not prescription: "the project uses JWT" is a fact; "the new feature should use JWT" is a decision, so PATH 2.
    - **PATH 1a: Auto-confirm** only when ALL hold: the answer is an exact match in a manifest or config file (`pyproject.toml`, `package.json`, `go.mod`, `Dockerfile`, `.env.example`, lock files, CI config), purely descriptive, and unambiguous (one candidate). Send `[from-code][auto-confirmed]` at once, show a non-blocking note (`ℹ️ Auto-confirmed: Python 3.12, FastAPI framework (pyproject.toml)`), and resend a correction if the user later says it is wrong.
@@ -332,16 +334,13 @@ partial protocol. If the schema or opt-in is unavailable, use the normal path.
 
 7. **Repeat steps 2-6** until the user closes the interview (send `[from-user][refined][closure]`) or the response carries `meta.seed_ready=true`.
 
-8. **Seed-ready Acceptance Guard.** When MCP signals seed-ready, do not relay completion. Before announcing it or suggesting `ooo seed`, run three lanes through `orchestrate_subagents` (one after another when the runtime has no parallel primitive), correlated by `context.lane_id`, each given the code, research, and brownfield context MCP did not see:
-   - `closer`: apply the criteria in `seed-closer.md`, resolved like the Path B role prompt. Its verdict gates.
-   - `contrarian`: hidden assumptions, overloaded terms, decisions the interview skipped.
-   - `gap_hunter`: missing requirements, unlisted constraints, unhandled edge cases, unverifiable acceptance criteria.
+8. **Seed-ready Acceptance Guard.** When MCP signals seed-ready, do not relay completion. Before announcing it or suggesting `ooo seed`, check the interview yourself, in one pass and without subagents, using the code, research, and brownfield context MCP did not see:
+   - Closure: apply the criteria in `seed-closer.md`, resolved like the Path B role prompt.
+   - Assumptions: hidden assumptions, overloaded terms, and decisions the interview skipped.
+   - Gaps: missing requirements, unlisted constraints, unhandled edge cases, and acceptance criteria nobody could verify.
+   - Ambition: anything the user asked for that the answers quietly shrank or dropped.
 
-   Each lane returns only JSON:
-   - `closer`: `{"lane_id": "closer", "verdict": "seed_ready" | "not_ready", "reason": "...", "blocking_question": "..." | null}`
-   - `contrarian` / `gap_hunter`: `{"lane_id": "<lane>", "severity": "high" | "medium" | "low", "finding": "...", "question": "..." | null}`; `high` only when the gap would materially change the implementation.
-
-   Closure is blocked when the `closer` verdict is not `seed_ready` or any `contrarian` / `gap_hunter` severity is `high`. Then override the signal ("MCP says seed-ready, but I am not accepting it yet because <gap>."), explain the gap briefly, and ask the single highest-impact blocking question through PATH 2 or PATH 3.
+   Only a gap that would materially change the implementation blocks closure. Then override the signal ("MCP says seed-ready, but I am not accepting it yet because <gap>."), explain the gap briefly, and ask the single highest-impact blocking question through PATH 2 or PATH 3. Leave smaller open points to execution.
 
 9. **Restate gate** (after the Seed-ready Acceptance Guard passes). Restate the agreed goal as one sentence and ask through `ask_user`: "goal: <one-sentence restatement>. If someone else read only this line, would they arrive at the outcome you have in mind?" Show separately any concrete constraints whose exact wording should carry into the Seed, and ask the user to approve the goal and those constraints together. Options: `Yes, generate seed`, `Adjust wording`, `Missing scope`.
    - `Yes, generate seed`: suggest `ooo seed`. Retain the exact wording of any constraints separately shown and explicitly approved with this restatement for the Seed handoff. Include only approved wording from this interview.

@@ -325,6 +325,8 @@ UNTRUSTED_ENV_DENYLIST = frozenset(
         # re-executes successful children and can double token spend.
         "OUROBOROS_MODEL_TIER_ROUTING",
         "OUROBOROS_SHADOW_REPLAY",
+        # ``every_question`` starts up to six child sessions per question.
+        "OUROBOROS_QUESTION_ADVISORY",
         # Evolve fallback Stage 1 toggle: whether project mechanical.toml
         # commands run for unmarked evolve output. An operator's persisted
         # opt-out in ~/.ouroboros/.env must not lose the load-order race to a

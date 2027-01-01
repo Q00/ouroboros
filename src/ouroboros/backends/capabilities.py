@@ -187,9 +187,8 @@ _CODEX_SKILL_EXECUTION_CAPABILITIES: tuple[SkillExecutionCapability, ...] = (
         guidance=(
             "When an interview response marks `lateral_review_required=true`, call "
             "`ouroboros_lateral_think` with the supplied `lateral_review_tool_args` "
-            "before routing the next interview turn. For direct-answer synthesis, "
-            "run a lightweight multi-perspective review with researcher, contrarian, "
-            "and simplifier, then present only the actionable options or draft answer."
+            "before routing the next interview turn. Otherwise answer from your own "
+            "reading: do not start a review for an ordinary interview question."
         ),
     ),
     SkillExecutionCapability(
@@ -278,10 +277,8 @@ _GENERIC_SKILL_EXECUTION_CAPABILITIES: tuple[SkillExecutionCapability, ...] = (
         guidance=(
             "When an interview response marks `lateral_review_required=true`, call "
             "`ouroboros_lateral_think` with the supplied `lateral_review_tool_args` "
-            "before routing the next interview turn. When directly synthesizing an "
-            "answer for the user, run researcher, contrarian, and simplifier "
-            "perspectives first, then collapse the result into concise choices or a "
-            "recommended draft."
+            "before routing the next interview turn. Otherwise answer from your own "
+            "reading: do not start a review for an ordinary interview question."
         ),
     ),
     SkillExecutionCapability(
@@ -389,9 +386,9 @@ _ZCODE_SKILL_EXECUTION_CAPABILITIES: tuple[SkillExecutionCapability, ...] = (
     SkillExecutionCapability(
         name="run_lateral_review",
         guidance=(
-            "Within a single `--prompt` turn, run researcher, contrarian, and "
-            "simplifier perspectives before collapsing the result into concise "
-            "choices or a recommended draft."
+            "When a response asks for a lateral review, run its perspectives within "
+            "the single `--prompt` turn. Otherwise answer from your own reading: do "
+            "not start a review for an ordinary interview question."
         ),
     ),
     SkillExecutionCapability(

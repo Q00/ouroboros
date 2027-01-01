@@ -1169,6 +1169,8 @@ def build_interview_subagent(
     turn_context: Any | None = None,
     adapter_question: str | None = None,
     language_calibration: Any | None = None,
+    question_advisory: bool = True,
+    question_to_advise: str | None = None,
 ) -> SubagentPayload:
     """Build a start, answer, or resume subagent payload for Socratic interview."""
     from ouroboros.agents.loader import load_agent_prompt
@@ -1180,7 +1182,9 @@ def build_interview_subagent(
             system_prompt = f"{system_prompt}\n\n{prompt_guidance()}"
     system_prompt = bounded_system_prompt(system_prompt)
     seed_closer_summary = _load_seed_closer_summary()
-    plugin_question_advisory = """
+    plugin_question_advisory = ""
+    if question_advisory:
+        plugin_question_advisory = """
 ## Question-first Advisory Fanout
 1. Show the interview question first.
 2. Then add a compact helper from: code_context, web_context, ambiguity_contrarian,
@@ -1257,6 +1261,27 @@ and ask the next clarifying question or declare ready only after the Seed-ready 
 
 Continue the interview."""
 
+    elif question_to_advise:
+        prompt = f"""{system_prompt}
+
+---
+
+## Your Task
+
+The user is looking at the interview question below and asked for help with it.
+Advise on that exact question. Do not ask a different one, do not answer it for
+the user, and do not score or close the interview.
+{transcript_section}
+{plugin_question_advisory}
+
+## Session ID
+{session_id}
+
+## Pending Question
+{question_to_advise}
+
+Show the pending question unchanged, then the helper, and wait for the user's answer."""
+
     else:
         prompt = f"""{system_prompt}
 
@@ -1287,8 +1312,11 @@ Continue the interview."""
             else turn_context
         ),
         "adapter_question": adapter_question,
-        "question_advisory_strategy": "plugin_child_question_first_advisory",
     }
+    if question_to_advise:
+        context["question_to_advise"] = question_to_advise
+    if question_advisory:
+        context["question_advisory_strategy"] = "plugin_child_question_first_advisory"
 
     return build_subagent_payload(
         tool_name="ouroboros_interview",

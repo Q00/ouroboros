@@ -49,6 +49,8 @@ from ouroboros.orchestrator.capabilities import (
 from ouroboros.orchestrator.disposable_memory import DisposableMemory
 from ouroboros.persistence.artifact_store import ArtifactStore
 
+pytestmark = pytest.mark.usefixtures("advisory_on_every_question")
+
 
 def _bounded_submit(
     registry: FanoutRegistry,

@@ -14,9 +14,13 @@ from ouroboros.mcp.tools.fanout import FanoutRegistry
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("question_only", [True, False])
-async def test_sdk_host_question_only_returns_question_without_a_fanout(tmp_path, question_only):
+async def test_sdk_host_question_only_returns_question_without_a_fanout(
+    tmp_path, monkeypatch, question_only
+):
     """An SDK client's advertised mode reaches the real interview handler."""
     import anyio
+
+    monkeypatch.setenv("OUROBOROS_QUESTION_ADVISORY", "every_question")
 
     pytest.importorskip("mcp.server")
     from mcp.client.session import ClientSession
