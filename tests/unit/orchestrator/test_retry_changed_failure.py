@@ -3,19 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import io
-import random
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from _pytest._io import TerminalWriter
-from _pytest.terminal import format_session_duration
 import pytest
 
 from ouroboros.core.seed import AcceptanceCriterionSpec
 from ouroboros.orchestrator.parallel_executor import ParallelACExecutor
 from ouroboros.orchestrator.parallel_executor_models import ACExecutionOutcome, ACExecutionResult
-from ouroboros.orchestrator.retry_hints import is_same_failure
 from ouroboros.orchestrator.verifier import VerifierVerdict
 from ouroboros.orchestrator.verify_gate_outcome import _VerifyGateOutcome
 from tests.unit.orchestrator.test_parallel_executor_verify_by_default import (
@@ -89,20 +84,8 @@ async def test_a_changing_reason_keeps_the_whole_budget(tmp_path: Any) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        ("9 failed", "9 failed"),
-        ("9 failed in 1.20s", "9 failed in 3.41s"),
-        ("Ran 3 tests in 0.001s\n\nFAILED", "Ran 3 tests in 0.214s\n\nFAILED"),
-        (
-            "E  assert 1 == 2\n=== 1 failed, 12 passed, 2 warnings in 59.90s ===\n",
-            "E  assert 1 == 2\n=== 1 failed, 12 passed, 2 warnings in 61.20s (0:01:01) ===\n",
-        ),
-    ],
-)
-async def test_the_same_failure_twice_stops_early(tmp_path: Any, first: str, second: str) -> None:
-    assert await _dispatches(tmp_path, [_rejected(first), _rejected(second)]) == 2
+async def test_the_same_failure_twice_stops_early(tmp_path: Any) -> None:
+    assert await _dispatches(tmp_path, [_rejected("9 failed"), _rejected("9 failed")]) == 2
 
 
 @pytest.mark.asyncio
@@ -146,18 +129,24 @@ async def test_an_attempt_without_check_output_is_still_listed(tmp_path: Any) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "line",
-    [
-        "AssertionError: expected 'retry in 5s', got 'retry in {}s'",
-        "build finished in {}s",
-        "3 jobs in {}s",
-        "log: 1 failed in {}s, limit 5s",
-    ],
-)
-async def test_a_time_the_program_prints_is_a_change(tmp_path: Any, line: str) -> None:
-    outputs = [line.format(seconds) for seconds in (1, 2, 3, 4)]
+@pytest.mark.parametrize("line", ["retry in {}s", "1 failed in 0.1{}s", "x" * 2_500 + "{}"])
+async def test_any_difference_in_the_output_is_a_change(tmp_path: Any, line: str) -> None:
+    outputs = [line.format(number)[-2_000:] for number in (1, 2, 3, 4)]
     assert await _dispatches(tmp_path, [_rejected(output) for output in outputs]) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hidden", ["OK", "K", "x"])
+async def test_an_entry_ends_where_the_output_ends(tmp_path: Any, hidden: str) -> None:
+    spec = AcceptanceCriterionSpec(
+        description="ac", verify_command="run-hidden-check --strict", output_assertion=hidden
+    )
+    first = (f"{hidden}\n" * 1_000)[-1_980:] + "FAILED test_price"
+    prompts = await _prompts(tmp_path, [_rejected(t) for t in (first, "2", "3", "4")], spec)
+
+    entry = prompts[2].split("- Attempt 1: ")[1].split("\nCompare these with")[0]
+    assert entry.endswith("FAILED test_price")
+    assert len(entry) <= 1_000
 
 
 @pytest.mark.asyncio
@@ -206,118 +195,3 @@ async def test_each_criterion_keeps_its_own_history(tmp_path: Any) -> None:
     for index in (0, 1):
         assert f"- Attempt 1: criterion {index} try 1" in prompts[2][index]
         assert f"criterion {1 - index}" not in prompts[2][index]
-
-
-_DURATIONS = (0.004, 7.15, 59.9, 61.2, 3_599.0, 4_000.5, 90_061.0)
-_COUNTS = (
-    "no tests ran",
-    "1 failed",
-    "12 failed, 3 passed, 1 skipped, 2 deselected, 1 xfailed, 1 xpassed, 1 warning, 2 errors",
-    "1 failed, 1 rerun",
-    "1 failed, 3 subtests passed",
-    "no tests collected",
-    "no tests collected (4 deselected)",
-    "1 test collected, 1 error",
-    "3/7 tests collected (4 deselected), 2 errors",
-)
-
-
-def _pytest_summary(counts: str, seconds: float, *, quiet: bool, color: bool) -> str:
-    """The summary line, laid out by pytest itself."""
-    message = f"{counts} in {format_session_duration(seconds)}"
-    stream = io.StringIO()
-    writer = TerminalWriter(stream)
-    writer.hasmarkup = color
-    writer.fullwidth = 80
-    if quiet:
-        writer.line(message, red=True)
-    else:
-        writer.sep("=", message, fullwidth=80, red=True)
-    return stream.getvalue()
-
-
-@pytest.mark.parametrize("before", ["", "E  assert 1 == 2\n" * 200], ids=["short", "cut"])
-@pytest.mark.parametrize("color", [False, True])
-@pytest.mark.parametrize("quiet", [False, True])
-@pytest.mark.parametrize("counts", _COUNTS)
-def test_the_run_time_of_pytest_never_hides_a_repeat(
-    counts: str, quiet: bool, color: bool, before: str
-) -> None:
-    tails = [
-        (before + _pytest_summary(counts, seconds, quiet=quiet, color=color))[-2000:]
-        for seconds in _DURATIONS
-    ]
-    for first in tails:
-        assert all(is_same_failure(_rejected(first), _rejected(second)) for second in tails)
-    other = (before + _pytest_summary("2 failed", 7.15, quiet=quiet, color=color))[-2000:]
-    assert not any(is_same_failure(_rejected(tail), _rejected(other)) for tail in tails)
-
-
-def test_any_other_change_in_a_tail_is_seen() -> None:
-    rng = random.Random(3319)
-    summary = [_pytest_summary("1 failed", time, quiet=False, color=False) for time in (7.1, 61.0)]
-    for length in (40, 1_800, 4_000):
-        for _ in range(300):
-            body = "".join(rng.choice("ab 12=s\n") for _ in range(length)) + "\n"
-            first, second = ((body + line)[-2000:] for line in summary)
-            assert is_same_failure(_rejected(first), _rejected(second))
-            # Both tails show the body from here on.
-            shown = min(len(first), len(second)) - len(max(summary, key=len))
-            at = len(second) - len(summary[1]) - 1 - rng.randrange(shown)
-            changed = second[:at] + "Z" + second[at + 1 :]
-            assert not is_same_failure(_rejected(first), _rejected(changed))
-
-
-@pytest.mark.parametrize("quiet", [False, True])
-def test_a_run_time_that_moves_the_cut_never_hides_a_repeat(quiet: bool) -> None:
-    summaries = [
-        _pytest_summary("1 failed", seconds, quiet=quiet, color=False) for seconds in _DURATIONS
-    ]
-    for length in range(1_880, 2_010):
-        body = "".join(f"{number % 10}" for number in range(length)) + "\n"
-        tails = [(body + summary)[-2000:] for summary in summaries]
-        for first in tails:
-            for second in tails:
-                assert is_same_failure(_rejected(first), _rejected(second))
-                # A change that both tails show is never taken for a moved cut.
-                changed = second[:1_850] + "Z" + second[1_851:]
-                assert changed != second
-                assert not is_same_failure(_rejected(first), _rejected(changed))
-
-
-def test_a_whole_output_is_not_the_end_of_a_cut_one() -> None:
-    cut = ("E  assert 1 == 2\n" * 200 + "1 failed in 7.15s\n")[-2000:]
-    assert not is_same_failure(_rejected("1 failed in 4.40s\n"), _rejected(cut))
-    assert not is_same_failure(_rejected(cut), _rejected("1 failed in 4.40s\n"))
-
-
-@pytest.mark.parametrize("seconds", [0.12, 61.2, 90_061.0])
-@pytest.mark.parametrize("quiet", [False, True])
-@pytest.mark.parametrize("counts", _COUNTS)
-def test_any_other_text_in_a_summary_line_is_compared(
-    counts: str, quiet: bool, seconds: float
-) -> None:
-    line = _pytest_summary(counts, seconds, quiet=quiet, color=False).rstrip("\n")
-    for position in range(line.index(counts), line.index(counts) + len(counts) + len(" in ")):
-        changed = f"{line[:position]}Z{line[position + 1 :]}"
-        assert not is_same_failure(_rejected(line), _rejected(changed))
-    for extra in (" (test_price)", " price", "(0:00:01)", " (1:2)", " ="):
-        assert not is_same_failure(_rejected(line), _rejected(line + extra))
-        assert not is_same_failure(_rejected(line), _rejected(extra + line))
-        assert not is_same_failure(_rejected(line + extra), _rejected(line + extra + "!"))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "line",
-    [
-        "1 failed in 0.12s (test_{})",
-        "=== 1 failed in 0.12s (test_{}) ===",
-        "1 failed in {}s",
-        "Ran 3 tests in 0.001s (case {})",
-        "= 1 failed in 0.1{}s",
-    ],
-)
-async def test_a_changing_note_on_a_summary_keeps_the_budget(tmp_path: Any, line: str) -> None:
-    outputs = [line.format(number) for number in (1, 2, 3, 4)]
-    assert await _dispatches(tmp_path, [_rejected(output) for output in outputs]) == 4

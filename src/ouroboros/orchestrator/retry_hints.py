@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-import re
+import sys
 from typing import TYPE_CHECKING, Any
 
 from ouroboros.core.seed import AcceptanceCriterionSpec
@@ -26,7 +26,6 @@ from ouroboros.orchestrator.parallel_executor_models import (
     package_failure_class,
     package_repair,
 )
-from ouroboros.orchestrator.verify_gate_outcome import _VERIFY_OUTPUT_TAIL_CHARS
 from ouroboros.resilience.lateral import build_lateral_change_of_approach_directive
 
 if TYPE_CHECKING:
@@ -39,18 +38,20 @@ _MAX_EARLIER_FAILURE_CHARS = 1_000
 log = get_logger(__name__)
 
 
-def _sanitize_fragment(text: str, spec: AcceptanceCriterionSpec | None) -> str:
+def _sanitize_fragment(
+    text: str, spec: AcceptanceCriterionSpec | None, max_chars: int = _MAX_HINT_CHARS
+) -> str:
     """Redact exact values and drop fragments carrying transformed variants."""
 
     if spec is None:
-        return redact_and_truncate_text(text, max_chars=_MAX_HINT_CHARS)
+        return redact_and_truncate_text(text, max_chars=max_chars)
     if contains_unsupported_terminal_control(text):
         return ""
     hidden_values = (spec.verify_command, spec.output_assertion)
     if contains_transformed_hidden_contract_value(text, hidden_values):
         return ""
     sanitized = redact_hidden_contract_values(text, hidden_values)
-    return redact_and_truncate_text(sanitized, max_chars=_MAX_HINT_CHARS)
+    return redact_and_truncate_text(sanitized, max_chars=max_chars)
 
 
 def _entry_fact(entry: Any) -> str | None:
@@ -145,16 +146,17 @@ def _earlier_attempts(
 ) -> str:
     """Render the failures before the latest one, then add the latest to ``earlier``.
 
-    An entry is the end of the check output as the hint for its own attempt showed
-    it, redacted the same way, so the list exposes nothing new to a worker.
+    An entry is the end of the check output, redacted by the rules of the retry hint.
     """
 
     entries = "\n".join(f"- Attempt {number}: {text}" for number, text in enumerate(earlier, 1))
     outcome = result.verify_gate_outcome
     shown = ""
     if outcome is not None and not outcome.passed and package_repair(result) is None:
-        # Redacted first and cut last, so a cut never leaves part of a hidden value.
-        shown = _sanitize_fragment(outcome.output_tail, spec).strip().replace("\n", "\n  ")
+        # Redacted in full and cut last: a cut never leaves part of a hidden value, and
+        # the end of the output survives even where redaction made the text longer.
+        shown = _sanitize_fragment(outcome.output_tail, spec, max_chars=sys.maxsize)
+        shown = shown.strip().replace("\n", "\n  ")
     earlier.append(shown[-_MAX_EARLIER_FAILURE_CHARS:] or "no check output")
     if not entries:
         return ""
@@ -245,60 +247,14 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
     return None
 
 
-# The summary line of pytest or unittest, whose run time differs between
-# two otherwise equal runs. A time anywhere else may be what the check is about.
-_PYTEST_COUNT = r"\d+ (?:subtests )?(?:failed|passed|skipped|deselected|xfailed|xpassed|rerun|errors?|warnings?)"
-_PYTEST_COLLECTED = r"(?:no|\d+|\d+/\d+) tests? collected(?: \(\d+ deselected\))?"
-_PYTEST_SUMMARY = (
-    rf"(no tests ran|(?:{_PYTEST_COLLECTED}|{_PYTEST_COUNT})(?:, {_PYTEST_COUNT})*)"
-    r" in \d+\.\d\ds(?: \((?:\d+ days?, )?\d+:\d\d:\d\d\))?"
-)
-_RUN_SUMMARY_RES = tuple(
-    re.compile(pattern)
-    for pattern in (
-        rf"{_PYTEST_SUMMARY}\r?",
-        rf"=+ {_PYTEST_SUMMARY} =+\r?",
-        r"(Ran \d+ tests?) in \d+\.\d{3}s\r?",
-    )
-)
-_ANSI_STYLE_RE = re.compile(r"\x1b\[[\d;]*m")
-
-
-def _without_run_time(tail: str) -> str:
-    """Drop the run time, and the padding that depends on it, from summary lines."""
-
-    lines = tail.split("\n")
-    for position, line in enumerate(lines):
-        plain = _ANSI_STYLE_RE.sub("", line)
-        for pattern in _RUN_SUMMARY_RES:
-            if summary := pattern.fullmatch(plain):
-                lines[position] = f"{summary[1]} in <time>"
-    return "\n".join(lines)
-
-
-def _is_same_output(previous: str, latest: str) -> bool:
-    """Return whether two output tails are equal apart from a test runner's run time.
-
-    A tail of full length may have lost its start, and a longer run time makes it
-    lose more. Such a tail then equals the end of the other one. A shorter tail is
-    the whole output, so it never counts as the end of anything.
-    """
-
-    first, second = _without_run_time(previous), _without_run_time(latest)
-    return (
-        first == second
-        or (len(previous) >= _VERIFY_OUTPUT_TAIL_CHARS and second.endswith(first))
-        or (len(latest) >= _VERIFY_OUTPUT_TAIL_CHARS and first.endswith(second))
-    )
-
-
 def is_same_failure(
     previous: ACExecutionResult | BaseException | None, latest: ACExecutionResult | BaseException
 ) -> bool:
     """Return whether two attempts in a row failed the same way.
 
     Every rejection by the verify gate has one class, so the class alone cannot
-    tell ten failing tests from one. What the gate observed has to match as well.
+    tell ten failing tests from one. What the gate observed has to match as well,
+    to the character: an output that differs only in a run time keeps the retries.
     """
 
     if not isinstance(previous, ACExecutionResult) or not isinstance(latest, ACExecutionResult):
@@ -306,17 +262,14 @@ def is_same_failure(
     failure_class = failure_class_for_result(latest)
     if failure_class is None or failure_class != failure_class_for_result(previous):
         return False
-    before, after = (
-        None if outcome is None or outcome.passed else outcome
-        for outcome in (previous.verify_gate_outcome, latest.verify_gate_outcome)
-    )
+    before, after = previous.verify_gate_outcome, latest.verify_gate_outcome
     if before is None or after is None:
         return before is after
     return (
         before.reason == after.reason
         and before.missing_artifacts == after.missing_artifacts
         and before.workspace_mutated == after.workspace_mutated
-        and _is_same_output(before.output_tail, after.output_tail)
+        and before.output_tail == after.output_tail
     )
 
 
