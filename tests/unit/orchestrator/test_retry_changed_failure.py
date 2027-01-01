@@ -93,7 +93,7 @@ async def test_a_changing_reason_keeps_the_whole_budget(tmp_path: Any) -> None:
     ("first", "second"),
     [
         ("9 failed", "9 failed"),
-        ("9 failed in 1.2s", "9 failed in 3.41s"),
+        ("9 failed in 1.20s", "9 failed in 3.41s"),
         ("Ran 3 tests in 0.001s\n\nFAILED", "Ran 3 tests in 0.214s\n\nFAILED"),
         (
             "E  assert 1 == 2\n=== 1 failed, 12 passed, 2 warnings in 59.90s ===\n",
@@ -289,3 +289,35 @@ def test_a_whole_output_is_not_the_end_of_a_cut_one() -> None:
     cut = ("E  assert 1 == 2\n" * 200 + "1 failed in 7.15s\n")[-2000:]
     assert not is_same_failure(_rejected("1 failed in 4.40s\n"), _rejected(cut))
     assert not is_same_failure(_rejected(cut), _rejected("1 failed in 4.40s\n"))
+
+
+@pytest.mark.parametrize("seconds", [0.12, 61.2, 90_061.0])
+@pytest.mark.parametrize("quiet", [False, True])
+@pytest.mark.parametrize("counts", _COUNTS)
+def test_any_other_text_in_a_summary_line_is_compared(
+    counts: str, quiet: bool, seconds: float
+) -> None:
+    line = _pytest_summary(counts, seconds, quiet=quiet, color=False).rstrip("\n")
+    for position in range(line.index(counts), line.index(counts) + len(counts) + len(" in ")):
+        changed = f"{line[:position]}Z{line[position + 1 :]}"
+        assert not is_same_failure(_rejected(line), _rejected(changed))
+    for extra in (" (test_price)", " price", "(0:00:01)", " (1:2)", " ="):
+        assert not is_same_failure(_rejected(line), _rejected(line + extra))
+        assert not is_same_failure(_rejected(line), _rejected(extra + line))
+        assert not is_same_failure(_rejected(line + extra), _rejected(line + extra + "!"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1 failed in 0.12s (test_{})",
+        "=== 1 failed in 0.12s (test_{}) ===",
+        "1 failed in {}s",
+        "Ran 3 tests in 0.001s (case {})",
+        "= 1 failed in 0.1{}s",
+    ],
+)
+async def test_a_changing_note_on_a_summary_keeps_the_budget(tmp_path: Any, line: str) -> None:
+    outputs = [line.format(number) for number in (1, 2, 3, 4)]
+    assert await _dispatches(tmp_path, [_rejected(output) for output in outputs]) == 4

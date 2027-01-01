@@ -249,10 +249,17 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
 # two otherwise equal runs. A time anywhere else may be what the check is about.
 _PYTEST_COUNT = r"\d+ (?:subtests )?(?:failed|passed|skipped|deselected|xfailed|xpassed|rerun|errors?|warnings?)"
 _PYTEST_COLLECTED = r"(?:no|\d+|\d+/\d+) tests? collected(?: \(\d+ deselected\))?"
-_RUN_SUMMARY_RE = re.compile(
-    rf"(?:=+ )?(no tests ran|(?:{_PYTEST_COLLECTED}|{_PYTEST_COUNT})(?:, {_PYTEST_COUNT})*"
-    r"|Ran \d+ tests?)"
-    r" in \d+(?:\.\d+)?s(?: \([^()]*\))?(?: =+)?\s*"
+_PYTEST_SUMMARY = (
+    rf"(no tests ran|(?:{_PYTEST_COLLECTED}|{_PYTEST_COUNT})(?:, {_PYTEST_COUNT})*)"
+    r" in \d+\.\d\ds(?: \((?:\d+ days?, )?\d+:\d\d:\d\d\))?"
+)
+_RUN_SUMMARY_RES = tuple(
+    re.compile(pattern)
+    for pattern in (
+        rf"{_PYTEST_SUMMARY}\r?",
+        rf"=+ {_PYTEST_SUMMARY} =+\r?",
+        r"(Ran \d+ tests?) in \d+\.\d{3}s\r?",
+    )
 )
 _ANSI_STYLE_RE = re.compile(r"\x1b\[[\d;]*m")
 
@@ -262,8 +269,10 @@ def _without_run_time(tail: str) -> str:
 
     lines = tail.split("\n")
     for position, line in enumerate(lines):
-        if summary := _RUN_SUMMARY_RE.fullmatch(_ANSI_STYLE_RE.sub("", line)):
-            lines[position] = f"{summary[1]} in <time>"
+        plain = _ANSI_STYLE_RE.sub("", line)
+        for pattern in _RUN_SUMMARY_RES:
+            if summary := pattern.fullmatch(plain):
+                lines[position] = f"{summary[1]} in <time>"
     return "\n".join(lines)
 
 
