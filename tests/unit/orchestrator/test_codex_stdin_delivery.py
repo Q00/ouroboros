@@ -1,5 +1,6 @@
 """Exercise prompt delivery through real stdin pipes and local CLI fixtures."""
 
+import asyncio
 from pathlib import Path
 import sys
 
@@ -18,6 +19,7 @@ def _codex(tmp_path: Path, body: str) -> AgentRuntime:
     exe = tmp_path / "codex"
     exe.write_text(f"""#!{sys.executable}
 import sys
+import asyncio
 from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print("codex fixture")
@@ -152,3 +154,45 @@ else:
     runtime = create_agent_runtime(backend=backend, cli_path=exe, cwd=tmp_path)
     with pytest.raises((BrokenPipeError, ConnectionResetError)):
         await runtime.execute_task_to_result(LARGE_PROMPT)
+
+
+@pytest.mark.parametrize(
+    ("body", "answer"),
+    [
+        ("pass", None),
+        ('output.write_text("file")', "file"),
+        (
+            """print('{"type":"item.completed","item":{"type":"agent_message","text":"reply"}}')""",
+            "reply",
+        ),
+        ("""print('{"type":"item.completed","item":{"type":"agent_message","text":" "}}')""", None),
+    ],
+)
+async def test_codex_write_failure_after_drain(tmp_path, monkeypatch, body, answer):
+    runtime = _codex(tmp_path, "import os\nos.read(0, 1)\n" + body)
+    launch = asyncio.create_subprocess_exec
+    queued = []
+
+    async def capture(*args, **kwargs):
+        child = await launch(*args, **kwargs)
+        writer = child.stdin
+        # Force a deferred write error, independent of the default high-water mark.
+        writer.transport.set_write_buffer_limits(high=2 * 1024 * 1024)
+        drain = writer.drain
+
+        async def track():
+            await drain()
+            queued.append(writer.transport.get_write_buffer_size())
+
+        monkeypatch.setattr(writer, "drain", track)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    result = [m async for m in runtime.execute_task(LARGE_PROMPT)][-1]
+    assert queued and queued[0] > 0
+    assert result.data["returncode"] == 0
+    assert result.is_error == (answer is None)
+    if answer:
+        assert result.content == answer
+    else:
+        assert result.data["error_type"] in {"BrokenPipeError", "ConnectionResetError"}

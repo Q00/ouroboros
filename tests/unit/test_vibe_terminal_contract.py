@@ -618,3 +618,22 @@ async def test_vibe_resume_timeout_after_worker_exit(
     assert observed["lifecycle_state"] == "termination_unconfirmed"
     assert result.resume_handle.runtime_event_type == "run.failed"
     assert prior.runtime_event_type == "run.completed"
+
+
+@pytest.mark.parametrize("idle,code", [(0.02, 0), (0.03, 3), (0.02, None)])
+async def test_vibe_exit_before_next_poll(idle, code):
+    from ouroboros.providers.codex_cli_stream import finish_vibe_output
+
+    class Worker:
+        returncode = None
+
+        async def wait(self):
+            self.returncode = code
+            # A descendant still has stderr open.
+            await asyncio.Event().wait()
+
+    if code is None:
+        with pytest.raises(TimeoutError, match="idle window"):
+            await finish_vibe_output(Worker(), None, idle)
+    else:
+        assert await finish_vibe_output(Worker(), None, idle) == code

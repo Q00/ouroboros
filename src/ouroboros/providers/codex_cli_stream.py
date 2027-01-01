@@ -191,6 +191,16 @@ async def start_runtime_prompt(
     return None, None
 
 
+async def codex_close_error(stream: asyncio.StreamWriter | None) -> str | None:
+    """Check buffered writes after draining stdout, before settling a zero exit."""
+    if isinstance(stream, asyncio.StreamWriter) and stream.is_closing():
+        try:
+            await asyncio.shield(stream.wait_closed())
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            return type(exc).__name__
+    return None
+
+
 async def _write_vibe_prompt(
     stream: asyncio.StreamWriter, prompt: str, budget: float | None
 ) -> None:
@@ -252,6 +262,7 @@ async def finish_vibe_output(
     process: Any, delivery: asyncio.Task[None] | None, idle: float | None
 ) -> int:
     """EOF alone does not establish a successful worker exit."""
+    exit_at_cancel = None
     window = asyncio.timeout(idle)
     try:
         async with window:
@@ -266,12 +277,19 @@ async def finish_vibe_output(
                     if not waiter.done() and isinstance(process.returncode, int):
                         return process.returncode
                 return await waiter
+            except asyncio.CancelledError:
+                # The idle deadline can precede the next poll. Snapshot the
+                # exit before cleanup yields, without swallowing caller cancellation.
+                exit_at_cancel = process.returncode
+                raise
             finally:
                 waiter.cancel()
                 await asyncio.gather(waiter, return_exceptions=True)
     except TimeoutError as exc:
         if not window.expired():
             raise
+        if isinstance(exit_at_cancel, int):
+            return exit_at_cancel
         raise TimeoutError("Vibe exceeded its idle window after stdout closed") from exc
 
 
