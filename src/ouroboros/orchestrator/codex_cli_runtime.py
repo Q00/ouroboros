@@ -3906,7 +3906,7 @@ class CodexCliRuntime:
                 # An explicit stop can already have confirmed cleanup.
                 termination_confirmed = control_state["terminated"] if vibe else stopped
                 if vibe and not termination_confirmed:
-                    control_state["failed"] = True
+                    control_state.update(failed=True, runtime_status="termination_unconfirmed")
                     control_state["returncode"] = getattr(process, "returncode", None)
                 current_handle = self._bind_runtime_handle_controls(
                     current_handle, process=process, control_state=control_state

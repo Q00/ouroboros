@@ -591,3 +591,30 @@ async def test_vibe_stderr_inherited_after_exit(worker, monkeypatch, code):
         result = [m async for m in worker([] if code else [ANSWER], code)][-1]
     assert result.is_error == bool(code)
     assert result.content == ("worker diagnostic" if code else "answer")
+
+
+@pytest.mark.parametrize("code", [0, 3])
+async def test_vibe_resume_timeout_after_worker_exit(
+    worker, worker_cli, tmp_path, monkeypatch, code
+):
+    prior = [m async for m in worker([ANSWER], 0)][-1].resume_handle
+    runtime = VibeCliRuntime(cli_path=worker_cli, cwd=tmp_path, stdout_idle_timeout_seconds=0.25)
+    launch = asyncio.create_subprocess_exec
+
+    async def capture(*args, **kwargs):
+        child = await launch(*args, **kwargs)
+        # Preserve the real output but withhold EOF like an inherited writer.
+        monkeypatch.setattr(child.stdout, "feed_eof", lambda: None)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    prompt = json.dumps([[ANSWER], code, True])
+    answer, result = [m async for m in runtime.execute_task(prompt, resume_handle=prior)]
+    assert answer.content == "answer"
+    assert result.data["error_type"] == "TimeoutError"
+    assert not result.data["termination_confirmed"]
+    observed = await result.resume_handle.observe()
+    assert observed["returncode"] == code
+    assert observed["lifecycle_state"] == "termination_unconfirmed"
+    assert result.resume_handle.runtime_event_type == "run.failed"
+    assert prior.runtime_event_type == "run.completed"
