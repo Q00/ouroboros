@@ -10766,10 +10766,7 @@ Respond with either ATOMIC or the structured JSON object only.
             if retry_hints.is_retryable_failure(results[position])
         }
         earlier_failures: dict[int, list[str]] = {}
-        last_failure = {
-            ac_idx: retry_hints.failure_signature(results[position_by_idx[ac_idx]])
-            for ac_idx in pending
-        }
+        last_failure = {ac_idx: results[position_by_idx[ac_idx]] for ac_idx in pending}
 
         while pending:
             retry_idxs = [
@@ -10850,12 +10847,7 @@ Respond with either ATOMIC or the structured JSON object only.
                         retry_termination_reasons[ac_idx] = "not_retryable"
                     pending.discard(ac_idx)
                     continue
-                new_failure = retry_hints.failure_signature(gated)
-                if (
-                    new_failure is not None
-                    and last_failure.get(ac_idx) is not None
-                    and new_failure == last_failure[ac_idx]
-                ):
+                if retry_hints.is_same_failure(last_failure.get(ac_idx), gated):
                     model_support = getattr(
                         getattr(self._adapter, "capabilities", None),
                         "model_override_support",
@@ -10911,7 +10903,7 @@ Respond with either ATOMIC or the structured JSON object only.
                         # The next scheduled retry escalates to a stronger model.
                         # Identical weak-model failures are not evidence that the
                         # escalation itself is futile.
-                        last_failure[ac_idx] = new_failure
+                        last_failure[ac_idx] = gated
                         continue
                     # The same failure twice in a row: stop early
                     # rather than burning the last attempt.
@@ -10962,7 +10954,7 @@ Respond with either ATOMIC or the structured JSON object only.
                             )
                     pending.discard(ac_idx)
                     continue
-                last_failure[ac_idx] = new_failure
+                last_failure[ac_idx] = gated
                 if ac_retry_attempts[ac_idx] >= self._ac_retry_attempts:
                     retry_termination_reasons.setdefault(ac_idx, "budget_exhausted")
                     pending.discard(ac_idx)
@@ -11640,7 +11632,7 @@ Respond with either ATOMIC or the structured JSON object only.
             execution_id=execution_id,
         )
         earlier_failures: dict[int, list[str]] = {}
-        last_failure = retry_hints.failure_signature(current)
+        last_failure = current
         termination_reason = "not_retryable"
 
         while (
@@ -11702,8 +11694,7 @@ Respond with either ATOMIC or the structured JSON object only.
                 termination_reason = "not_retryable"
                 break
 
-            new_failure = retry_hints.failure_signature(current)
-            if new_failure is not None and last_failure is not None and new_failure == last_failure:
+            if retry_hints.is_same_failure(last_failure, current):
                 model_support = getattr(
                     getattr(self._adapter, "capabilities", None),
                     "model_override_support",
@@ -11767,7 +11758,7 @@ Respond with either ATOMIC or the structured JSON object only.
                                 execution_id=execution_id,
                             )
                     break
-            last_failure = new_failure
+            last_failure = current
             termination_reason = "budget_exhausted"
 
         await self._emit_recovery_exhausted(

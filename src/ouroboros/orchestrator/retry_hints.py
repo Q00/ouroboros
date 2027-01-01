@@ -26,6 +26,7 @@ from ouroboros.orchestrator.parallel_executor_models import (
     package_failure_class,
     package_repair,
 )
+from ouroboros.orchestrator.verify_gate_outcome import _VERIFY_OUTPUT_TAIL_CHARS
 from ouroboros.resilience.lateral import build_lateral_change_of_approach_directive
 
 if TYPE_CHECKING:
@@ -244,36 +245,61 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
     return None
 
 
-# The run time in the summary line of pytest or unittest differs between two
-# otherwise equal runs. A time anywhere else may be what the check is about.
-_RUN_TIME_RE = re.compile(
-    r"^((?:=+ )?\d+ (?:failed|passed|skipped|deselected|xfailed|xpassed|errors?|warnings?|rerun)"
-    r"(?:, \d+ [a-z]+)* in |Ran \d+ tests? in )\d+(?:\.\d+)?s(?: \(\d+:\d\d:\d\d\))?(?=(?: =+)?\s*$)",
-    re.MULTILINE,
+# The summary line of pytest or unittest, whose run time differs between
+# two otherwise equal runs. A time anywhere else may be what the check is about.
+_PYTEST_COUNT = r"\d+ (?:subtests )?(?:failed|passed|skipped|deselected|xfailed|xpassed|rerun|errors?|warnings?)"
+_RUN_SUMMARY_RE = re.compile(
+    rf"(?:=+ )?(no tests ran|{_PYTEST_COUNT}(?:, {_PYTEST_COUNT})*|Ran \d+ tests?)"
+    r" in \d+(?:\.\d+)?s(?: \([^()]*\))?(?: =+)?\s*"
 )
+_ANSI_STYLE_RE = re.compile(r"\x1b\[[\d;]*m")
 
 
-def failure_signature(result: ACExecutionResult | BaseException) -> tuple[object, ...] | None:
-    """Return what two attempts must share to count as the same failure.
+def _without_run_time(tail: str) -> str:
+    """Drop the run time, and the padding that depends on it, from summary lines."""
+
+    lines = tail.split("\n")
+    for position, line in enumerate(lines):
+        if summary := _RUN_SUMMARY_RE.fullmatch(_ANSI_STYLE_RE.sub("", line)):
+            lines[position] = f"{summary[1]} in <time>"
+    return "\n".join(lines)
+
+
+def _is_same_output(previous: str, latest: str) -> bool:
+    """Return whether two output tails are equal apart from a test runner's run time."""
+
+    shorter, longer = sorted((_without_run_time(previous), _without_run_time(latest)), key=len)
+    if min(len(previous), len(latest)) < _VERIFY_OUTPUT_TAIL_CHARS:
+        return shorter == longer
+    # Both were cut to one length, so a longer run time moved the start of its tail.
+    return longer.endswith(shorter)
+
+
+def is_same_failure(
+    previous: ACExecutionResult | BaseException | None, latest: ACExecutionResult | BaseException
+) -> bool:
+    """Return whether two attempts in a row failed the same way.
 
     Every rejection by the verify gate has one class, so the class alone cannot
     tell ten failing tests from one. What the gate observed has to match as well.
     """
 
-    if not isinstance(result, ACExecutionResult):
-        return None
-    failure_class = failure_class_for_result(result)
-    if failure_class is None:
-        return None
-    outcome = result.verify_gate_outcome
-    if outcome is None or outcome.passed:
-        return (failure_class,)
+    if not isinstance(previous, ACExecutionResult) or not isinstance(latest, ACExecutionResult):
+        return False
+    failure_class = failure_class_for_result(latest)
+    if failure_class is None or failure_class != failure_class_for_result(previous):
+        return False
+    before, after = (
+        None if outcome is None or outcome.passed else outcome
+        for outcome in (previous.verify_gate_outcome, latest.verify_gate_outcome)
+    )
+    if before is None or after is None:
+        return before is after
     return (
-        failure_class,
-        outcome.reason,
-        outcome.missing_artifacts,
-        outcome.workspace_mutated,
-        _RUN_TIME_RE.sub(r"\1<time>", outcome.output_tail),
+        before.reason == after.reason
+        and before.missing_artifacts == after.missing_artifacts
+        and before.workspace_mutated == after.workspace_mutated
+        and _is_same_output(before.output_tail, after.output_tail)
     )
 
 
