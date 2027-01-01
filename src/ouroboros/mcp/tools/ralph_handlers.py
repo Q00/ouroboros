@@ -70,6 +70,7 @@ class RalphHandler:
     job_manager: JobManager | None = field(default=None, repr=False)
     agent_runtime_backend: str | None = field(default=None, repr=False)
     opencode_mode: str | None = field(default=None, repr=False)
+    worker_runtime_backend: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self._event_store = self.event_store or EventStore()
@@ -525,6 +526,7 @@ class RalphHandler:
             detached_tool_name="ouroboros_ralph",
             detached_arguments=arguments,
             runtime_backend=self.agent_runtime_backend,
+            worker_runtime_backend=self.worker_runtime_backend,
             llm_backend=getattr(self._evolve_handler, "llm_backend", None),
             opencode_mode=self.opencode_mode,
         )

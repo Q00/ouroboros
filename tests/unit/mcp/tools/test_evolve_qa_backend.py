@@ -12,6 +12,7 @@ import pytest
 
 from ouroboros.auto.pipeline import AutoPipeline, AutoPipelineResult
 from ouroboros.config import get_llm_backend_for_role
+from ouroboros.core.errors import ConfigError
 from ouroboros.core.lineage import ACResult, EvaluationSummary
 from ouroboros.core.seed import OntologySchema, Seed, SeedMetadata
 from ouroboros.core.types import Result
@@ -186,9 +187,107 @@ async def test_previous_auto_session_keeps_saved_fallback(
     )
     assert request.runtime_backend == "claude"
     assert request.llm_backend == override
+    evaluate = execute.start_evaluate_handler
+    ralph = evaluate.start_ralph_handler
+    for successor in (
+        evaluate.handle({"session_id": "ses_example", "artifact": "Sample", "auto_evolve": True}),
+        ralph.handle({"lineage_id": "example"}),
+    ):
+        queued = await _capture_request(successor)
+        assert queued.runtime_backend == request.runtime_backend
+        assert queued.llm_backend == override
     restart = await _capture_request(start.handle(resume))
     assert restart.runtime_backend == request.runtime_backend
     assert restart.llm_backend == override
+
+
+@pytest.mark.parametrize(
+    ("saved", "stage_profile"),
+    [
+        ("host", {}),
+        ("host", {"evaluate": "claude"}),
+        ("host", {"execute": "host", "evaluate": "codex"}),
+        ("claude", {"execute": "host"}),
+    ],
+)
+async def test_inline_resume_preserves_successor_plan(
+    configured_server, tmp_path, saved, stage_profile
+):
+    server, store, override = configured_server
+    start = server._tool_handlers["ouroboros_start_auto"]
+    state = start._preallocate_state(
+        {"cwd": str(tmp_path)}, "Resume host", pipeline_timeout_seconds=None
+    )
+    state.runtime_backend = saved
+    start._store.save(state)
+    resume = {"resume": state.auto_session_id}
+    with (
+        patch(
+            "ouroboros.orchestrator.runtime_factory.create_agent_runtime_async", new=AsyncMock()
+        ) as create_runtime,
+        patch("ouroboros.mcp.server.adapter.stamp_backend_context") as stamp,
+        patch("ouroboros.mcp.server.adapter.MCPServerAdapter") as create_server,
+    ):
+        execute = await _planned_execute(start._inner_auto, resume)
+        stamp.assert_not_called()
+        create_server.assert_not_called()
+    evaluate = execute.start_evaluate_handler
+    ralph = evaluate.start_ralph_handler
+    evolve = ralph.evolve_handler
+    assert execute.agent_runtime_backend == "host"
+    assert evaluate.agent_runtime_backend == stage_profile.get("evaluate", saved)
+    assert evaluate.evaluate_handler.llm_backend == get_llm_backend_for_role(
+        "semantic_evaluation", explicit_backend=override, fallback_runtime_backend=saved
+    )
+    assert ralph.agent_runtime_backend == evolve.agent_runtime_backend == "host"
+    assert evolve.llm_backend == override
+    assert (
+        execute.execute_handler.host_dispatch_bridge
+        is server._tool_handlers["ouroboros_job_wait"].host_dispatch_bridge
+    )
+    assert evaluate.seed_handoff_registry is execute.seed_handoff_registry
+    assert evaluate.job_manager is ralph.job_manager is server.job_manager
+    assert evaluate.event_store is ralph.event_store is store
+    assert server._tool_handlers["ouroboros_start_evaluate"] is not evaluate
+
+    async def accept(*, runner, **kwargs):
+        runner.close()
+        snapshot = MagicMock(job_id=kwargs["job_id"], cursor=0)
+        snapshot.status.value = "queued"
+        snapshot.links = kwargs["links"]
+        return snapshot
+
+    with (
+        patch.object(server.job_manager, "start_job", side_effect=accept) as inline,
+        patch("ouroboros.mcp.tools.background.launch_detached_job", new=AsyncMock()) as launch,
+    ):
+        assert (await start.handle(resume)).is_ok
+        assert (
+            await execute.handle({"seed_content": "goal: sample\n", "cwd": str(tmp_path)})
+        ).is_ok
+        arguments = {"session_id": "ses_example", "artifact": "Sample", "auto_evolve": True}
+        if evaluate.agent_runtime_backend != "host":
+            request = await _capture_request(evaluate.handle(arguments))
+            assert request.runtime_backend == saved
+            assert request.llm_backend == override
+        else:
+            assert (await evaluate.handle(arguments)).is_ok
+        assert (await ralph.handle({"lineage_id": "example"})).is_ok
+        launch.assert_not_awaited()
+        assert [c.kwargs["job_type"] for c in inline.await_args_list] == (
+            ["auto", "execute_seed"]
+            + ([] if evaluate.agent_runtime_backend != "host" else ["evaluate"])
+            + ["ralph"]
+        )
+
+    # The executor itself closes over the selected runtime. Host execution
+    # is unsupported for Ralph and must fail before launching a CLI.
+    with pytest.raises(ConfigError, match="not supported for evolve/Ralph"):
+        await evolve.evolutionary_loop.executor(None)
+    create_runtime.assert_not_awaited()
+    await _assert_qa_backend(
+        evolve, store, get_llm_backend_for_role("qa", explicit_backend=override), tmp_path
+    )
 
 
 @pytest.mark.parametrize(

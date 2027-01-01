@@ -532,6 +532,7 @@ class AutoHandler:
             llm_backend=self.llm_backend,
             agent_runtime_backend=runtime_plan.execute.runtime_backend,
             worker_runtime_backend=runtime_plan.default.runtime_backend,
+            project_dir=state.cwd,
             opencode_mode=runtime_plan.execute.opencode_mode,
             mcp_manager=self.mcp_manager,
             mcp_tool_prefix=self.mcp_tool_prefix,
@@ -2310,6 +2311,7 @@ def _execution_start_handler(
     mcp_manager: object | None,
     mcp_tool_prefix: str,
     worker_runtime_backend: str | None = None,
+    project_dir: str | None = None,
 ) -> StartExecuteSeedHandler:
     event_store = getattr(handler, "event_store", None) or getattr(handler, "_event_store", None)
     job_manager = getattr(handler, "job_manager", None) or getattr(handler, "_job_manager", None)
@@ -2322,6 +2324,15 @@ def _execution_start_handler(
         if isinstance(server_backends, tuple) and worker_runtime_backend != server_backends[0]
         else None
     )
+    # The executor closes over the runtime. Rebind the whole chain before
+    # an inline run enqueues its successors on the live manager.
+    if resumed_fallback and handler is not None and handler.resume_factory is not None:
+        return handler.resume_factory(
+            resume_owner=handler,
+            runtime_backend=resumed_fallback,
+            project_dir=project_dir,
+            opencode_mode=opencode_mode,
+        )
     if (
         handler is not None
         and resumed_fallback is None

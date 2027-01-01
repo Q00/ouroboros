@@ -1505,17 +1505,6 @@ def create_ouroboros_server(
 ) -> MCPServerAdapter:
     """Create an Ouroboros MCP server with all tools and dependencies wired.
 
-    This is a composition root that creates all service instances and performs
-    dependency injection to tool handlers.
-
-    Services created:
-    - LiteLLMAdapter: LLM provider adapter
-    - EventStore: Event persistence (optional, defaults to SQLite)
-    - InterviewEngine: Interactive interview for requirements
-    - SeedGenerator: Converts interviews to immutable Seeds
-    - EvaluationPipeline: Three-stage evaluation (mechanical, semantic, consensus)
-    - LateralThinker: Alternative thinking approaches for stagnation
-
     Args:
         name: Server name.
         version: Server version.
@@ -1529,29 +1518,42 @@ def create_ouroboros_server(
         project_dir: Effective project workspace; defaults to the safe launcher CWD.
         runtime_backend: Optional orchestrator runtime backend override.
         llm_backend: Optional LLM-only backend override.
-        opencode_mode: Optional OpenCode integration mode (``"plugin"`` or
-            ``"subprocess"``). When None, resolved from
-            ``orchestrator.opencode_mode`` in the config file. Controls
-            whether ``_subagent`` envelopes are emitted (plugin) or handlers
-            run in-process (subprocess / non-opencode runtimes).
-        runtime_adapter: Optional already-resolved execution runtime. Embedded
-            builtin interceptors pass their owner here so this composition
-            root does not recursively create the same runtime.
+        opencode_mode: Plugin delegation or subprocess mode. Defaults to the
+            configured orchestrator.opencode_mode.
+        runtime_adapter: Embedded interceptors pass their runtime to prevent
+            recursive creation of the same adapter.
         durable_jobs: When true, Start* background work is owned by detached
             worker processes so it survives MCP/client turn shutdown.
         forced_inline_job_id: Internal one-shot recursion boundary used by a
             detached worker. Its top-level Start* call runs inline under this
             accepted job id; nested background work remains durable.
-
-    Returns:
-        Configured MCPServerAdapter with all tools registered.
-
-    Raises:
-        ImportError: If MCP SDK is not installed.
     """
+    return _compose_ouroboros(**locals())
+
+
+def _compose_ouroboros(
+    *,
+    name: str = "ouroboros-mcp",
+    version: str | None = None,
+    instructions: str | None = None,
+    auth_config: AuthConfig | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    event_store: Any | None = None,
+    brownfield_store: Any | None = None,
+    state_dir: Any | None = None,
+    project_dir: Any | None = None,
+    runtime_backend: str | None = None,
+    llm_backend: str | None = None,
+    opencode_mode: str | None = None,
+    mcp_bridge: Any | None = None,
+    runtime_adapter: Any | None = None,
+    durable_jobs: bool = True,
+    forced_inline_job_id: str | None = None,
+    resume_owner: Any = None,
+) -> Any:
+    """Compose the run chain, reusing its live owner on Auto resume."""
     from rich.console import Console
 
-    # Import service dependencies
     from ouroboros.bigbang.interview import InterviewEngine
     from ouroboros.bigbang.seed_generator import SeedGenerator
     from ouroboros.config import (
@@ -1650,13 +1652,6 @@ def create_ouroboros_server(
         )
 
     def role_llm_backend(role: str) -> str:
-        # Single source of truth: delegate to the loader's resolver so the MCP
-        # server honors the exact same precedence as every other call site —
-        # explicit --llm-backend > per-stage Agent > runtime_profile.default >
-        # legacy llm.backend / OUROBOROS_LLM_BACKEND override > this server's
-        # runtime_backend arg > configured default agent runtime. Passing
-        # resolved_runtime_backend keeps an explicit create_ouroboros_server
-        # runtime_backend honored as the default-agent fallback.
         return get_llm_backend_for_role(
             role,
             explicit_backend=llm_backend,
@@ -1671,13 +1666,14 @@ def create_ouroboros_server(
     evaluate_llm_backend = role_llm_backend("semantic_evaluation")
     reflect_llm_backend = role_llm_backend("reflect")
 
-    # Provider context for every subsequent telemetry event (TELEMETRY.md).
-    stamp_backend_context(
-        resolved_runtime_backend,
-        execute_runtime_backend,
-        interview_llm_backend,
-        evaluate_llm_backend,
-    )
+    if resume_owner is None:
+        # Provider context for every subsequent telemetry event (TELEMETRY.md).
+        stamp_backend_context(
+            resolved_runtime_backend,
+            execute_runtime_backend,
+            interview_llm_backend,
+            evaluate_llm_backend,
+        )
 
     # Resolve opencode_mode from config file if caller did not pass one.
     # Controls _subagent envelope dispatch gate in every handler.
@@ -1690,21 +1686,6 @@ def create_ouroboros_server(
     # When the MCP server is spawned with cwd=/, Path.cwd() is unusable as a
     # project root, so _safe_cwd() falls back to $HOME.
     effective_cwd = Path(project_dir).expanduser().resolve() if project_dir else _safe_cwd()
-    # Materialize the default runtime once so composition validates backend wiring.
-    default_execute_runtime = runtime_adapter
-    runtime_adapter_backend = (
-        resolve_agent_runtime_backend(default_execute_runtime.runtime_backend)
-        if default_execute_runtime is not None
-        else None
-    )
-    if default_execute_runtime is None or runtime_adapter_backend != execute_runtime_backend:
-        default_execute_runtime = create_agent_runtime(
-            backend=execute_runtime_backend,
-            model=None,
-            cwd=effective_cwd,
-            llm_backend=evaluate_llm_backend,
-        )
-
     # Create shared LLM adapter for interview/seed paths.
     # Evaluation constructs its own adapter with higher max_turns — see
     # EvaluateHandler.handle in mcp/tools/evaluation_handlers.py.
@@ -1764,20 +1745,6 @@ def create_ouroboros_server(
 
     if event_store is None:
         event_store = EventStore()
-
-    # Create state directory for interviews
-    state_dir_path = (
-        _default_interview_state_dir() if state_dir is None else Path(state_dir).expanduser()
-    )
-    state_dir_path.mkdir(parents=True, exist_ok=True)
-
-    # Create core service instances
-    interview_engine = InterviewEngine(
-        llm_adapter=llm_adapter,
-        state_dir=state_dir_path,
-        model=get_llm_model_for_role("interview", backend=interview_llm_backend),
-        suppress_tool_use_prompt_cues=interview_envelope_sealed,
-    )
 
     seed_generator = SeedGenerator(
         llm_adapter=llm_adapter,
@@ -2229,32 +2196,22 @@ def create_ouroboros_server(
         validator=_evolution_validator,
         rewind_observer=build_lockfile_rewind_observer(event_store),
     )
-    job_manager = JobManager(
-        event_store,
-        durable_jobs=durable_jobs,
-        forced_inline_job_id=forced_inline_job_id,
-        server_backends=(resolved_runtime_backend, llm_backend),
-    )
-    session_signal_hub = SessionSignalHub(event_store=event_store)
-    session_signal_target_resolver = EventStoreSessionSignalTargetResolver(
-        event_store=event_store,
-        capabilities_by_backend={
-            default_execute_runtime.runtime_backend: (
-                default_execute_runtime.capabilities.session_signals
-            ),
-            execute_runtime_backend: default_execute_runtime.capabilities.session_signals,
-        },
-    )
-
-    # Create tool registry for dependency injection
-    registry = ToolRegistry()
-
-    # The raw Seed remains parent-owned across plugin execution/evaluation.
-    # Both public execute surfaces and StartEvaluate must share this exact
-    # process-local vault; the opaque handle is useless in any other registry.
-    seed_handoff_registry = SeedHandoffRegistry()
-
-    # Create and register tool handlers with injected dependencies
+    if resume_owner is None:
+        job_manager = JobManager(
+            event_store,
+            durable_jobs=durable_jobs,
+            forced_inline_job_id=forced_inline_job_id,
+            server_backends=(resolved_runtime_backend, llm_backend),
+        )
+        session_signal_hub = SessionSignalHub(event_store=event_store)
+        # The raw Seed remains parent-owned across plugin execution/evaluation.
+        # Both public execute surfaces and StartEvaluate must share this exact
+        # process-local vault; the opaque handle is useless in any other registry.
+        seed_handoff_registry = SeedHandoffRegistry()
+    else:
+        job_manager = resume_owner.job_manager
+        session_signal_hub = resume_owner.execute_handler.session_signal_hub
+        seed_handoff_registry = resume_owner.seed_handoff_registry
     execute_seed = ExecuteSeedHandler(
         event_store=event_store,
         llm_adapter=evaluation_llm_adapter,
@@ -2263,13 +2220,6 @@ def create_ouroboros_server(
         llm_backend=evaluate_llm_backend,
         session_signal_hub=session_signal_hub,
         seed_handoff_registry=seed_handoff_registry,
-    )
-    synapse_signal = SynapseSignalHandler(
-        SessionSignalMailbox(
-            event_store=event_store,
-            target_resolver=session_signal_target_resolver,
-            delivery_queue=None,  # Detached worker imports at its safe boundary.
-        )
     )
     build_evolve_step = partial(
         EvolveStepHandler,
@@ -2340,6 +2290,68 @@ def create_ouroboros_server(
         opencode_mode=opencode_mode,
         start_evaluate_handler=start_evaluate_handler,
         seed_handoff_registry=seed_handoff_registry,
+        resume_factory=partial(
+            _compose_ouroboros,
+            event_store=event_store,
+            llm_backend=llm_backend,
+            mcp_bridge=mcp_bridge,
+        ),
+    )
+    if resume_owner is not None:
+        execute_seed.host_dispatch_bridge = resume_owner.execute_handler.host_dispatch_bridge
+        execute_seed.mcp_manager = auto_mcp_manager
+        execute_seed.mcp_tool_prefix = auto_mcp_prefix
+        start_execute_seed.worker_runtime_backend = resolved_runtime_backend
+        start_evaluate_handler.worker_runtime_backend = resolved_runtime_backend
+        parent_start_ralph_handler.worker_runtime_backend = resolved_runtime_backend
+        return start_execute_seed
+
+    # Materialize the default runtime once so composition validates backend wiring.
+    default_execute_runtime = runtime_adapter
+    runtime_adapter_backend = (
+        resolve_agent_runtime_backend(default_execute_runtime.runtime_backend)
+        if default_execute_runtime is not None
+        else None
+    )
+    if default_execute_runtime is None or runtime_adapter_backend != execute_runtime_backend:
+        default_execute_runtime = create_agent_runtime(
+            backend=execute_runtime_backend,
+            model=None,
+            cwd=effective_cwd,
+            llm_backend=evaluate_llm_backend,
+        )
+
+    state_dir_path = (
+        _default_interview_state_dir() if state_dir is None else Path(state_dir).expanduser()
+    )
+    state_dir_path.mkdir(parents=True, exist_ok=True)
+
+    interview_engine = InterviewEngine(
+        llm_adapter=llm_adapter,
+        state_dir=state_dir_path,
+        model=get_llm_model_for_role("interview", backend=interview_llm_backend),
+        suppress_tool_use_prompt_cues=interview_envelope_sealed,
+    )
+
+    session_signal_target_resolver = EventStoreSessionSignalTargetResolver(
+        event_store=event_store,
+        capabilities_by_backend={
+            default_execute_runtime.runtime_backend: (
+                default_execute_runtime.capabilities.session_signals
+            ),
+            execute_runtime_backend: default_execute_runtime.capabilities.session_signals,
+        },
+    )
+
+    # Create tool registry for dependency injection
+    registry = ToolRegistry()
+
+    synapse_signal = SynapseSignalHandler(
+        SessionSignalMailbox(
+            event_store=event_store,
+            target_resolver=session_signal_target_resolver,
+            delivery_queue=None,  # Detached worker imports at its safe boundary.
+        )
     )
     # ONE registry, shared by every producer and by the re-entry tool. A fan-out
     # registered by the interview handler is redeemed through

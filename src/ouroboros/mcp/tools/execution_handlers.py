@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 import inspect
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
 from pydantic import ValidationError as PydanticValidationError
@@ -2380,6 +2380,7 @@ class StartExecuteSeedHandler:
     start_evaluate_handler: "StartEvaluateHandler | None" = field(default=None, repr=False)
     seed_handoff_registry: "SeedHandoffRegistry | None" = field(default=None, repr=False)
     worker_runtime_backend: str | None = field(default=None, repr=False)
+    resume_factory: Callable[..., Self] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self._event_store = self.event_store or EventStore()
