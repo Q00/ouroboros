@@ -357,9 +357,15 @@ def _changed_source_summary(before: Mapping[str, str | bytes], root: Path) -> st
         if isinstance(old, bytes) or isinstance(new, bytes):
             omitted = True
             continue
+        old_lines, new_lines = old.splitlines(), new.splitlines()
+        if old_lines == new_lines:
+            # Empty files and separator-only edits have no visible diff.
+            # Keep the full-review fallback when there is no other change.
+            omitted = omitted or len(names) > 1
+            continue
         for line in difflib.unified_diff(
-            old.splitlines(),
-            new.splitlines(),
+            old_lines,
+            new_lines,
             fromfile=f"a/{name}",
             tofile=f"b/{name}",
             lineterm="",

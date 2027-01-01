@@ -359,6 +359,45 @@ async def test_worker_snapshots_run_off_the_event_loop(tmp_path, monkeypatch) ->
     assert "+list.hidden = hasItems" in factory.calls[2]["prompt"]
 
 
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (None, ""),
+        ("", None),
+        ("ok", "ok\n"),
+        ("ok\r\n", "ok\n"),
+        ("// comment\fbutton.disabled = true;", "// comment\nbutton.disabled = true;"),
+    ],
+)
+def test_recheck_names_edits_with_no_visible_diff_alongside_css(tmp_path, old, new) -> None:
+    source = tmp_path / "app.js"
+    if old is not None:
+        source.write_bytes(old.encode())
+    (tmp_path / "theme.css").write_text("body {}")
+    before = completion_pass._source_snapshot(tmp_path)
+    if new is None:
+        source.unlink()
+    else:
+        source.write_bytes(new.encode())
+    (tmp_path / "theme.css").write_text("body { color: red; }")
+
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+
+    assert "app.js" in summary
+    assert "Inspect every listed file" in summary
+    assert "+body { color: red; }" in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+def test_empty_file_deletion_alone_still_requests_full_review(tmp_path) -> None:
+    source = tmp_path / "app.js"
+    source.touch()
+    before = completion_pass._source_snapshot(tmp_path)
+    source.unlink()
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+    assert "Inspect all state updates" in summary
+
+
 def test_oversized_changed_file_list_requests_full_review(tmp_path) -> None:
     before = {f"deleted-{i:04}.js": "a" for i in range(1000)}
     summary = completion_pass._changed_source_summary(before, tmp_path)
