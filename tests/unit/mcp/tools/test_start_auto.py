@@ -3054,6 +3054,7 @@ class TestAutoRunSuccessorWiring:
             execute_handler=ExecuteSeedHandler(agent_runtime_backend="claude"),
             agent_runtime_backend="claude",
             start_evaluate_handler=injected,
+            detached_llm_backend=None,
         )
 
         rebuilt = _execution_start_handler(
@@ -3067,6 +3068,7 @@ class TestAutoRunSuccessorWiring:
 
         assert rebuilt is not original
         assert rebuilt.start_evaluate_handler is injected
+        assert rebuilt.detached_llm_backend is None
 
     def test_host_runtime_ignores_irrelevant_global_opencode_mode(self) -> None:
         """A host execute stage must reuse its composed handler and bridge."""

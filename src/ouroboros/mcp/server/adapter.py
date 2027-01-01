@@ -2323,7 +2323,9 @@ def create_ouroboros_server(
         evaluate_handler=evaluate_handler,
         event_store=event_store,
         job_manager=job_manager,
-        llm_backend=evaluate_llm_backend,
+        # Detached jobs reconstruct the whole server. Only the injected
+        # evaluator should receive the role's resolved backend.
+        llm_backend=llm_backend,
         agent_runtime_backend=evaluate_runtime_backend,
         opencode_mode=opencode_mode,
         start_ralph_handler=parent_start_ralph_handler,
@@ -2331,6 +2333,7 @@ def create_ouroboros_server(
     )
     start_execute_seed = StartExecuteSeedHandler(
         execute_handler=execute_seed,
+        detached_llm_backend=llm_backend,
         event_store=event_store,
         job_manager=job_manager,
         agent_runtime_backend=execute_runtime_backend,
