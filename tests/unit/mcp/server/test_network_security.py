@@ -121,13 +121,52 @@ class TestHostClassification:
         """Wire normalization must never broaden the credential-free trust set."""
         assert is_loopback_host(host) is False
 
-    @pytest.mark.parametrize("host", ["0.0.0.0", "::", "[::]", ""])
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "",
+            "0:0:0:0:0:0:0:0",
+            "[0:0:0:0:0:0:0:0]",
+            "::0",
+            "[::0]",
+            "0::",
+            "0000:0000:0000:0000:0000:0000:0000:0000",
+            "::ffff:0.0.0.0",
+            "[::ffff:0.0.0.0]",
+            "::ffff:0:0",
+        ],
+    )
     def test_wildcard_hosts_recognized(self, host: str) -> None:
         assert is_wildcard_host(host) is True
 
-    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "10.0.0.4"])
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "127.0.0.1",
+            "localhost",
+            "10.0.0.4",
+            "[0.0.0.0]",
+            "[]",
+            "[[::]]",
+            "[::",
+            "::]",
+        ],
+    )
     def test_concrete_hosts_are_not_wildcard(self, host: str) -> None:
         assert is_wildcard_host(host) is False
+
+    @pytest.mark.parametrize("host", ["0:0:0:0:0:0:0:0", "::0", "::ffff:0.0.0.0"])
+    def test_expanded_unspecified_ipv6_requires_allowed_host_and_uses_loopback_issuer(
+        self, host: str
+    ) -> None:
+        with pytest.raises(ValueError, match="wildcard"):
+            build_transport_security(host=host, port=9000, allowed_hosts=(), allowed_origins=())
+        auth_settings = build_auth_settings(host=host, port=9000)
+        assert str(auth_settings.issuer_url).startswith("http://127.0.0.1:9000")
+        assert str(auth_settings.resource_server_url).startswith("http://127.0.0.1:9000")
 
 
 class TestServeRefusesUnauthenticatedExposure:
