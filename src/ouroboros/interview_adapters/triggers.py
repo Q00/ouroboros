@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import re
 
 from ouroboros.interview_adapters.manifest import GlossaryManifest, GlossaryTerm
-from ouroboros.interview_adapters.models import InterviewTurnContext
+from ouroboros.interview_adapters.models import CONFUSED_TERM_LIMIT, InterviewTurnContext
 from ouroboros.interview_adapters.registry import BuiltinGlossaryRegistry, builtin_registry
 
 MAX_INJECTED_TERMS = 3
@@ -28,7 +28,7 @@ _QUOTED_CONFUSION_PATTERN = re.compile(
 )
 _TERM_CONFUSION_PATTERN = re.compile(
     r"\b(?P<term>[A-Za-z][A-Za-z0-9 /_-]{0,79})\s+"
-    r"(?:means what|mean\?|is confusing|confuses me)\b",
+    r"(?:(?:means what|is confusing|confuses me)\b|mean\?(?!\w))",
     re.IGNORECASE,
 )
 _DECISION_ONLY_PATTERN = re.compile(
@@ -50,13 +50,35 @@ class GlossaryInjection:
         return "\n".join(lines)
 
 
+_CLAUSE_JOIN = re.compile(r" +(?:-|/|and|but) +(?=[a-z])", re.IGNORECASE)
+
+
+def _postfix_matches(
+    text: str, match: re.Match[str], explicit_start: int | None
+) -> tuple[re.Match[str], ...]:
+    # Exclude the final '?' so the greedy search can recover an earlier description.
+    earlier = _TERM_CONFUSION_PATTERN.match(text, match.start(), match.end() - 1)
+    if explicit_start is not None:
+        return (earlier,) if earlier and earlier.end() <= explicit_start else ()
+    if earlier:
+        join = _CLAUSE_JOIN.match(text, earlier.end())
+        if join:
+            question = _TERM_CONFUSION_PATTERN.match(text, join.end(), match.end())
+            if question and question.end() == match.end():
+                return earlier, question
+        # An ambiguous continuation must not swallow an already recognized term.
+        return (earlier,)
+    return (match,)
+
+
 def detect_explicit_confusion_terms(text: str) -> tuple[str, ...]:
-    """Return terms from conservative explicit-confusion phrasing only."""
+    """Return up to one turn's worth of distinct explicit-confusion terms."""
 
     if _DECISION_ONLY_PATTERN.search(text):
         return ()
     found: list[str] = []
     seen: set[str] = set()
+    explicit_starts: dict[int, int] = {}
     for pattern in (
         _WHAT_DOES_MEAN_PATTERN,
         _DO_NOT_UNDERSTAND_PATTERN,
@@ -64,13 +86,21 @@ def detect_explicit_confusion_terms(text: str) -> tuple[str, ...]:
         _TERM_CONFUSION_PATTERN,
     ):
         for match in pattern.finditer(text):
-            term = match.group("term").strip(" \"'“”‘’?.:")
-            if not term:
-                continue
-            key = term.casefold()
-            if key not in seen:
-                found.append(term)
-                seen.add(key)
+            if pattern is _WHAT_DOES_MEAN_PATTERN and text.startswith("?", match.end()):
+                explicit_starts[match.end() + 1] = match.start()
+            matches = (match,)
+            if pattern is _TERM_CONFUSION_PATTERN and text[match.end() - 1] == "?":
+                matches = _postfix_matches(text, match, explicit_starts.get(match.end()))
+            for hit in matches:
+                term = hit.group("term").strip(" \"'“”‘’?.:")
+                if not term:
+                    continue
+                key = term.casefold()
+                if key not in seen:
+                    found.append(term)
+                    seen.add(key)
+                    if len(found) == CONFUSED_TERM_LIMIT:
+                        return tuple(found)
     return tuple(found)
 
 
