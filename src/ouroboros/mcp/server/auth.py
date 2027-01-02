@@ -104,7 +104,18 @@ def is_wildcard_host(host: str) -> bool:
     derived from the bind address itself (an advertised URL, a ``Host``
     allowlist) has to be supplied by the operator instead of inferred.
     """
-    return host.strip().strip("[]") in ("", "0.0.0.0", "::")
+    candidate = host.strip()
+    if not candidate:
+        return True
+    bracketed = candidate.startswith("[") and candidate.endswith("]")
+    ip_candidate = candidate[1:-1] if bracketed else candidate
+    try:
+        address = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        return False
+    if bracketed and address.version != 6:
+        return False
+    return address.is_unspecified
 
 
 def as_url_authority(host: str) -> str:
