@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+import json
 import re
 from typing import Any
 
@@ -54,6 +56,10 @@ _CONSTRAINT_RE = re.compile(
     r"\b(?:constraint|must not|cannot|can't|no external|only|at most|at least)\b",
     re.IGNORECASE,
 )
+
+_REFINED_ANSWER_PREFIX = "[from-user][refined]"
+_ANSWER_TAGS_RE = re.compile(r"\A(?:\[[a-z-]+\])+\s*")
+_CODEBASE_SECTION_RE = re.compile(r"^Codebase context\b.*\Z", re.MULTILINE | re.DOTALL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +366,32 @@ def _requirement_entry_text(entry: object) -> str:
     return str(entry)
 
 
+def _refined_answer_requirement(text: str) -> str:
+    """Return what the user decided in a refined answer, or nothing if nothing binds.
+
+    The interview host sends a refined answer as several sections. The last one,
+    the codebase context, holds facts the host read, not words of the user.
+    """
+    decided = _CODEBASE_SECTION_RE.sub("", _ANSWER_TAGS_RE.sub("", text)).strip()
+    return decided if _EXPLICIT_REQUIREMENT_RE.search(decided) else ""
+
+
+def approved_constraints_note(approved: Sequence[str]) -> str:
+    """Tell the extraction which constraints the Seed will carry anyway.
+
+    The caller appends the approved wording itself. Without this note the model
+    restates the same rules in other words and the Seed holds each rule twice.
+    """
+    if not approved:
+        return ""
+    listed = json.dumps(list(approved), ensure_ascii=False)
+    return (
+        "\n\nThe user approved these constraints and the Seed already carries them word for "
+        f"word:\n{listed}\nFollow them in every field, but list in CONSTRAINTS only what they "
+        "do not already say; use `[]` when nothing is left."
+    )
+
+
 def anchor_promoted_requirements(
     requirements: dict[str, Any],
     promotion: PromotionResult,
@@ -381,6 +413,9 @@ def anchor_promoted_requirements(
     deliberate price of the guarantee, and it is bounded: only answers that
     matched the explicit-requirement pattern ever become promoted candidates.
 
+    A refined answer bundles a decision with its reasons and limits. No single
+    check can pass or fail such a bundle, so it is kept as a constraint.
+
     Returns the (possibly updated) requirements dict and how many verbatim
     entries were appended.
     """
@@ -400,6 +435,9 @@ def anchor_promoted_requirements(
         if candidate.confirmation_authority is not ConfirmationAuthority.USER:
             continue
         text = candidate.text.strip()
+        if text.startswith(_REFINED_ANSWER_PREFIX):
+            key = "constraints"
+            text = _refined_answer_requirement(text)
         if not text:
             continue
         raw_existing = updated.get(key)

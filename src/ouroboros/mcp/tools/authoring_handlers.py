@@ -1241,7 +1241,9 @@ class GenerateSeedHandler:
             # Generate seed; force bypasses the ambiguity threshold gate inside
             # SeedGenerator.generate while still stamping the real score into
             # SeedMetadata for provenance.
-            seed_result = await generator.generate(state, ambiguity_score, force=force)
+            seed_result = await generator.generate(
+                state, ambiguity_score, force=force, approved_constraints=approved.value
+            )
 
             if seed_result.is_err:
                 error = seed_result.error

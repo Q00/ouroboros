@@ -555,3 +555,35 @@ def test_anchor_backstop_is_a_noop_when_wording_survived() -> None:
     assert appended == 0
     assert updated["acceptance_criteria"] == [survived]
     assert updated["constraints"] == []
+
+
+@pytest.mark.parametrize("closing", ["", "[closure]"])
+@pytest.mark.parametrize(
+    ("decision", "fact", "anchored"),
+    [
+        ("Reminders must fire once.", "app.py stores id and text.", True),
+        ("책 투표는 첫 버전에 필수", "빈 프로젝트", True),
+        ("Export only as CSV, required.", "", True),
+        ("마감 하루 전에 알린다.", "마감 필드를 새로 추가해야 한다.", False),
+        ("Use Stripe.", "src/pay.py must be replaced.", False),
+    ],
+)
+def test_a_refined_answer_never_becomes_an_acceptance_criterion(
+    closing: str, decision: str, fact: str, anchored: bool
+) -> None:
+    from ouroboros.bigbang.requirement_distillation import anchor_promoted_requirements
+
+    decided = f"Decision: {decision}\n\nOut of scope (user-stated):\n- Chat"
+    answer = f"[from-user][refined]{closing}\n{decided}"
+    if fact:
+        answer += f"\n\nCodebase context (main session verified):\n- {fact}"
+    state = InterviewState(interview_id="refined", initial_context="Build an app")
+    state.record_answer("What matters most?", answer)
+    applied = apply_requirement_distillation(_requirements(), build_requirement_distillation(state))
+
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
+    updated, appended = anchor_promoted_requirements(requirements, applied.promotion)
+
+    assert updated["acceptance_criteria"] == ["A"]
+    assert updated["constraints"] == (["B", decided] if anchored else ["B"])
+    assert appended == int(anchored)
