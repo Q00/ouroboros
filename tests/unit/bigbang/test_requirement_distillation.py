@@ -717,32 +717,54 @@ def test_no_excerpt_of_a_recorded_answer_stays_among_the_extracted_constraints(
             assert approved["constraints"] == ["Use Python."]
 
 
-@pytest.mark.parametrize("marks", [("- ", "- "), ("* ", "* "), ("1. ", "2. ")])
-@pytest.mark.parametrize("kept_marks", [True, False])
-def test_reformatted_copies_and_host_facts_are_recognized(
-    marks: tuple[str, str], kept_marks: bool
-) -> None:
-    def payload(first: str, second: str, gap: str) -> str:
-        return (
-            f"Decision: CLI.{gap}Constraints (user-stated):{gap}"
-            f"{first}Linux only.{gap}{second}No Windows."
-        )
+_MARKS = [
+    ("- ", "- "),
+    ("* ", "* "),
+    ("• ", "• "),
+    ("1. ", "2. "),
+    ("1) ", "2) "),
+    ("(1) ", "(2) "),
+]
 
+
+@pytest.mark.parametrize("recorded", [("- ", "- "), ("* ", "* "), ("1. ", "2. ")])
+@pytest.mark.parametrize("copied", [*_MARKS, ("", "")])
+@pytest.mark.parametrize("gap", [" ", "\n", "\n\n"])
+@pytest.mark.parametrize("change", ["same", "lower", "upper", "unpunctuated"])
+def test_reformatted_copies_and_host_facts_are_recognized(
+    recorded: tuple[str, str], copied: tuple[str, str], gap: str, change: str
+) -> None:
+    def listed(marks: tuple[str, str], gap: str) -> str:
+        return f"{marks[0]}Linux only.{gap}{marks[1]}Use port 80."
+
+    head, label = "Decision: CLI.", "Constraints (user-stated):"
     fact = "Requires Python 3.9."
     distillation = _refined_state(
-        f"[from-user][refined]\n{payload(*marks, chr(10))}\n\n"
+        f"[from-user][refined]\n{head}\n\n{label}\n{listed(recorded, chr(10))}\n\n"
         f"Codebase context (main session verified):\n- {fact}"
     )
-    flat = payload(*(marks if kept_marks else ("", "")), " ")
-    items = flat.split("user-stated): ")[1]
-    extracted = {"acceptance_criteria": ["A"], "constraints": [items, flat, fact]}
-    assert keep_refined_answers(extracted, distillation, ["Windows only."])["constraints"] == []
+
+    def spelled(text: str) -> str:
+        if change == "unpunctuated":  # The sentences lose their periods, not the list its marks.
+            return text.replace("only.", "only").replace("80.", "80").replace("CLI.", "CLI")
+        return {"same": text, "lower": text.lower(), "upper": text.upper()}[change]
+
+    items = spelled(listed(copied, gap))
+    section = spelled(f"{label}{gap}{listed(copied, gap)}")
+    flat = spelled(f"{head}{gap}{label}{gap}{listed(copied, gap)}")
+    extracted = {
+        "acceptance_criteria": ["A"],
+        "constraints": [items, section, flat, spelled(fact), "Use port 81."],
+    }
+    approved = keep_refined_answers(extracted, distillation, ["Windows only."])
+    assert approved["constraints"] == ["Use port 81."]
     assert keep_refined_answers(extracted, distillation)["constraints"] == [
-        "Decision: CLI.",
+        "Use port 81.",
+        head,
         "Linux only.",
-        "No Windows.",
+        "Use port 80.",
     ]
-    for copy in (flat, f"{flat} Codebase context (main session verified): {fact}"):
+    for copy in (section, flat, f"**{flat}**"):
         checked = AcceptanceCriterionSpec(description=copy, verify_command="python check.py")
         with pytest.raises(ValueError, match="observable outcomes"):
             keep_refined_answers({"acceptance_criteria": [checked]}, distillation)

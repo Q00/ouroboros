@@ -65,6 +65,7 @@ _ANSWER_TAGS_RE = re.compile(r"\A\s*(?:\[[a-z-]+\])+\s*", re.IGNORECASE)
 # headings of their own, so any unlisted line that ends in a colon ends a list.
 _SECTION_LABEL = r"^(?:Decision|Reasoning|Constraints|Out of scope|Codebase context)\b[^\n:]*:"
 _ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?![-*•]|\d+[.)])\S[^\n]*:[ \t]*$)"
+_LABELED_RE = re.compile(rf"[\W\d_]*{_SECTION_LABEL.removeprefix('^')}", re.IGNORECASE)
 _HEADING_RE = re.compile(_ANY_HEADING, re.MULTILINE)
 _CODEBASE_SECTION_RE = re.compile(
     rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE
@@ -76,6 +77,7 @@ _EXCLUSION_SECTION_RE = re.compile(
     rf"^(?:Out of scope\b|제외)[^\n:]*:.*?(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
+_LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?(\d+)[.)](?=\s)")
 _NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 
@@ -383,14 +385,32 @@ def _requirement_entry_text(entry: object) -> str:
     return str(getattr(entry, "description", entry))
 
 
-def _word_views(text: str) -> tuple[str, str]:
+def _without_list_numbers(text: str) -> str:
+    """Drop numbers that count list items; "port 80." is not one of them."""
+    last: int | None = None
+
+    def drop(match: re.Match[str]) -> str:
+        nonlocal last
+        number = int(match[1])
+        starts_line = not text[: match.start()].rpartition("\n")[2].strip()
+        if starts_line or number == 1 or (last is not None and number == last + 1):
+            last = number
+            return " "
+        return match[0]
+
+    return _LIST_NUMBER_RE.sub(drop, text)
+
+
+def _word_views(text: str) -> tuple[str, ...]:
     """Return the bare words of ``text``, with its list numbers and without them.
 
-    Two texts with the same words in the same order are the same wording, however
-    the lines, list marks, punctuation and letter case were changed on the way.
+    Two texts with the same words in the same order are the same wording, whatever
+    happened to line breaks, bullets, list numbers, punctuation and letter case.
     """
-    views = (text, _LIST_ITEM_RE.sub(" ", text))
-    return tuple(f" {' '.join(re.findall(r'\w+', view.casefold()))} " for view in views)
+    return tuple(
+        f" {' '.join(re.findall(r'[^\W_]+', view.casefold()))} "
+        for view in (text, _without_list_numbers(text))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,8 +418,8 @@ class _RefinedAnswer:
     """A refined answer, read once: what it binds and how copies of it look."""
 
     binding: tuple[str, ...]
-    recorded: tuple[str, str]  # the words of the whole answer
-    decided: tuple[str, str]  # the same without the facts the host read itself
+    recorded: tuple[str, ...]  # the words of the whole answer
+    decided: tuple[str, ...]  # the same without the facts the host read itself
     has_sections: bool
 
     @classmethod
@@ -437,7 +457,7 @@ class _RefinedAnswer:
         untagged = _ANSWER_TAGS_RE.sub("", text)
         if not self._repeats(untagged):
             return False
-        if untagged != text or re.match(_SECTION_LABEL, untagged):
+        if untagged != text or _LABELED_RE.match(untagged):
             return True
         words = _word_views(untagged)
         if not set(words) & set(self.decided):
