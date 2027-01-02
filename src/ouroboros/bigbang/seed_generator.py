@@ -44,6 +44,7 @@ from ouroboros.bigbang.requirement_distillation import (
     build_promoted_reference_seed,
     build_requirement_distillation,
     is_reference_aware_distillation,
+    keep_refined_answers,
     seed_readiness_details,
 )
 from ouroboros.config import get_llm_model_for_role
@@ -1945,11 +1946,11 @@ class SeedGenerator:
         )
         system_prompt = self._build_extraction_system_prompt()
         user_prompt = self._build_extraction_user_prompt(context, is_brownfield=is_brownfield)
-        user_prompt += approved_constraints_note(approved_constraints)
+        approved_note = approved_constraints_note(approved_constraints)
 
         messages = [
             Message(role=MessageRole.SYSTEM, content=system_prompt),
-            Message(role=MessageRole.USER, content=user_prompt),
+            Message(role=MessageRole.USER, content=user_prompt + approved_note),
         ]
 
         assert self.model is not None
@@ -1979,7 +1980,11 @@ class SeedGenerator:
             last_response = result.value.content
 
             try:
-                requirements = self._parse_extraction_response(last_response)
+                requirements = keep_refined_answers(
+                    self._parse_extraction_response(last_response),
+                    build_requirement_distillation(state),
+                    approved_constraints,
+                )
                 if attempt > 0:
                     log.info(
                         "seed.extraction.retry_succeeded",
@@ -2008,7 +2013,8 @@ class SeedGenerator:
                                 last_response,
                                 last_error,
                                 is_brownfield=is_brownfield,
-                            ),
+                            )
+                            + approved_note,
                         ),
                     ]
 

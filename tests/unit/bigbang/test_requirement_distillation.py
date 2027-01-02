@@ -5,11 +5,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ouroboros.bigbang.ambiguity import AmbiguityScore, ComponentScore, ScoreBreakdown
+from ouroboros.bigbang.design_plan import design_assumptions
 from ouroboros.bigbang.interview import InterviewRound, InterviewState
 from ouroboros.bigbang.requirement_distillation import (
+    anchor_promoted_requirements,
     apply_requirement_distillation,
     build_promoted_reference_seed,
     build_requirement_distillation,
+    keep_refined_answers,
 )
 from ouroboros.bigbang.seed_generator import SeedGenerator
 from ouroboros.core.requirement_candidate import (
@@ -22,6 +25,7 @@ from ouroboros.core.requirement_candidate import (
     RequirementEvidenceKind,
     RequirementSection,
 )
+from ouroboros.core.seed import AcceptanceCriterionSpec
 from ouroboros.core.types import Result
 from ouroboros.interview_adapters import (
     InterviewTurnContext,
@@ -517,8 +521,6 @@ def test_whitespace_drifted_round_text_still_promotes_contrast_via_round_walk() 
 
 
 def test_anchor_backstop_appends_dropped_promoted_requirement() -> None:
-    from ouroboros.bigbang.requirement_distillation import anchor_promoted_requirements
-
     committed = "The exporter must emit RFC 3339 timestamps, required."
     state = _reference_state(confirmation=committed)
     distillation = build_requirement_distillation(state)
@@ -535,8 +537,6 @@ def test_anchor_backstop_appends_dropped_promoted_requirement() -> None:
 
 
 def test_anchor_backstop_is_a_noop_when_wording_survived() -> None:
-    from ouroboros.bigbang.requirement_distillation import anchor_promoted_requirements
-
     committed = "The exporter must emit RFC 3339 timestamps, required."
     state = _reference_state(confirmation=committed)
     distillation = build_requirement_distillation(state)
@@ -557,6 +557,12 @@ def test_anchor_backstop_is_a_noop_when_wording_survived() -> None:
     assert updated["constraints"] == []
 
 
+def _refined_state(answer: str):
+    state = InterviewState(interview_id="refined", initial_context="Build an app")
+    state.record_answer("What matters most?", answer)
+    return build_requirement_distillation(state)
+
+
 @pytest.mark.parametrize("closing", ["", "[closure]"])
 @pytest.mark.parametrize(
     ("decision", "fact", "anchored"),
@@ -571,19 +577,89 @@ def test_anchor_backstop_is_a_noop_when_wording_survived() -> None:
 def test_a_refined_answer_never_becomes_an_acceptance_criterion(
     closing: str, decision: str, fact: str, anchored: bool
 ) -> None:
-    from ouroboros.bigbang.requirement_distillation import anchor_promoted_requirements
-
     decided = f"Decision: {decision}\n\nOut of scope (user-stated):\n- Chat"
     answer = f"[from-user][refined]{closing}\n{decided}"
     if fact:
         answer += f"\n\nCodebase context (main session verified):\n- {fact}"
-    state = InterviewState(interview_id="refined", initial_context="Build an app")
-    state.record_answer("What matters most?", answer)
-    applied = apply_requirement_distillation(_requirements(), build_requirement_distillation(state))
+    distillation = _refined_state(answer)
+    applied = apply_requirement_distillation(_requirements(), distillation)
 
     requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
-    updated, appended = anchor_promoted_requirements(requirements, applied.promotion)
+    kept = keep_refined_answers(requirements, distillation)
+    assert kept["acceptance_criteria"] == ["A"]
+    assert kept["constraints"] == (["B", decided] if anchored else ["B"])
+    assert anchor_promoted_requirements(kept, applied.promotion) == (kept, 0)
 
-    assert updated["acceptance_criteria"] == ["A"]
-    assert updated["constraints"] == (["B", decided] if anchored else ["B"])
-    assert appended == int(anchored)
+    # A copy that the extraction itself made is taken out of both sections.
+    for copy in (answer, answer.upper(), answer.split("\n", 1)[1], decided):
+        leaked = {
+            "acceptance_criteria": ["A", AcceptanceCriterionSpec(description=copy)],
+            "constraints": ["B", copy],
+        }
+        kept = keep_refined_answers(leaked, distillation)
+        assert kept["acceptance_criteria"] == ["A"]
+        assert kept["constraints"] == ["B", decided]
+
+
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+@pytest.mark.parametrize("extracted", [[], ["no external  DATABASE."], ["No external database."]])
+def test_listed_user_constraints_survive_in_their_exact_wording(
+    gap: str, extracted: list[str]
+) -> None:
+    distillation = _refined_state(
+        "[from-user][refined]\nDecision: Use files."
+        f"{gap}Codebase context (main session verified):\n- app.py is empty."
+        f"{gap}Constraints (user-stated):\n- No external database.\n- 한국어만 쓴다."
+        f"{gap}Nice to have (user-stated):\n- Dark mode"
+    )
+    requirements = {"acceptance_criteria": ["A"], "constraints": extracted}
+    approved = keep_refined_answers(requirements, distillation, ["Keep everything in files."])
+    assert approved == requirements
+    kept = keep_refined_answers(requirements, distillation)
+    assert kept["constraints"] == ["No external database.", "한국어만 쓴다."]
+
+
+def test_an_empty_constraint_section_adds_nothing() -> None:
+    distillation = _refined_state(
+        "[from-user][refined]\nDecision: Use files.\n\nConstraints (user-stated):\n- None"
+    )
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
+    assert keep_refined_answers(requirements, distillation) == requirements
+
+
+def test_a_checkable_criterion_in_the_words_of_a_plain_refined_answer_is_kept() -> None:
+    distillation = _refined_state("[from-user][refined] The list must be sorted by date.")
+    criterion = AcceptanceCriterionSpec(
+        description="The list must be sorted by date.", verify_command="python check.py"
+    )
+    kept = keep_refined_answers(
+        {"acceptance_criteria": [criterion], "constraints": []}, distillation
+    )
+    assert kept["acceptance_criteria"] == [criterion]
+    assert kept["constraints"] == ["The list must be sorted by date."]
+
+
+def test_design_proposals_follow_their_criterion_when_a_copy_is_removed() -> None:
+    answer = "[from-user][refined]\nDecision: Use files."
+    proposals = design_assumptions(
+        '[{"criterion": 1, "approach": "a", "tradeoff": "t"},'
+        ' {"criterion": 2, "approach": "b", "tradeoff": "t"},'
+        ' {"criterion": 3, "approach": "c", "tradeoff": "t"}]',
+        criterion_count=3,
+    )
+    kept = keep_refined_answers(
+        {"acceptance_criteria": ["A", answer, "C"], "assumptions": ("Solo use", *proposals)},
+        _refined_state(answer),
+    )
+    assert kept["acceptance_criteria"] == ["A", "C"]
+    assert kept["assumptions"] == (
+        "Solo use",
+        "Design option for AC 1 — a (trade-off: t)",
+        "Design option for AC 2 — c (trade-off: t)",
+    )
+
+
+def test_criteria_that_only_repeat_refined_answers_are_rejected_for_a_retry() -> None:
+    answer = "[from-user][refined]\nDecision: Reminders must fire once."
+    with pytest.raises(ValueError, match="observable outcomes"):
+        keep_refined_answers({"acceptance_criteria": [answer]}, _refined_state(answer))

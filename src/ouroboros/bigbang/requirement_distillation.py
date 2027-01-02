@@ -12,6 +12,7 @@ from ouroboros.bigbang.answer_provenance import (
     WITHHELD_PROVENANCES,
     classify_answer_provenance,
 )
+from ouroboros.bigbang.design_plan import renumber_design_assumptions
 from ouroboros.bigbang.interview import INITIAL_CONTEXT_SUMMARY_QUESTION, InterviewState
 from ouroboros.bigbang.opening_seed import anchor_opening_confirmations
 from ouroboros.core.requirement_candidate import (
@@ -59,7 +60,19 @@ _CONSTRAINT_RE = re.compile(
 
 _REFINED_ANSWER_PREFIX = "[from-user][refined]"
 _ANSWER_TAGS_RE = re.compile(r"\A(?:\[[a-z-]+\])+\s*")
-_CODEBASE_SECTION_RE = re.compile(r"^Codebase context\b.*\Z", re.MULTILINE | re.DOTALL)
+# The sections of the refined-answer payload in skills/interview/SKILL.md. Hosts add
+# headings of their own, so any unlisted line that ends in a colon ends a list.
+_SECTION_LABEL = r"^(?:Decision|Reasoning|Constraints|Out of scope|Codebase context)\b[^\n:]*:"
+_ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?![ \t]*[-*•])[^\n]+:[ \t]*$)"
+_HEADING_RE = re.compile(_ANY_HEADING, re.MULTILINE)
+_CODEBASE_SECTION_RE = re.compile(
+    rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL
+)
+_CONSTRAINT_SECTION_RE = re.compile(
+    rf"^(?:Constraints\b|제약)[^\n:]*:(.*?)(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
+)
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
+_NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,17 +376,97 @@ def _requirement_entry_text(entry: object) -> str:
         return entry
     if isinstance(entry, dict):
         return str(entry.get("description") or "")
-    return str(entry)
+    return str(getattr(entry, "description", entry))
 
 
-def _refined_answer_requirement(text: str) -> str:
-    """Return what the user decided in a refined answer, or nothing if nothing binds.
+def _refined_answer_decision(answer: str) -> str:
+    """Return a refined answer without its tags and the facts the host read itself."""
+    return _CODEBASE_SECTION_RE.sub("", _ANSWER_TAGS_RE.sub("", answer)).strip()
 
-    The interview host sends a refined answer as several sections. The last one,
-    the codebase context, holds facts the host read, not words of the user.
+
+def _refined_answer_constraints(decided: str) -> tuple[str, ...]:
+    """Return what binds in a refined answer: all of it, or the constraints it lists."""
+    if _EXPLICIT_REQUIREMENT_RE.search(decided):
+        return (decided,)
+    items = (
+        item.strip()
+        for section in _CONSTRAINT_SECTION_RE.findall(decided)
+        for item in _LIST_ITEM_RE.split(section)
+    )
+    return tuple(item for item in items if item and item.casefold() not in _NO_CONSTRAINT)
+
+
+def _requirement_entries(raw: object) -> list[object]:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    return [raw] if isinstance(raw, str) and raw.strip() else []
+
+
+def keep_refined_answers(
+    requirements: dict[str, Any],
+    distillation: RequirementDistillation,
+    approved_constraints: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Carry refined interview answers as constraints, never as acceptance criteria.
+
+    A refined answer bundles a decision with its reasons and limits. No single
+    check can pass or fail such a bundle, so a copy of it among the criteria is
+    removed. What binds in it joins the constraints in the exact recorded
+    wording and replaces a copy that differs only in case or spacing. Constraints
+    listed along the way give way to the list the user approved at the end.
+
+    Raises:
+        ValueError: If the extraction offered nothing but such copies as criteria.
     """
-    decided = _CODEBASE_SECTION_RE.sub("", _ANSWER_TAGS_RE.sub("", text)).strip()
-    return decided if _EXPLICIT_REQUIREMENT_RE.search(decided) else ""
+    answers = dict.fromkeys(
+        item.text for item in distillation.evidence if item.text.startswith(_REFINED_ANSWER_PREFIX)
+    )
+    if not answers:
+        return requirements
+    criteria = _requirement_entries(requirements.get("acceptance_criteria"))
+    constraints = _requirement_entries(requirements.get("constraints"))
+    original = list(criteria)
+    for answer in answers:
+        decided = _refined_answer_decision(answer)
+        bundle = {_anchor_text_key(answer)}
+        if _HEADING_RE.search(decided):
+            bundle |= {_anchor_text_key(_ANSWER_TAGS_RE.sub("", answer)), _anchor_text_key(decided)}
+        kept = [
+            entry
+            for entry in criteria
+            if _anchor_text_key(_requirement_entry_text(entry)) not in bundle
+        ]
+        copied = len(kept) != len(criteria) or any(
+            _anchor_text_key(_requirement_entry_text(entry)) in bundle for entry in constraints
+        )
+        criteria = kept
+        wanted = _refined_answer_constraints(decided)
+        if approved_constraints and wanted != (decided,):
+            wanted = ()
+        elif copied and not wanted and decided:
+            wanted = (decided,)
+        drifted = bundle | {_anchor_text_key(text) for text in wanted}
+        constraints = [
+            entry
+            for entry in constraints
+            if _requirement_entry_text(entry).strip() in wanted
+            or _anchor_text_key(_requirement_entry_text(entry)) not in drifted
+        ]
+        present = {_requirement_entry_text(entry).strip() for entry in constraints}
+        constraints += [text for text in dict.fromkeys(wanted) if text not in present]
+    if original and not criteria:
+        raise ValueError(
+            "ACCEPTANCE_CRITERIA only repeats recorded interview answers; "
+            "name observable outcomes of the finished work instead"
+        )
+    updated = {**requirements, "acceptance_criteria": criteria, "constraints": constraints}
+    if len(criteria) != len(original) and "assumptions" in requirements:
+        kept_ids = {id(entry) for entry in criteria}
+        updated["assumptions"] = renumber_design_assumptions(
+            requirements["assumptions"],
+            [number for number, entry in enumerate(original, start=1) if id(entry) in kept_ids],
+        )
+    return updated
 
 
 def approved_constraints_note(approved: Sequence[str]) -> str:
@@ -413,8 +506,7 @@ def anchor_promoted_requirements(
     deliberate price of the guarantee, and it is bounded: only answers that
     matched the explicit-requirement pattern ever become promoted candidates.
 
-    A refined answer bundles a decision with its reasons and limits. No single
-    check can pass or fail such a bundle, so it is kept as a constraint.
+    Refined answers are not handled here: see :func:`keep_refined_answers`.
 
     Returns the (possibly updated) requirements dict and how many verbatim
     entries were appended.
@@ -435,18 +527,9 @@ def anchor_promoted_requirements(
         if candidate.confirmation_authority is not ConfirmationAuthority.USER:
             continue
         text = candidate.text.strip()
-        if text.startswith(_REFINED_ANSWER_PREFIX):
-            key = "constraints"
-            text = _refined_answer_requirement(text)
-        if not text:
+        if not text or text.startswith(_REFINED_ANSWER_PREFIX):
             continue
-        raw_existing = updated.get(key)
-        if isinstance(raw_existing, (list, tuple)):
-            existing = list(raw_existing)
-        elif isinstance(raw_existing, str) and raw_existing.strip():
-            existing = [raw_existing]
-        else:
-            existing = []
+        existing = _requirement_entries(updated.get(key))
         anchor_key = _anchor_text_key(text)
         if any(
             _anchor_text_key(_requirement_entry_text(entry)) == anchor_key for entry in existing

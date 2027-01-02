@@ -2456,6 +2456,56 @@ class TestSeedGeneratorExtraction:
         assert mock_adapter.complete.await_count == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("approved", [(), ("Runs offline.",)])
+    async def test_refined_answers_and_approved_constraints_hold_through_a_retry(
+        self, approved: tuple[str, ...]
+    ) -> None:
+        answer = (
+            "[from-user][refined]\nDecision: Use files.\n\nConstraints (user-stated):\n"
+            "- No external database.\n\nCodebase context (main session verified):\n- app.py is empty."
+        )
+        state = create_interview_state_with_rounds()
+        state.rounds[-1].user_response = answer
+
+        def criterion(description: str) -> dict[str, str]:
+            return {
+                "description": description,
+                "verify": "NONE",
+                "artifacts": "NONE",
+                "expect": "NONE",
+                "exempt": "A person decides",
+            }
+
+        adapter = AsyncMock()
+        adapter.complete = AsyncMock(
+            side_effect=[
+                Result.ok(
+                    create_mock_completion_response(
+                        create_valid_extraction_response(
+                            constraints=json.dumps(["no external database."]),
+                            acceptance_criteria=json.dumps([criterion(d) for d in descriptions]),
+                        )
+                    )
+                )
+                for descriptions in ([answer], ["Tasks are listed", answer])
+            ]
+        )
+
+        result = await SeedGenerator(llm_adapter=adapter).generate(
+            state, create_low_ambiguity_score(), approved_constraints=approved
+        )
+
+        assert result.is_ok
+        assert [item.description for item in result.value.acceptance_criteria] == [
+            "Tasks are listed"
+        ]
+        wording = "no external database." if approved else "No external database."
+        assert result.value.constraints == (wording,)
+        prompts = [call.args[0][-1].content for call in adapter.complete.await_args_list]
+        assert len(prompts) == 2
+        assert all(("Runs offline." in prompt) is bool(approved) for prompt in prompts)
+
+    @pytest.mark.asyncio
     async def test_generate_extracts_ontology_schema(self) -> None:
         """SeedGenerator extracts ontology schema with fields."""
         mock_adapter = AsyncMock()
