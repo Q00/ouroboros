@@ -1,8 +1,6 @@
 """Translate optional design proposals into non-binding Seed assumptions."""
 
-from collections.abc import Sequence
 import json
-import re
 
 from ouroboros.bigbang.acceptance_criteria_parsing import _reject_duplicate_json_keys
 
@@ -22,9 +20,6 @@ DESIGN_PLAN_TEMPLATE = (
     'DESIGN_PLAN: [{"criterion": 1, "approach": "<concrete choice>", '
     '"tradeoff": "<benefit and cost>"}]'
 )
-
-
-_DESIGN_ASSUMPTION_RE = re.compile(r"Design option for AC (\d+) — ")
 
 
 def design_assumptions(raw: str, *, criterion_count: int) -> tuple[str, ...]:
@@ -53,18 +48,3 @@ def design_assumptions(raw: str, *, criterion_count: int) -> tuple[str, ...]:
             f"(trade-off: {entry['tradeoff'].strip()})"
         )
     return tuple(assumptions)
-
-
-def renumber_design_assumptions(
-    assumptions: Sequence[str], kept_criteria: Sequence[int]
-) -> tuple[str, ...]:
-    """Follow the criteria that were kept; drop proposals for a removed criterion."""
-    renumbered = []
-    for text in assumptions:
-        match = _DESIGN_ASSUMPTION_RE.match(text)
-        if match is None:
-            renumbered.append(text)
-        elif (old := int(match[1])) in kept_criteria:
-            number = kept_criteria.index(old) + 1
-            renumbered.append(f"{text[: match.start(1)]}{number}{text[match.end(1) :]}")
-    return tuple(renumbered)

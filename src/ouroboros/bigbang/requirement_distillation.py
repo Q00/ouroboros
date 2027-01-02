@@ -12,7 +12,6 @@ from ouroboros.bigbang.answer_provenance import (
     WITHHELD_PROVENANCES,
     classify_answer_provenance,
 )
-from ouroboros.bigbang.design_plan import renumber_design_assumptions
 from ouroboros.bigbang.interview import INITIAL_CONTEXT_SUMMARY_QUESTION, InterviewState
 from ouroboros.bigbang.opening_seed import anchor_opening_confirmations
 from ouroboros.core.requirement_candidate import (
@@ -65,10 +64,8 @@ _ANSWER_TAGS_RE = re.compile(r"\A\s*(?:\[[a-z-]+\])+\s*", re.IGNORECASE)
 # headings of their own, so any unlisted line that ends in a colon ends a list.
 _SECTION_LABEL = r"^(?:Decision|Reasoning|Constraints|Out of scope|Codebase context)\b[^\n:]*:"
 _ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?![-*•]|\d+[.)])\S[^\n]*:[ \t]*$)"
-_LABELED_RE = re.compile(rf"[\W\d_]*{_SECTION_LABEL.removeprefix('^')}", re.IGNORECASE)
-_HEADING_RE = re.compile(_ANY_HEADING, re.MULTILINE)
 _CODEBASE_SECTION_RE = re.compile(
-    rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE
+    rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL
 )
 _CONSTRAINT_SECTION_RE = re.compile(
     rf"^(?:Constraints\b|제약)[^\n:]*:(.*?)(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
@@ -76,8 +73,7 @@ _CONSTRAINT_SECTION_RE = re.compile(
 _EXCLUSION_SECTION_RE = re.compile(
     rf"^(?:Out of scope\b|제외)[^\n:]*:.*?(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
-_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
-_LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?(\d+)[.)](?=\s)")
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\(?\d+[.)])[ \t]+", re.MULTILINE)
 _NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 
@@ -385,98 +381,25 @@ def _requirement_entry_text(entry: object) -> str:
     return str(getattr(entry, "description", entry))
 
 
-def _without_list_numbers(text: str) -> str:
-    """Drop numbers that count list items; "port 80." is not one of them."""
-    last: int | None = None
+def _refined_answer_constraints(answer: str) -> tuple[str, ...]:
+    """Return what a refined answer binds: its decision, then each limit it lists.
 
-    def drop(match: re.Match[str]) -> str:
-        nonlocal last
-        number = int(match[1])
-        starts_line = not text[: match.start()].rpartition("\n")[2].strip()
-        if starts_line or number == 1 or (last is not None and number == last + 1):
-            last = number
-            return " "
-        return match[0]
-
-    return _LIST_NUMBER_RE.sub(drop, text)
-
-
-def _word_views(text: str) -> tuple[str, ...]:
-    """Return the bare words of ``text``, with its list numbers and without them.
-
-    Two texts with the same words in the same order are the same wording, whatever
-    happened to line breaks, bullets, list numbers, punctuation and letter case.
+    The codebase section holds facts the host read, not words of the user. The
+    text of a closing answer ends the interview, so only its lists set limits.
     """
-    return tuple(
-        f" {' '.join(re.findall(r'[^\W_]+', view.casefold()))} "
-        for view in (text, _without_list_numbers(text))
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _RefinedAnswer:
-    """A refined answer, read once: what it binds and how copies of it look."""
-
-    binding: tuple[str, ...]
-    recorded: tuple[str, ...]  # the words of the whole answer
-    decided: tuple[str, ...]  # the same without the facts the host read itself
-    has_sections: bool
-
-    @classmethod
-    def parse(cls, answer: str) -> _RefinedAnswer:
-        untagged = _ANSWER_TAGS_RE.sub("", answer)
-        decided = _CODEBASE_SECTION_RE.sub("", untagged).strip()
-        listed = (
-            item.strip()
-            for section in _CONSTRAINT_SECTION_RE.findall(decided)
-            for item in _LIST_ITEM_RE.split(section)
-        )
-        if _CLOSURE_TAG in answer[: len(answer) - len(untagged)]:
-            # The text of a closing answer ends the interview; only its lists set limits.
-            stated = tuple(text.strip() for text in _EXCLUSION_SECTION_RE.findall(decided))
-        else:
-            stated = (_CONSTRAINT_SECTION_RE.sub("", decided).strip(),)
-        return cls(
-            binding=tuple(
-                part
-                for part in (*stated, *listed)
-                if part and part.casefold() not in _NO_CONSTRAINT
-            ),
-            recorded=_word_views(untagged),
-            decided=_word_views(decided),
-            has_sections=bool(_HEADING_RE.search(decided)),
-        )
-
-    def is_copied_by_criterion(self, entry: object) -> bool:
-        """Whether a criterion is this payload, or one of its sections, and not an outcome.
-
-        Text without tags or sections may still be a good criterion. It counts as
-        one when the extraction also named a way to check it.
-        """
-        text = _requirement_entry_text(entry)
-        untagged = _ANSWER_TAGS_RE.sub("", text)
-        if not self._repeats(untagged):
-            return False
-        if untagged != text or _LABELED_RE.match(untagged):
-            return True
-        words = _word_views(untagged)
-        if not set(words) & set(self.decided):
-            return bool(set(words) & set(self.recorded))
-        checkable = getattr(entry, "verify_command", None) or getattr(
-            entry, "expected_artifacts", None
-        )
-        return self.has_sections or not checkable
-
-    def is_excerpted_by_constraint(self, entry: object) -> bool:
-        """Whether a constraint repeats this answer, or any part of it, word for word."""
-        return self._repeats(_ANSWER_TAGS_RE.sub("", _requirement_entry_text(entry)))
-
-    def _repeats(self, text: str) -> bool:
-        return any(
-            words in whole
-            for words in _word_views(text)
-            for whole in (*self.recorded, *self.decided)
-        )
+    untagged = _ANSWER_TAGS_RE.sub("", answer)
+    decided = _CODEBASE_SECTION_RE.sub("", untagged).strip()
+    if _CLOSURE_TAG in answer[: len(answer) - len(untagged)]:
+        stated = _EXCLUSION_SECTION_RE.findall(decided)
+    else:
+        stated = [_CONSTRAINT_SECTION_RE.sub("", decided)]
+    listed = [
+        item
+        for section in _CONSTRAINT_SECTION_RE.findall(decided)
+        for item in _LIST_ITEM_RE.split(section)
+    ]
+    parts = (part.strip() for part in (*stated, *listed))
+    return tuple(part for part in parts if part and part.casefold() not in _NO_CONSTRAINT)
 
 
 def _requirement_entries(raw: object) -> list[object]:
@@ -485,60 +408,32 @@ def _requirement_entries(raw: object) -> list[object]:
     return [raw] if isinstance(raw, str) and raw.strip() else []
 
 
-def keep_refined_answers(
-    requirements: dict[str, Any],
-    distillation: RequirementDistillation,
-    approved_constraints: Sequence[str] = (),
+def add_refined_answers(
+    requirements: dict[str, Any], distillation: RequirementDistillation
 ) -> dict[str, Any]:
-    """Carry refined interview answers as constraints, never as acceptance criteria.
+    """Add what refined answers bind to the constraints, in the recorded wording.
 
     A refined answer bundles a decision with its reasons and limits. No single
-    check can pass or fail such a bundle, so a copy of it among the criteria is
-    removed. Without an approved list, its decision and each limit it lists join
-    the constraints in the exact recorded wording and replace a copy that differs
-    only in case or spacing. An approved list is the user's last word on the whole
-    interview, so earlier wording is neither added nor kept next to it.
-
-    Raises:
-        ValueError: If the extraction offered nothing but such copies as criteria.
+    check can pass or fail such a bundle, so it never becomes an acceptance
+    criterion. An entry that differs only in case or spacing is replaced.
     """
-    answers = [
-        _RefinedAnswer.parse(text)
-        for text in dict.fromkeys(item.text for item in distillation.evidence)
-        if text.startswith(_REFINED_ANSWER_PREFIX)
-    ]
-    if not answers:
+    recorded = tuple(
+        dict.fromkeys(
+            text
+            for item in distillation.evidence
+            if item.text.startswith(_REFINED_ANSWER_PREFIX)
+            for text in _refined_answer_constraints(item.text)
+        )
+    )
+    if not recorded:
         return requirements
-    original = _requirement_entries(requirements.get("acceptance_criteria"))
-    criteria = [
-        entry
-        for entry in original
-        if not any(answer.is_copied_by_criterion(entry) for answer in answers)
-    ]
-    # Take every copy out first, then add the authoritative wording once.
-    recorded = tuple(dict.fromkeys(text for answer in answers for text in answer.binding))
-    recorded_keys = {_anchor_text_key(text) for text in recorded}
-    constraints = [
+    keys = {_anchor_text_key(text) for text in recorded}
+    kept = [
         entry
         for entry in _requirement_entries(requirements.get("constraints"))
-        if _anchor_text_key(_requirement_entry_text(entry)) not in recorded_keys
-        and not any(answer.is_excerpted_by_constraint(entry) for answer in answers)
+        if _anchor_text_key(_requirement_entry_text(entry)) not in keys
     ]
-    if not approved_constraints:
-        constraints += recorded
-    if original and not criteria:
-        raise ValueError(
-            "ACCEPTANCE_CRITERIA only repeats recorded interview answers; "
-            "name observable outcomes of the finished work instead"
-        )
-    updated = {**requirements, "acceptance_criteria": criteria, "constraints": constraints}
-    if len(criteria) != len(original) and "assumptions" in requirements:
-        kept_ids = {id(entry) for entry in criteria}
-        updated["assumptions"] = renumber_design_assumptions(
-            requirements["assumptions"],
-            [number for number, entry in enumerate(original, start=1) if id(entry) in kept_ids],
-        )
-    return updated
+    return {**requirements, "constraints": [*kept, *recorded]}
 
 
 def approved_constraints_note(approved: Sequence[str]) -> str:
@@ -552,8 +447,9 @@ def approved_constraints_note(approved: Sequence[str]) -> str:
     listed = json.dumps(list(approved), ensure_ascii=False)
     return (
         "\n\nThe user approved these constraints and the Seed already carries them word for "
-        f"word:\n{listed}\nFollow them in every field, but list in CONSTRAINTS only what they "
-        "do not already say; use `[]` when nothing is left."
+        f"word:\n{listed}\nThey replace anything said earlier that conflicts with them. Follow "
+        "them in every field, but list in CONSTRAINTS only what they do not already say; use "
+        "`[]` when nothing is left."
     )
 
 
@@ -578,7 +474,7 @@ def anchor_promoted_requirements(
     deliberate price of the guarantee, and it is bounded: only answers that
     matched the explicit-requirement pattern ever become promoted candidates.
 
-    Refined answers are not handled here: see :func:`keep_refined_answers`.
+    Refined answers are not handled here: see :func:`add_refined_answers`.
 
     Returns the (possibly updated) requirements dict and how many verbatim
     entries were appended.

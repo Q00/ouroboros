@@ -38,13 +38,13 @@ from ouroboros.bigbang.interview import (
 from ouroboros.bigbang.material_seed import attach_material_references
 from ouroboros.bigbang.opening_seed import anchor_opening_confirmations
 from ouroboros.bigbang.requirement_distillation import (
+    add_refined_answers,
     anchor_promoted_requirements,
     apply_requirement_distillation,
     approved_constraints_note,
     build_promoted_reference_seed,
     build_requirement_distillation,
     is_reference_aware_distillation,
-    keep_refined_answers,
     seed_readiness_details,
 )
 from ouroboros.config import get_llm_model_for_role
@@ -1769,6 +1769,9 @@ class SeedGenerator:
         # interview, auto, and host-context all converge here or on the fully
         # deterministic builders.
         requirements, anchored_count = anchor_promoted_requirements(requirements, applied.promotion)
+        if not approved_constraints:
+            # An approved list is the user's last word, so earlier wording is not added to it.
+            requirements = add_refined_answers(requirements, distillation)
         if anchored_count:
             log.info(
                 "seed.generation.anchor_backstop",
@@ -1980,11 +1983,7 @@ class SeedGenerator:
             last_response = result.value.content
 
             try:
-                requirements = keep_refined_answers(
-                    self._parse_extraction_response(last_response),
-                    build_requirement_distillation(state),
-                    approved_constraints,
-                )
+                requirements = self._parse_extraction_response(last_response)
                 if attempt > 0:
                     log.info(
                         "seed.extraction.retry_succeeded",

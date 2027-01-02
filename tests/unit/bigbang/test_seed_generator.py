@@ -2467,27 +2467,16 @@ class TestSeedGeneratorExtraction:
         state = create_interview_state_with_rounds()
         state.rounds[-1].user_response = answer
 
-        def criterion(description: str) -> dict[str, str]:
-            return {
-                "description": description,
-                "verify": "NONE",
-                "artifacts": "NONE",
-                "expect": "NONE",
-                "exempt": "A person decides",
-            }
-
         adapter = AsyncMock()
         adapter.complete = AsyncMock(
             side_effect=[
-                Result.ok(
-                    create_mock_completion_response(
-                        create_valid_extraction_response(
-                            constraints=json.dumps(["no external database."]),
-                            acceptance_criteria=json.dumps([criterion(d) for d in descriptions]),
-                        )
-                    )
+                Result.ok(create_mock_completion_response(response))
+                for response in (
+                    "not parseable",
+                    create_valid_extraction_response(
+                        constraints='["Use Python."]', acceptance_criteria="Tasks are listed"
+                    ),
                 )
-                for descriptions in ([answer], ["Tasks are listed", answer])
             ]
         )
 
@@ -2496,12 +2485,10 @@ class TestSeedGeneratorExtraction:
         )
 
         assert result.is_ok
-        assert [item.description for item in result.value.acceptance_criteria] == [
-            "Tasks are listed"
-        ]
-        assert result.value.constraints == (
-            () if approved else ("Decision: Use files.", "No external database.")
-        )
+        (criterion,) = result.value.acceptance_criteria
+        assert criterion.description == "Tasks are listed"
+        recorded = () if approved else ("Decision: Use files.", "No external database.")
+        assert result.value.constraints == ("Use Python.", *recorded)
         prompts = [call.args[0][-1].content for call in adapter.complete.await_args_list]
         assert len(prompts) == 2
         assert all(("Runs offline." in prompt) is bool(approved) for prompt in prompts)
