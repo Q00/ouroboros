@@ -63,7 +63,8 @@ _ANSWER_TAGS_RE = re.compile(r"\A\s*(?:\[[a-z-]+\])+\s*", re.IGNORECASE)
 # The sections of the refined-answer payload in skills/interview/SKILL.md. Hosts add
 # headings of their own, so any unlisted line that ends in a colon ends a list.
 _SECTION_LABEL = r"^(?:Decision|Reasoning|Constraints|Out of scope|Codebase context)\b[^\n:]*:"
-_ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?![-*•]|\d+[.)])\S[^\n]*:[ \t]*$)"
+_LIST_MARK = r"(?:[-*•]|\(?\d+[.)])[ \t]+"
+_ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?!{_LIST_MARK})\S[^\n]*:[ \t]*$)"
 _CODEBASE_SECTION_RE = re.compile(
     rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL
 )
@@ -73,7 +74,7 @@ _CONSTRAINT_SECTION_RE = re.compile(
 _EXCLUSION_SECTION_RE = re.compile(
     rf"^(?:Out of scope\b|제외)[^\n:]*:.*?(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
-_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\(?\d+[.)])[ \t]+", re.MULTILINE)
+_LIST_ITEM_RE = re.compile(rf"^[ \t]*{_LIST_MARK}", re.MULTILINE)
 _NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 

@@ -584,21 +584,39 @@ def test_a_refined_answer_is_added_as_a_constraint_and_never_as_a_criterion(
     assert added == {"acceptance_criteria": ["A"], "constraints": ["B", decided]}
 
 
-@pytest.mark.parametrize("marks", [("- ", "- "), ("1. ", "2. "), ("1) ", "2) "), ("(1) ", "(2) ")])
+_MARKS = [
+    ("- ", "- "),
+    ("* ", "* "),
+    ("• ", "• "),
+    ("1. ", "2. "),
+    ("1) ", "2) "),
+    ("(1) ", "(2) "),
+]
+
+
+@pytest.mark.parametrize("marks", _MARKS)
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])
+@pytest.mark.parametrize("closing", ["", "[closure]"])
 def test_every_order_of_sections_binds_the_decision_and_each_limit(
-    marks: tuple[str, str], gap: str
+    marks: tuple[str, str], gap: str, closing: str
 ) -> None:
-    limits = ["Use API version 2. Keep logs.", "한국어만 쓴다."]
-    sections = {
-        "Decision: Use files.": ["Decision: Use files."],
-        f"Constraints (user-stated):\n{marks[0]}{limits[0]}\n{marks[1]}{limits[1]}": limits,
-        "Codebase context (main session verified):\n- app.py must be replaced.": [],
-    }
+    limits = ["Prefix errors with ERROR:", "Use API version 2. Keep logs."]
+    listed = f"{marks[0]}{limits[0]}\n{marks[1]}{limits[1]}"
+    excluded = f"Out of scope (user-stated):\n{listed}"
+    sections = (
+        "Decision: Use files.",
+        f"Constraints (user-stated):\n{listed}",
+        excluded,
+        "Codebase context (main session verified):\n- app.py must be replaced.",
+    )
     for order in itertools.permutations(sections):
-        distillation = _refined_state(f"[from-user][refined]\n{gap.join(order)}")
-        added = add_refined_answers({"constraints": ["B"]}, distillation)
-        assert added["constraints"] == ["B", "Decision: Use files.", *limits]
+        distillation = _refined_state(f"[from-user][refined]{closing}\n{gap.join(order)}")
+        added = add_refined_answers({"constraints": ["B"]}, distillation)["constraints"]
+        assert added[0] == "B" and added[-2:] == limits
+        stated = "\n".join(added[1:-2])
+        assert excluded in stated
+        assert ("Decision: Use files." in stated) is not bool(closing)
+        assert "app.py" not in stated
 
 
 @pytest.mark.parametrize("text", ["지금 추가 인터뷰를 종료한다.", "Decision: I confirm the end."])
