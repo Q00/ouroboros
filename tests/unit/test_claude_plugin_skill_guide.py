@@ -91,3 +91,15 @@ def test_interview_skill_runs_the_seed_ready_guard_in_the_main_session() -> None
     for check in ("Closure:", "Assumptions:", "Gaps:", "Ambition:"):
         assert check in step8
     assert "blocks closure" in step8
+    assert "Settle every smaller point yourself" in step8
+    assert "List the defaults from step 8" in skill_text
+
+
+def test_interview_and_seed_skills_do_not_stop_the_user_for_their_own_checks() -> None:
+    interview = (Path("skills") / "interview" / "SKILL.md").read_text(encoding="utf-8")
+    seed = (Path("skills") / "seed" / "SKILL.md").read_text(encoding="utf-8")
+
+    assert "Do not ask the user to confirm your summary" in interview
+    assert "Send as-is" not in interview
+    assert "Restate gate and explicit user approval" in interview
+    assert "Do not run QA on your own" in seed

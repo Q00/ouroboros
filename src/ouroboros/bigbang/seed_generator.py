@@ -11,6 +11,7 @@ The SeedGenerator:
 4. Optionally saves to YAML file
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import json
 import math
@@ -37,8 +38,10 @@ from ouroboros.bigbang.interview import (
 from ouroboros.bigbang.material_seed import attach_material_references
 from ouroboros.bigbang.opening_seed import anchor_opening_confirmations
 from ouroboros.bigbang.requirement_distillation import (
+    add_refined_answers,
     anchor_promoted_requirements,
     apply_requirement_distillation,
+    approved_constraints_note,
     build_promoted_reference_seed,
     build_requirement_distillation,
     is_reference_aware_distillation,
@@ -1639,6 +1642,7 @@ class SeedGenerator:
         reflect_output: Any | None = None,
         *,
         force: bool = False,
+        approved_constraints: Sequence[str] = (),
     ) -> Result[Seed, ValidationError | ProviderError]:
         """Generate an immutable Seed from interview state or reflect output.
 
@@ -1744,7 +1748,7 @@ class SeedGenerator:
                 return Result.err(ValidationError("Invalid local material evidence history"))
 
         # Extract structured requirements from interview
-        extraction_result = await self._extract_requirements(state)
+        extraction_result = await self._extract_requirements(state, approved_constraints)
 
         if extraction_result.is_err:
             return Result.err(extraction_result.error)
@@ -1765,6 +1769,9 @@ class SeedGenerator:
         # interview, auto, and host-context all converge here or on the fully
         # deterministic builders.
         requirements, anchored_count = anchor_promoted_requirements(requirements, applied.promotion)
+        if not approved_constraints:
+            # An approved list is the user's last word, so earlier wording is not added to it.
+            requirements = add_refined_answers(requirements, distillation)
         if anchored_count:
             log.info(
                 "seed.generation.anchor_backstop",
@@ -1922,7 +1929,7 @@ class SeedGenerator:
         )
 
     async def _extract_requirements(
-        self, state: InterviewState
+        self, state: InterviewState, approved_constraints: Sequence[str] = ()
     ) -> Result[dict[str, Any], ProviderError]:
         """Extract structured requirements from interview using LLM.
 
@@ -1942,10 +1949,11 @@ class SeedGenerator:
         )
         system_prompt = self._build_extraction_system_prompt()
         user_prompt = self._build_extraction_user_prompt(context, is_brownfield=is_brownfield)
+        approved_note = approved_constraints_note(approved_constraints)
 
         messages = [
             Message(role=MessageRole.SYSTEM, content=system_prompt),
-            Message(role=MessageRole.USER, content=user_prompt),
+            Message(role=MessageRole.USER, content=user_prompt + approved_note),
         ]
 
         assert self.model is not None
@@ -2004,7 +2012,8 @@ class SeedGenerator:
                                 last_response,
                                 last_error,
                                 is_brownfield=is_brownfield,
-                            ),
+                            )
+                            + approved_note,
                         ),
                     ]
 

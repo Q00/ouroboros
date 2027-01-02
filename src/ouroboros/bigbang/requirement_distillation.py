@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+import json
 import re
 from typing import Any
 
@@ -54,6 +56,26 @@ _CONSTRAINT_RE = re.compile(
     r"\b(?:constraint|must not|cannot|can't|no external|only|at most|at least)\b",
     re.IGNORECASE,
 )
+
+_REFINED_ANSWER_PREFIX = "[from-user][refined]"
+_CLOSURE_TAG = "[closure]"
+_ANSWER_TAGS_RE = re.compile(r"\A\s*(?:\[[a-z-]+\])+\s*", re.IGNORECASE)
+# The sections of the refined-answer payload in skills/interview/SKILL.md. Hosts add
+# headings of their own, so any unlisted line that ends in a colon ends a list.
+_SECTION_LABEL = r"^(?:Decision|Reasoning|Constraints|Out of scope|Codebase context)\b[^\n:]*:"
+_LIST_MARK = r"(?:[-*•]|\(?\d+[.)])[ \t]+"
+_ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?!{_LIST_MARK})\S[^\n]*:[ \t]*$)"
+_CODEBASE_SECTION_RE = re.compile(
+    rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL
+)
+_CONSTRAINT_SECTION_RE = re.compile(
+    rf"^(?:Constraints\b|제약)[^\n:]*:(.*?)(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
+)
+_EXCLUSION_SECTION_RE = re.compile(
+    rf"^(?:Out of scope\b|제외)[^\n:]*:.*?(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
+)
+_LIST_ITEM_RE = re.compile(rf"^[ \t]*{_LIST_MARK}", re.MULTILINE)
+_NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +379,72 @@ def _requirement_entry_text(entry: object) -> str:
         return entry
     if isinstance(entry, dict):
         return str(entry.get("description") or "")
-    return str(entry)
+    return str(getattr(entry, "description", entry))
+
+
+def _refined_answer_constraints(answer: str) -> tuple[str, ...]:
+    """Return what a refined answer binds: its decision, then each limit it lists.
+
+    The codebase section holds facts the host read, not words of the user. The
+    text of a closing answer ends the interview, so only its lists set limits.
+    """
+    untagged = _ANSWER_TAGS_RE.sub("", answer)
+    decided = _CODEBASE_SECTION_RE.sub("", untagged).strip()
+    if _CLOSURE_TAG in answer[: len(answer) - len(untagged)]:
+        stated = _EXCLUSION_SECTION_RE.findall(decided)
+    else:
+        stated = [_CONSTRAINT_SECTION_RE.sub("", decided)]
+    listed = [
+        item
+        for section in _CONSTRAINT_SECTION_RE.findall(decided)
+        for item in _LIST_ITEM_RE.split(section)
+    ]
+    parts = (part.strip() for part in (*stated, *listed))
+    return tuple(part for part in parts if part and part.casefold() not in _NO_CONSTRAINT)
+
+
+def _requirement_entries(raw: object) -> list[object]:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    return [raw] if isinstance(raw, str) and raw.strip() else []
+
+
+def add_refined_answers(
+    requirements: dict[str, Any], distillation: RequirementDistillation
+) -> dict[str, Any]:
+    """Add what refined answers bind to the constraints, in the recorded wording.
+
+    A refined answer bundles a decision with its reasons and limits. No single
+    check can pass or fail such a bundle, so it never becomes an acceptance
+    criterion. Extracted entries stay as they are; only an exact repeat is skipped.
+    """
+    constraints = _requirement_entries(requirements.get("constraints"))
+    present = {_requirement_entry_text(entry) for entry in constraints}
+    recorded = dict.fromkeys(
+        text
+        for item in distillation.evidence
+        if item.text.startswith(_REFINED_ANSWER_PREFIX)
+        for text in _refined_answer_constraints(item.text)
+        if text not in present
+    )
+    return {**requirements, "constraints": [*constraints, *recorded]} if recorded else requirements
+
+
+def approved_constraints_note(approved: Sequence[str]) -> str:
+    """Tell the extraction which constraints the Seed will carry anyway.
+
+    The caller appends the approved wording itself. Without this note the model
+    restates the same rules in other words and the Seed holds each rule twice.
+    """
+    if not approved:
+        return ""
+    listed = json.dumps(list(approved), ensure_ascii=False)
+    return (
+        "\n\nThe user approved these constraints and the Seed already carries them word for "
+        f"word:\n{listed}\nThey replace anything said earlier that conflicts with them. Follow "
+        "them in every field, but list in CONSTRAINTS only what they do not already say; use "
+        "`[]` when nothing is left."
+    )
 
 
 def anchor_promoted_requirements(
@@ -381,6 +468,8 @@ def anchor_promoted_requirements(
     deliberate price of the guarantee, and it is bounded: only answers that
     matched the explicit-requirement pattern ever become promoted candidates.
 
+    Refined answers are not handled here: see :func:`add_refined_answers`.
+
     Returns the (possibly updated) requirements dict and how many verbatim
     entries were appended.
     """
@@ -400,15 +489,9 @@ def anchor_promoted_requirements(
         if candidate.confirmation_authority is not ConfirmationAuthority.USER:
             continue
         text = candidate.text.strip()
-        if not text:
+        if not text or text.startswith(_REFINED_ANSWER_PREFIX):
             continue
-        raw_existing = updated.get(key)
-        if isinstance(raw_existing, (list, tuple)):
-            existing = list(raw_existing)
-        elif isinstance(raw_existing, str) and raw_existing.strip():
-            existing = [raw_existing]
-        else:
-            existing = []
+        existing = _requirement_entries(updated.get(key))
         anchor_key = _anchor_text_key(text)
         if any(
             _anchor_text_key(_requirement_entry_text(entry)) == anchor_key for entry in existing
