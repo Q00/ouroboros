@@ -383,13 +383,23 @@ def _requirement_entry_text(entry: object) -> str:
     return str(getattr(entry, "description", entry))
 
 
+def _word_views(text: str) -> tuple[str, str]:
+    """Return the bare words of ``text``, with its list numbers and without them.
+
+    Two texts with the same words in the same order are the same wording, however
+    the lines, list marks, punctuation and letter case were changed on the way.
+    """
+    views = (text, _LIST_ITEM_RE.sub(" ", text))
+    return tuple(f" {' '.join(re.findall(r'\w+', view.casefold()))} " for view in views)
+
+
 @dataclass(frozen=True, slots=True)
 class _RefinedAnswer:
     """A refined answer, read once: what it binds and how copies of it look."""
 
     binding: tuple[str, ...]
-    recorded: str  # comparison key of the whole answer
-    decided: str  # the same without the facts the host read itself
+    recorded: tuple[str, str]  # the words of the whole answer
+    decided: tuple[str, str]  # the same without the facts the host read itself
     has_sections: bool
 
     @classmethod
@@ -412,34 +422,41 @@ class _RefinedAnswer:
                 for part in (*stated, *listed)
                 if part and part.casefold() not in _NO_CONSTRAINT
             ),
-            recorded=_anchor_text_key(untagged),
-            decided=_anchor_text_key(decided),
+            recorded=_word_views(untagged),
+            decided=_word_views(decided),
             has_sections=bool(_HEADING_RE.search(decided)),
         )
 
     def is_copied_by_criterion(self, entry: object) -> bool:
-        """Whether a criterion is this payload, with or without its tags and host facts.
+        """Whether a criterion is this payload, or one of its sections, and not an outcome.
 
         Text without tags or sections may still be a good criterion. It counts as
         one when the extraction also named a way to check it.
         """
         text = _requirement_entry_text(entry)
         untagged = _ANSWER_TAGS_RE.sub("", text)
-        key = _anchor_text_key(untagged)
-        if key != self.decided:
-            return key == self.recorded
+        if not self._repeats(untagged):
+            return False
+        if untagged != text or re.match(_SECTION_LABEL, untagged):
+            return True
+        words = _word_views(untagged)
+        if not set(words) & set(self.decided):
+            return bool(set(words) & set(self.recorded))
         checkable = getattr(entry, "verify_command", None) or getattr(
             entry, "expected_artifacts", None
         )
-        return self.has_sections or untagged != text or not checkable
+        return self.has_sections or not checkable
 
     def is_excerpted_by_constraint(self, entry: object) -> bool:
         """Whether a constraint repeats this answer, or any part of it, word for word."""
-        key = _anchor_text_key(_ANSWER_TAGS_RE.sub("", _requirement_entry_text(entry)))
-        if key == self.recorded:
-            return True
-        key = key.strip(" -*•.。")  # A list mark or a final period is not a new wording.
-        return not key or bool(re.search(rf"(?<!\w){re.escape(key)}(?!\w)", self.decided))
+        return self._repeats(_ANSWER_TAGS_RE.sub("", _requirement_entry_text(entry)))
+
+    def _repeats(self, text: str) -> bool:
+        return any(
+            words in whole
+            for words in _word_views(text)
+            for whole in (*self.recorded, *self.decided)
+        )
 
 
 def _requirement_entries(raw: object) -> list[object]:

@@ -703,16 +703,49 @@ def test_no_excerpt_of_a_recorded_answer_stays_among_the_extracted_constraints(
     )
     for start, end in itertools.combinations(range(len(lines) + 1), 2):
         excerpt = "\n".join(lines[start:end])
+        bare = " ".join(line.removeprefix("- ") for line in lines[start:end])
         for copy in (
             excerpt,
             excerpt.upper(),
             " ".join(excerpt.split()),
             excerpt.strip("- .") + ".",
+            bare,
         ):
             requirements = {"acceptance_criteria": ["A"], "constraints": ["Use Python.", copy]}
             assert keep_refined_answers(requirements, distillation) == baseline
             approved = keep_refined_answers(requirements, distillation, ["macOS only."])
             assert approved["constraints"] == ["Use Python."]
+
+
+@pytest.mark.parametrize("marks", [("- ", "- "), ("* ", "* "), ("1. ", "2. ")])
+@pytest.mark.parametrize("kept_marks", [True, False])
+def test_reformatted_copies_and_host_facts_are_recognized(
+    marks: tuple[str, str], kept_marks: bool
+) -> None:
+    def payload(first: str, second: str, gap: str) -> str:
+        return (
+            f"Decision: CLI.{gap}Constraints (user-stated):{gap}"
+            f"{first}Linux only.{gap}{second}No Windows."
+        )
+
+    fact = "Requires Python 3.9."
+    distillation = _refined_state(
+        f"[from-user][refined]\n{payload(*marks, chr(10))}\n\n"
+        f"Codebase context (main session verified):\n- {fact}"
+    )
+    flat = payload(*(marks if kept_marks else ("", "")), " ")
+    items = flat.split("user-stated): ")[1]
+    extracted = {"acceptance_criteria": ["A"], "constraints": [items, flat, fact]}
+    assert keep_refined_answers(extracted, distillation, ["Windows only."])["constraints"] == []
+    assert keep_refined_answers(extracted, distillation)["constraints"] == [
+        "Decision: CLI.",
+        "Linux only.",
+        "No Windows.",
+    ]
+    for copy in (flat, f"{flat} Codebase context (main session verified): {fact}"):
+        checked = AcceptanceCriterionSpec(description=copy, verify_command="python check.py")
+        with pytest.raises(ValueError, match="observable outcomes"):
+            keep_refined_answers({"acceptance_criteria": [checked]}, distillation)
 
 
 def test_closing_limits_are_bound_without_the_closing_text() -> None:
