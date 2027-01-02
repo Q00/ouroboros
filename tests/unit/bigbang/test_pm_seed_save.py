@@ -88,6 +88,25 @@ def _make_seed(pm_id: str = "pm_seed_abc123def456") -> PMSeed:
 class TestPMSeedSaveJSON:
     """PM Seed saved as JSON at ~/.ouroboros/seeds/pm_seed_{id}.json."""
 
+    @pytest.mark.parametrize("goal", ["A\x85B", "A\x85... B"])
+    async def test_next_line_survives_dev_interview_handoff(
+        self, tmp_path: Path, goal: str
+    ) -> None:
+        import yaml
+
+        from ouroboros.bigbang.interview import InterviewEngine
+        from ouroboros.core.initial_context import resolve_initial_context_input
+
+        seed = PMSeed(product_name="Search", goal=goal, constraints=("Save\x85space",))
+        path = _make_engine(tmp_path).save_pm_seed(seed, output_dir=tmp_path)
+
+        context = resolve_initial_context_input(path.name, cwd=tmp_path)
+        assert context.is_ok
+        dev = InterviewEngine(state_dir=tmp_path / "dev")
+        started = await dev.start_interview(context.value)
+        assert started.is_ok
+        assert yaml.safe_load(started.value.initial_context) == seed.to_dict()
+
     def test_filename_matches_pm_id(self, tmp_path: Path) -> None:
         """Saved file is named {pm_id}.json."""
         engine = _make_engine(tmp_path)
