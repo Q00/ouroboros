@@ -1,5 +1,6 @@
 """Tests for generic reference-aware requirement distillation and filtering."""
 
+import itertools
 from unittest.mock import AsyncMock
 
 import pytest
@@ -593,7 +594,9 @@ def test_a_refined_answer_is_a_constraint_and_never_a_criterion(
 
     # Copies that the extraction itself made, with any part of the wrapping gone.
     untagged = answer.split("\n", 1)[1]
-    for copy in (answer, answer.upper(), untagged, decided, f"[from-user][refined]\n{decided}"):
+    wrapped = f"[from-user][refined]\n{decided}"
+    flat = " ".join(untagged.split())
+    for copy in (answer, answer.upper(), untagged, decided, wrapped, flat):
         leaked = {
             "acceptance_criteria": ["A", AcceptanceCriterionSpec(description=copy)],
             "constraints": ["B", copy],
@@ -604,16 +607,66 @@ def test_a_refined_answer_is_a_constraint_and_never_a_criterion(
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
-    [("지금 추가 인터뷰를 종료한다.", []), ("Ship it. Exports must be CSV.", None)],
+    "text",
+    ["지금 추가 인터뷰를 종료한다.", "I confirm we can end it.", "Decision: End the interview."],
 )
-def test_a_closing_answer_binds_only_when_it_states_a_requirement(
-    text: str, expected: list[str] | None
-) -> None:
+def test_a_closing_answer_binds_only_the_constraints_it_lists(text: str) -> None:
+    answer = f"[from-user][refined][closure]\n{text}"
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
+    assert keep_refined_answers(requirements, _refined_state(answer)) == requirements
+
+    listing = _refined_state(f"{answer}\n\nConstraints (user-stated):\n- No external database.")
+    kept = keep_refined_answers(requirements, listing)
+    assert kept["constraints"] == ["B", "No external database."]
+
+
+def test_recorded_wordings_that_differ_only_in_case_both_survive() -> None:
+    state = InterviewState(interview_id="refined", initial_context="Build an app")
+    for path in ("/Foo", "/foo"):
+        state.record_answer(
+            f"Keep {path}?", f"[from-user][refined]\nConstraints (user-stated):\n- Preserve {path}."
+        )
     kept = keep_refined_answers(
-        {"acceptance_criteria": ["A"]}, _refined_state(f"[from-user][refined][closure] {text}")
+        {"acceptance_criteria": ["A"], "constraints": ["preserve /FOO."]},
+        build_requirement_distillation(state),
     )
-    assert kept["constraints"] == ([text] if expected is None else expected)
+    assert kept["constraints"] == ["Preserve /Foo.", "Preserve /foo."]
+
+
+def test_every_combination_of_sections_keeps_the_recorded_wording_once() -> None:
+    sections = {
+        "Decision: Use files.": "Decision: Use files.",
+        "Constraints (user-stated):\n1. Formats:\n   - CSV\n2. Must work at 10:00.": None,
+        "Reasoning:\n- It is simple.": "Reasoning:\n- It is simple.",
+        "Codebase context (main session verified):\n- app.py must be replaced.": "",
+    }
+    limits = ["Formats:", "CSV", "Must work at 10:00."]
+    for order in itertools.permutations(sections):
+        for size in range(1, len(order) + 1):
+            chosen = order[:size]
+            body = "\n\n".join(chosen)
+            distillation = _refined_state(f"[from-user][refined]\n{body}")
+            decision = "\n\n".join(text for key in chosen if (text := sections[key]))
+            expected = [decision] if decision else []
+            if any(sections[key] is None for key in chosen):
+                expected += limits
+            for extracted in ([], [body], [text.upper() for text in expected]):
+                requirements = {"acceptance_criteria": ["A", body], "constraints": extracted}
+                kept = keep_refined_answers(requirements, distillation)
+                assert " ".join(" ".join(kept["constraints"]).split()) == " ".join(
+                    " ".join(expected).split()
+                )
+                assert kept["acceptance_criteria"] == ["A"]
+                approved = keep_refined_answers(requirements, distillation, ["Other"])
+                assert approved == {"acceptance_criteria": ["A"], "constraints": []}
+
+
+def test_several_plain_sentences_are_not_a_criterion() -> None:
+    text = "Use files. No external database. Chat is out of scope."
+    with pytest.raises(ValueError, match="observable outcomes"):
+        keep_refined_answers(
+            {"acceptance_criteria": [text]}, _refined_state(f"[from-user][refined] {text}")
+        )
 
 
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])
@@ -629,7 +682,8 @@ def test_listed_user_constraints_survive_in_their_exact_wording(
     )
     requirements = {"acceptance_criteria": ["A"], "constraints": extracted}
     approved = keep_refined_answers(requirements, distillation, ["Keep everything in files."])
-    assert approved == requirements
+    # Neither the recorded wording nor an extracted copy stays next to the approved list.
+    assert approved == {"acceptance_criteria": ["A"], "constraints": []}
     kept = keep_refined_answers(requirements, distillation)
     assert sorted(kept["constraints"]) == sorted(
         [

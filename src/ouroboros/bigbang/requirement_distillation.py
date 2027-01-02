@@ -64,7 +64,7 @@ _ANSWER_TAGS_RE = re.compile(r"\A\s*(?:\[[a-z-]+\])+\s*", re.IGNORECASE)
 # The sections of the refined-answer payload in skills/interview/SKILL.md. Hosts add
 # headings of their own, so any unlisted line that ends in a colon ends a list.
 _SECTION_LABEL = r"^(?:Decision|Reasoning|Constraints|Out of scope|Codebase context)\b[^\n:]*:"
-_ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?![ \t]*[-*•])[^\n]+:[ \t]*$)"
+_ANY_HEADING = rf"(?:{_SECTION_LABEL}|^(?![-*•]|\d+[.)])\S[^\n]*:[ \t]*$)"
 _HEADING_RE = re.compile(_ANY_HEADING, re.MULTILINE)
 _CODEBASE_SECTION_RE = re.compile(
     rf"^Codebase context\b.*?(?={_SECTION_LABEL}|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE
@@ -73,6 +73,7 @@ _CONSTRAINT_SECTION_RE = re.compile(
     rf"^(?:Constraints\b|제약)[^\n:]*:(.*?)(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
+_MORE_TEXT_RE = re.compile(r"\n|[.!?][ \t]+\S|[。！？][ \t]*\S")
 _NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 
@@ -382,30 +383,32 @@ def _requirement_entry_text(entry: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _RefinedAnswer:
-    """A refined answer, read once: what the user decided and the limits they listed."""
+    """A refined answer, read once: what it binds and how a copy of it looks."""
 
-    decided: str
     binding: tuple[str, ...]
+    copies: frozenset[str]
+    is_plain_sentence: bool
 
     @classmethod
     def parse(cls, answer: str) -> _RefinedAnswer:
-        tags = match[0] if (match := _ANSWER_TAGS_RE.match(answer)) else ""
-        decided = _payload_text(answer)
-        if _CLOSURE_TAG in tags and not _EXPLICIT_REQUIREMENT_RE.search(decided):
-            return cls(decided, ())  # "Stop here" ends the interview; it limits nothing.
+        untagged = _ANSWER_TAGS_RE.sub("", answer)
+        decided = _CODEBASE_SECTION_RE.sub("", untagged).strip()
         listed = (
             item.strip()
             for section in _CONSTRAINT_SECTION_RE.findall(decided)
             for item in _LIST_ITEM_RE.split(section)
         )
-        parts = (_CONSTRAINT_SECTION_RE.sub("", decided).strip(), *listed)
+        # The text of a closing answer ends the interview; only its list sets limits.
+        closing = _CLOSURE_TAG in answer[: len(answer) - len(untagged)]
+        decision = "" if closing else _CONSTRAINT_SECTION_RE.sub("", decided).strip()
         return cls(
-            decided,
-            tuple(
-                dict.fromkeys(
-                    part for part in parts if part and part.casefold() not in _NO_CONSTRAINT
-                )
+            binding=tuple(
+                part
+                for part in (decision, *listed)
+                if part and part.casefold() not in _NO_CONSTRAINT
             ),
+            copies=frozenset(_anchor_text_key(text) for text in (untagged, decided)),
+            is_plain_sentence=not (_HEADING_RE.search(untagged) or _MORE_TEXT_RE.search(untagged)),
         )
 
     def is_copied_by(self, text: str) -> bool:
@@ -413,14 +416,10 @@ class _RefinedAnswer:
 
         One plain sentence without tags may be a criterion the extraction chose.
         """
-        if _anchor_text_key(_payload_text(text)) != _anchor_text_key(self.decided):
+        untagged = _ANSWER_TAGS_RE.sub("", text)
+        if _anchor_text_key(untagged) not in self.copies:
             return False
-        return bool(_ANSWER_TAGS_RE.match(text) or _HEADING_RE.search(self.decided))
-
-
-def _payload_text(text: str) -> str:
-    """Return an answer without its tags and the facts the host read itself."""
-    return _CODEBASE_SECTION_RE.sub("", _ANSWER_TAGS_RE.sub("", text)).strip()
+        return not self.is_plain_sentence or untagged != text
 
 
 def _requirement_entries(raw: object) -> list[object]:
@@ -441,33 +440,35 @@ def keep_refined_answers(
     removed. Without an approved list, its decision and each limit it lists join
     the constraints in the exact recorded wording and replace a copy that differs
     only in case or spacing. An approved list is the user's last word on the whole
-    interview, so earlier wording is not added next to it.
+    interview, so earlier wording is neither added nor kept next to it.
 
     Raises:
         ValueError: If the extraction offered nothing but such copies as criteria.
     """
-    answers = dict.fromkeys(
-        item.text for item in distillation.evidence if item.text.startswith(_REFINED_ANSWER_PREFIX)
-    )
+    answers = [
+        _RefinedAnswer.parse(text)
+        for text in dict.fromkeys(item.text for item in distillation.evidence)
+        if text.startswith(_REFINED_ANSWER_PREFIX)
+    ]
     if not answers:
         return requirements
-    criteria = _requirement_entries(requirements.get("acceptance_criteria"))
-    constraints = _requirement_entries(requirements.get("constraints"))
-    original = list(criteria)
-    for answer in map(_RefinedAnswer.parse, answers):
-        criteria = [
-            entry for entry in criteria if not answer.is_copied_by(_requirement_entry_text(entry))
-        ]
-        wanted = () if approved_constraints else answer.binding
-        drifted = {_anchor_text_key(text) for text in wanted}
-        constraints = [
-            entry
-            for entry in constraints
-            if (text := _requirement_entry_text(entry)).strip() in wanted
-            or not (answer.is_copied_by(text) or _anchor_text_key(text) in drifted)
-        ]
-        present = {_requirement_entry_text(entry).strip() for entry in constraints}
-        constraints += [text for text in wanted if text not in present]
+    original = _requirement_entries(requirements.get("acceptance_criteria"))
+    criteria = [
+        entry
+        for entry in original
+        if not any(answer.is_copied_by(_requirement_entry_text(entry)) for answer in answers)
+    ]
+    # Take every copy out first, then add the authoritative wording once.
+    recorded = tuple(dict.fromkeys(text for answer in answers for text in answer.binding))
+    recorded_keys = {_anchor_text_key(text) for text in recorded}
+    constraints = [
+        entry
+        for entry in _requirement_entries(requirements.get("constraints"))
+        if _anchor_text_key(text := _requirement_entry_text(entry)) not in recorded_keys
+        and not any(answer.is_copied_by(text) for answer in answers)
+    ]
+    if not approved_constraints:
+        constraints += recorded
     if original and not criteria:
         raise ValueError(
             "ACCEPTANCE_CRITERIA only repeats recorded interview answers; "

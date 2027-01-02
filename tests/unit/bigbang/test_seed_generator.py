@@ -2500,9 +2500,7 @@ class TestSeedGeneratorExtraction:
             "Tasks are listed"
         ]
         assert result.value.constraints == (
-            ("no external database.",)
-            if approved
-            else ("Decision: Use files.", "No external database.")
+            () if approved else ("Decision: Use files.", "No external database.")
         )
         prompts = [call.args[0][-1].content for call in adapter.complete.await_args_list]
         assert len(prompts) == 2
