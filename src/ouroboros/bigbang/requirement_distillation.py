@@ -72,8 +72,8 @@ _CODEBASE_SECTION_RE = re.compile(
 _CONSTRAINT_SECTION_RE = re.compile(
     rf"^(?:Constraints\b|제약)[^\n:]*:(.*?)(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
-_DECISION_SECTION_RE = re.compile(
-    rf"^((?:Decision\b|결정)[^\n:]*:(.*?))(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
+_EXCLUSION_SECTION_RE = re.compile(
+    rf"^(?:Out of scope\b|제외)[^\n:]*:.*?(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
 _NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
@@ -388,8 +388,8 @@ class _RefinedAnswer:
     """A refined answer, read once: what it binds and how copies of it look."""
 
     binding: tuple[str, ...]
-    payloads: frozenset[str]
-    decisions: frozenset[str]
+    recorded: str  # comparison key of the whole answer
+    decided: str  # the same without the facts the host read itself
     has_sections: bool
 
     @classmethod
@@ -401,23 +401,20 @@ class _RefinedAnswer:
             for section in _CONSTRAINT_SECTION_RE.findall(decided)
             for item in _LIST_ITEM_RE.split(section)
         )
-        # The text of a closing answer ends the interview; only its list sets limits.
-        closing = _CLOSURE_TAG in answer[: len(answer) - len(untagged)]
-        decision = "" if closing else _CONSTRAINT_SECTION_RE.sub("", decided).strip()
+        if _CLOSURE_TAG in answer[: len(answer) - len(untagged)]:
+            # The text of a closing answer ends the interview; only its lists set limits.
+            stated = tuple(text.strip() for text in _EXCLUSION_SECTION_RE.findall(decided))
+        else:
+            stated = (_CONSTRAINT_SECTION_RE.sub("", decided).strip(),)
         return cls(
             binding=tuple(
                 part
-                for part in (decision, *listed)
+                for part in (*stated, *listed)
                 if part and part.casefold() not in _NO_CONSTRAINT
             ),
-            payloads=frozenset(_anchor_text_key(text) for text in (untagged, decided)),
-            decisions=frozenset(
-                _anchor_text_key(text)
-                for labeled, body in _DECISION_SECTION_RE.findall(decided)
-                for text in (labeled, body, *_LIST_ITEM_RE.split(body))
-                if text.strip()
-            ),
-            has_sections="\n" in untagged or bool(_HEADING_RE.search(untagged)),
+            recorded=_anchor_text_key(untagged),
+            decided=_anchor_text_key(decided),
+            has_sections=bool(_HEADING_RE.search(decided)),
         )
 
     def is_copied_by_criterion(self, entry: object) -> bool:
@@ -428,17 +425,21 @@ class _RefinedAnswer:
         """
         text = _requirement_entry_text(entry)
         untagged = _ANSWER_TAGS_RE.sub("", text)
-        if _anchor_text_key(untagged) not in self.payloads:
-            return False
+        key = _anchor_text_key(untagged)
+        if key != self.decided:
+            return key == self.recorded
         checkable = getattr(entry, "verify_command", None) or getattr(
             entry, "expected_artifacts", None
         )
         return self.has_sections or untagged != text or not checkable
 
-    def is_copied_by_constraint(self, entry: object) -> bool:
-        """Whether a constraint is this payload or the decision recorded in it."""
+    def is_excerpted_by_constraint(self, entry: object) -> bool:
+        """Whether a constraint repeats this answer, or any part of it, word for word."""
         key = _anchor_text_key(_ANSWER_TAGS_RE.sub("", _requirement_entry_text(entry)))
-        return key in self.payloads or key in self.decisions
+        if key == self.recorded:
+            return True
+        key = key.strip(" -*•.。")  # A list mark or a final period is not a new wording.
+        return not key or bool(re.search(rf"(?<!\w){re.escape(key)}(?!\w)", self.decided))
 
 
 def _requirement_entries(raw: object) -> list[object]:
@@ -484,7 +485,7 @@ def keep_refined_answers(
         entry
         for entry in _requirement_entries(requirements.get("constraints"))
         if _anchor_text_key(_requirement_entry_text(entry)) not in recorded_keys
-        and not any(answer.is_copied_by_constraint(entry) for answer in answers)
+        and not any(answer.is_excerpted_by_constraint(entry) for answer in answers)
     ]
     if not approved_constraints:
         constraints += recorded

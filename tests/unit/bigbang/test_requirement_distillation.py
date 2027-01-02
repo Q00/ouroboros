@@ -664,10 +664,16 @@ def test_every_combination_of_sections_keeps_the_recorded_wording_once() -> None
 
 
 @pytest.mark.parametrize(
-    "text", ["Use files. No external database.", "The output includes U.S. dollars."]
+    "text",
+    [
+        "Use files. No external database.",
+        "The output includes U.S. dollars.",
+        "The output includes\nU.S. dollars.",
+    ],
 )
-def test_plain_answer_text_is_a_criterion_only_with_a_way_to_check_it(text: str) -> None:
-    distillation = _refined_state(f"[from-user][refined] {text}")
+@pytest.mark.parametrize("fact", ["", "\n\nCodebase context (main session verified):\n- app.py"])
+def test_plain_answer_text_is_a_criterion_only_with_a_way_to_check_it(text: str, fact: str) -> None:
+    distillation = _refined_state(f"[from-user][refined] {text}{fact}")
     checked = AcceptanceCriterionSpec(description=text, verify_command="python check.py")
     kept = keep_refined_answers({"acceptance_criteria": [checked]}, distillation)
     assert kept == {"acceptance_criteria": [checked], "constraints": [text]}
@@ -675,6 +681,55 @@ def test_plain_answer_text_is_a_criterion_only_with_a_way_to_check_it(text: str)
     unchecked = AcceptanceCriterionSpec(description=text)
     kept = keep_refined_answers({"acceptance_criteria": ["A", unchecked]}, distillation)
     assert kept == {"acceptance_criteria": ["A"], "constraints": [text]}
+
+
+@pytest.mark.parametrize("closing", ["", "[closure]"])
+def test_no_excerpt_of_a_recorded_answer_stays_among_the_extracted_constraints(
+    closing: str,
+) -> None:
+    lines = [
+        "Decision: Use files.",
+        "Reasoning:",
+        "- The server runs it.",
+        "Constraints (user-stated):",
+        "- Linux only.",
+        "- 한국어만 쓴다.",
+        "Out of scope (user-stated):",
+        "- Chat",
+    ]
+    distillation = _refined_state(f"[from-user][refined]{closing}\n" + "\n".join(lines))
+    baseline = keep_refined_answers(
+        {"acceptance_criteria": ["A"], "constraints": ["Use Python."]}, distillation
+    )
+    for start, end in itertools.combinations(range(len(lines) + 1), 2):
+        excerpt = "\n".join(lines[start:end])
+        for copy in (
+            excerpt,
+            excerpt.upper(),
+            " ".join(excerpt.split()),
+            excerpt.strip("- .") + ".",
+        ):
+            requirements = {"acceptance_criteria": ["A"], "constraints": ["Use Python.", copy]}
+            assert keep_refined_answers(requirements, distillation) == baseline
+            approved = keep_refined_answers(requirements, distillation, ["macOS only."])
+            assert approved["constraints"] == ["Use Python."]
+
+
+def test_closing_limits_are_bound_without_the_closing_text() -> None:
+    distillation = _refined_state(
+        "[from-user][refined][closure] End the interview.\n\n"
+        "Constraints (user-stated):\n- Use files.\n\nOut of scope (user-stated):\n- Chat"
+    )
+    extracted = ["End the interview.", "Use filesystem events.", "Chat history is kept."]
+    kept = keep_refined_answers(
+        {"acceptance_criteria": ["A"], "constraints": extracted}, distillation
+    )
+    assert kept["constraints"] == [
+        "Use filesystem events.",
+        "Chat history is kept.",
+        "Out of scope (user-stated):\n- Chat",
+        "Use files.",
+    ]
 
 
 @pytest.mark.parametrize("copy", ["Linux only.", "linux ONLY.", "Decision: Linux only."])
