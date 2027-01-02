@@ -311,7 +311,8 @@ async def test_an_executed_failure_rejects(tmp_path: Path) -> None:
 
 
 async def test_no_executed_check_is_not_evaluated(tmp_path: Path) -> None:
-    rows, _ = await _evaluate(tmp_path, approve=True, command=None)
+    with patch("ouroboros.evaluation.pipeline.author_check", AsyncMock(return_value=None)):
+        rows, _ = await _evaluate(tmp_path, approve=True, command=None)
     assert [row.ac_verdict_state for row in rows.values()] == ["not_evaluated"] * 2
     assert not any(row.authoritative_pass for row in rows.values())
 

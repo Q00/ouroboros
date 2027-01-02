@@ -65,7 +65,7 @@ def format_stage1_result(
         f"Coverage: {result.coverage_score:.1%}" if result.coverage_score else "Coverage: N/A",
     ]
     for check in result.checks:
-        status = "PASS" if check.passed else "FAIL"
+        status = "FAIL" if not check.passed else "PASS" if check.executed else "SKIP"
         lines.append(f"  [{status}] {check.check_type}: {check.message}")
         if not check.passed:
             details = check.details

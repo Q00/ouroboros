@@ -25,6 +25,7 @@ from ouroboros.evaluation.models import (
     FileArtifact,
     MechanicalResult,
     SemanticResult,
+    render_other_criteria,
 )
 from ouroboros.events.base import BaseEvent
 from ouroboros.events.evaluation import (
@@ -237,7 +238,7 @@ def build_evaluation_prompt(
 
 ## Acceptance Criterion
 {context.current_ac}
-{render_success_contract(context)}
+{render_success_contract(context)}{render_other_criteria(context)}
 {render_executed_evidence(stage1_result)}
 
 ## Original Goal

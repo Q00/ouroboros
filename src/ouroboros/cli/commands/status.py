@@ -42,6 +42,7 @@ from ouroboros.core.errors import ConfigError
 from ouroboros.events.base import BaseEvent
 from ouroboros.mcp.tools.project_status_handler import ProjectStatusHandler
 from ouroboros.mcp.tools.projection_handlers import ProjectionQueryHandler
+from ouroboros.orchestrator.recovery_guidance import recovery_guidance
 from ouroboros.persistence.event_store import EventStore, sqlite_database_url
 from ouroboros.zcode_cli_launcher import resolve_zcode_command_prefix
 
@@ -597,17 +598,21 @@ def execution(
         )
         raise typer.Exit(_STATUS_RUN_EXIT_UNKNOWN_RUN)
 
-    print_table(
-        create_key_value_table(
-            {
-                "Execution ID": execution_id,
-                "Status": _root_execution_status(latest_lifecycle) or "unknown",
-                "Latest event": latest_lifecycle.type,
-                "Updated": latest_lifecycle.timestamp.isoformat(),
-            },
-            "Execution Details",
+    status = _root_execution_status(latest_lifecycle) or "unknown"
+    details = {
+        "Execution ID": execution_id,
+        "Status": status,
+        "Latest event": latest_lifecycle.type,
+        "Updated": latest_lifecycle.timestamp.isoformat(),
+    }
+    session_id = latest_lifecycle.data.get("session_id")
+    if status == "failed" and isinstance(session_id, str):
+        guidance = recovery_guidance(
+            persisted, session_id=session_id.strip(), execution_id=execution_id
         )
-    )
+        if guidance:
+            details["Recovery"] = guidance
+    print_table(create_key_value_table(details, "Execution Details"))
     if events:
         table = create_table("Execution Events")
         table.add_column("Timestamp", no_wrap=True)

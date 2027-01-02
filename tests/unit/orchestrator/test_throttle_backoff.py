@@ -145,6 +145,55 @@ def test_throttle_retry_delay_schedule() -> None:
     assert retry_hints.throttle_retry_delay(_throttled_result(retry_after=1000), 1) == 600
 
 
+def test_codex_model_capacity_without_http_status_backs_off() -> None:
+    from ouroboros.orchestrator.codex_cli_runtime import CodexCliRuntime
+
+    runtime = CodexCliRuntime(cli_path="codex", cwd="/tmp/project")
+    error = "Selected model is at capacity. Please try a different model."
+    messages = runtime._convert_event({"type": "turn.failed", "error": {"message": error}}, None)
+    assert "http_status" not in messages[-1].data
+    result = ACExecutionResult(
+        ac_index=0, ac_content="ac", success=False, error=error, messages=tuple(messages)
+    )
+    assert retry_hints.throttle_retry_delay(result, 1) == 60
+
+
+@pytest.mark.parametrize(
+    ("content", "data", "delay"),
+    [
+        ("Selected model is at capacity.", {"error": "Tests failed"}, 0),
+        ("Tests failed", {"error": "Selected model is at capacity."}, 60),
+        ("Tests failed", {"error": {"message": "Selected model is at capacity."}}, 60),
+        ("Selected model is at capacity.", {}, 60),
+    ],
+)
+def test_capacity_is_read_from_the_error_not_the_workers_text(
+    content: str, data: dict[str, object], delay: int
+) -> None:
+    message = AgentMessage(type="result", content=content, data={"subtype": "error", **data})
+    result = ACExecutionResult(
+        ac_index=0, ac_content="ac", success=False, error=content, messages=(message,)
+    )
+    assert retry_hints.throttle_retry_delay(result, 1) == delay
+
+
+@pytest.mark.parametrize(
+    ("kind", "subtype", "content"),
+    [
+        ("assistant", "error", "Selected model is at capacity."),
+        ("result", "success", "Selected model is at capacity."),
+        ("result", "error", "Database is at capacity."),
+        ("result", "error", "Assertion failed: expected 'Selected model is at capacity.'"),
+    ],
+)
+def test_capacity_requires_a_failed_final_model_response(
+    kind: str, subtype: str, content: str
+) -> None:
+    message = AgentMessage(type=kind, content=content, data={"subtype": subtype})
+    pressure = classify_backend_pressure([message], provider_completed=True)
+    assert pressure.kind is not BackendPressureKind.CONCURRENCY_REJECTION
+
+
 @pytest.mark.asyncio
 async def test_ac_retry_waits_before_redispatching_a_throttled_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

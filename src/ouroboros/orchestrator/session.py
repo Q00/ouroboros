@@ -45,6 +45,7 @@ from ouroboros.core.types import Result
 from ouroboros.core.worktree import TaskWorkspace
 from ouroboros.events.base import BaseEvent, sanitize_event_data_for_persistence
 from ouroboros.observability.logging import get_logger
+from ouroboros.orchestrator.recovery_guidance import recovery_guidance
 
 if TYPE_CHECKING:
     from ouroboros.persistence.event_store import EventStore, SessionActivitySnapshot
@@ -332,6 +333,8 @@ class SessionTracker:
     progress: dict[str, Any] = field(default_factory=dict)
     messages_processed: int = 0
     last_message_time: datetime | None = None
+    # Derived from the same snapshot as status. Never serialize as resumable state.
+    recovery_guidance: str | None = field(default=None, compare=False)
 
     @classmethod
     def create(
@@ -394,7 +397,11 @@ class SessionTracker:
         Returns:
             New SessionTracker with updated status.
         """
-        return replace(self, status=status)
+        return replace(
+            self,
+            status=status,
+            recovery_guidance=self.recovery_guidance if status == SessionStatus.FAILED else None,
+        )
 
     @property
     def is_active(self) -> bool:
@@ -1554,6 +1561,14 @@ class SessionRepository:
                 and self._workflow_is_incomplete(last_progress)
             ):
                 tracker = tracker.with_status(SessionStatus.RUNNING)
+
+            if tracker.is_failed:
+                tracker = replace(
+                    tracker,
+                    recovery_guidance=recovery_guidance(
+                        all_events, session_id=session_id, execution_id=tracker.execution_id
+                    ),
+                )
 
             log.info(
                 "orchestrator.session.reconstructed",

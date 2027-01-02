@@ -100,7 +100,7 @@ Load `ouroboros_generate_seed` before choosing a path: if it is callable, use **
 
 3. If no Seed YAML results, stop and ask the user to resume generation or supply the artifact. Never fabricate a Seed.
 
-4. Run the Advisory QA Check below, then go to "After Seed Generation".
+4. Show the complete Seed YAML in a fenced `yaml` block, then go to "After Seed Generation".
 
 ### Path B: No MCP Server
 
@@ -115,11 +115,11 @@ Load `ouroboros_generate_seed` before choosing a path: if it is callable, use **
    - With a `session_id`, use current-thread Q&A and corrections only when they belong to that session; if incomplete, use `inspect_code` / `run_shell` to find persisted or exported artifacts for that ID (for example under `~/.ouroboros/data/`). Keep a persisted transcript as evidence, but let explicit same-thread corrections supersede it.
    - Without a `session_id`, use current-thread Q&A only when it forms one coherent interview.
    - Otherwise ask for the transcript or a requirement summary, or suggest `ooo interview`. Never seed from an absent or mismatched transcript.
-3. Generate the Seed YAML, run the Advisory QA Check, then go to "After Seed Generation".
+3. Generate the Seed YAML, show it in a fenced `yaml` block, then go to "After Seed Generation".
 
-### Advisory QA Check (single pass, non-blocking)
+### Advisory QA Check (only when the user asks)
 
-Run QA **exactly once** on the generated Seed. The verdict is advisory and never blocks: the Seed is presented as final regardless of score, and there is no QA-until-PASS loop.
+Do not run QA on your own: the user has just approved this Seed's goal and constraints. When the user asks for a review or a refinement, run it **once**. The verdict is advisory and never blocks: the Seed is presented as final regardless of score, and there is no QA-until-PASS loop.
 
 Generation (Path A tool or Path B role) runs **exactly once** and fixes the Seed's ontology. Any later revision is a direct YAML edit by you; never call `ouroboros_generate_seed` again (it takes no revision hints and would discard the ontology).
 

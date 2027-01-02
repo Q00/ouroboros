@@ -16,7 +16,12 @@ verdict and it does not tell the judge to approve.
 
 from __future__ import annotations
 
-from ouroboros.evaluation.models import CheckResult, CheckType, MechanicalResult
+from ouroboros.evaluation.models import (
+    CRITERION_CHECK_TYPES,
+    CheckResult,
+    CheckType,
+    MechanicalResult,
+)
 
 _TAIL_CHARS = 600
 
@@ -50,9 +55,11 @@ def render_executed_evidence(stage1: MechanicalResult | None) -> str:
     if stage1 is None:
         return ""
     executed = stage1.executed_checks
-    commands = [c for c in executed if c.check_type is not CheckType.CHECK_PACKAGE]
+    commands = [c for c in executed if c.check_type not in CRITERION_CHECK_TYPES]
     package = [c for c in executed if c.check_type is CheckType.CHECK_PACKAGE]
-    if not commands and not package:
+    seed = [c for c in executed if c.check_type is CheckType.SEED_COMMAND]
+    authored = [c for c in executed if c.check_type is CheckType.AUTHORED_CHECK]
+    if not commands and not package and not seed and not authored:
         return ""
     lines = [
         "\n## EXECUTED EVIDENCE (run by Ouroboros, not by you)",
@@ -70,4 +77,16 @@ def render_executed_evidence(stage1: MechanicalResult | None) -> str:
             "frozen checks built before the worker ran):"
         )
         lines.extend(_package_line(check) for check in package)
+    if seed:
+        lines.append(
+            "The declared verify_command of this criterion (scope: this criterion only; "
+            "written in the Seed before the worker ran):"
+        )
+        lines.extend(_command_line(check) for check in seed)
+    if authored:
+        lines.append(
+            "A check written for this criterion during evaluation (scope: this criterion "
+            "only; it passed on a copy of the project and fails in an empty directory):"
+        )
+        lines.extend(f"- {check.message}\n{_command_line(check)}" for check in authored)
     return "\n".join(lines)

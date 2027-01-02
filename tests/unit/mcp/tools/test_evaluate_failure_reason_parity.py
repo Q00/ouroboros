@@ -8,6 +8,7 @@ import pytest
 
 from ouroboros.core.errors import ConfigError, ProviderError, ValidationError
 from ouroboros.core.types import Result
+from ouroboros.evaluation.mechanical import MechanicalConfig
 from ouroboros.mcp.errors import JobWorkError, MCPAuthError, MCPTimeoutError
 from ouroboros.mcp.tools.evaluation_handlers import EvaluateHandler
 from ouroboros.mcp.tools.evaluation_job import run_evaluation_job
@@ -26,7 +27,10 @@ def evaluation_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
     monkeypatch.setattr(f"{prefix}.create_llm_adapter", lambda **_k: object())
     monkeypatch.setattr("ouroboros.evaluation.EvaluationPipeline", lambda *_a: pipeline)
     monkeypatch.setattr("ouroboros.evaluation.has_mechanical_toml", lambda *_a: True)
-    monkeypatch.setattr("ouroboros.evaluation.build_mechanical_config", lambda *_a: None)
+    monkeypatch.setattr(
+        "ouroboros.evaluation.build_mechanical_config",
+        lambda *_a: MechanicalConfig(lint_command=("true",)),
+    )
     monkeypatch.setattr(
         "ouroboros.evaluation.artifact_collector.eval_artifact_path",
         lambda *_a: tmp_path / "artifact.txt",

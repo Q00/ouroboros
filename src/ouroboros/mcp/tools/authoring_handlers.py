@@ -76,8 +76,14 @@ from ouroboros.mcp.tools.first_question_parameters import (
     normalize_first_selections,
 )
 from ouroboros.mcp.tools.interview_advisory import (
+    ADVISED_QUESTION_MISSING,
     _attach_question_assist_requests,
+    _maybe_record_lateral_review_advisory,
     _milestone_for_score,
+    adopt_displayed_question,
+    plugin_question_advisory_meta,
+    plugin_question_to_advise,
+    question_advisory_wanted,
 )
 from ouroboros.mcp.tools.interview_calibration import (
     _ask_next_question,
@@ -421,48 +427,6 @@ def _completion_gate_reason(
         return f"completion floors are unmet ({'; '.join(floor_failures)})"
 
     return "requirements are not stable enough to close yet"
-
-
-_MILESTONE_RANKS = {
-    "initial": 0,
-    "progress": 1,
-    "refined": 2,
-    "ready": 3,
-}
-
-
-def _maybe_record_lateral_review_advisory(
-    state: InterviewState,
-    *,
-    previous_milestone: str | None,
-    score: AmbiguityScore | None,
-) -> dict[str, Any] | None:
-    """Return advisory meta for a first-time forward milestone transition.
-
-    This helper is intentionally deterministic and side-effect free: it only
-    computes whether the next response should carry an advisory. The caller
-    persists the advised milestone after it knows a question-bearing response
-    will actually be returned, so auto-complete and question-generation failure
-    paths do not consume the advisory without surfacing it.
-    """
-    current_milestone = _milestone_for_score(score)
-    if previous_milestone is None or current_milestone is None:
-        return None
-
-    previous_rank = _MILESTONE_RANKS.get(previous_milestone)
-    current_rank = _MILESTONE_RANKS.get(current_milestone)
-    if previous_rank is None or current_rank is None or current_rank <= previous_rank:
-        return None
-
-    if current_milestone in state.lateral_review_advised_milestones:
-        return None
-
-    return {
-        "lateral_review_recommended": True,
-        "lateral_review_milestone": current_milestone,
-        "lateral_review_from_milestone": previous_milestone,
-        "lateral_review_reason": "first_forward_milestone_transition",
-    }
 
 
 _INTERVIEW_LATERAL_PERSONAS = ("researcher", "contrarian", "simplifier")
@@ -1277,7 +1241,9 @@ class GenerateSeedHandler:
             # Generate seed; force bypasses the ambiguity threshold gate inside
             # SeedGenerator.generate while still stamping the real score into
             # SeedMetadata for provenance.
-            seed_result = await generator.generate(state, ambiguity_score, force=force)
+            seed_result = await generator.generate(
+                state, ambiguity_score, force=force, approved_constraints=approved.value
+            )
 
             if seed_result.is_err:
                 error = seed_result.error
@@ -2216,8 +2182,15 @@ class InterviewHandler:
                 plugin_state_changed = True
             transcript = _format_interview_transcript(state)
 
+        advisory = question_advisory_wanted(arguments.get("question_advisory"))
+        advised = plugin_question_to_advise(arguments, plugin_state)
+        if advised is None and action == "resume" and arguments.get("question_advisory") is True:
+            return Result.err(
+                MCPToolError(ADVISED_QUESTION_MISSING, tool_name="ouroboros_interview")
+            )
         if plugin_state is not None:
-            adapter_question = plugin_state.next_adapter_question()
+            # Advice on the current question must not use up the next one.
+            adapter_question = plugin_state.next_adapter_question() if advised is None else None
             if adapter_question is not None or plugin_state_changed:
                 save_result = await _plugin_save_state(state_dir, plugin_state)
                 if save_result.is_err:
@@ -2226,6 +2199,8 @@ class InterviewHandler:
                     )
 
         payload = build_interview_subagent(
+            question_advisory=advisory,
+            question_to_advise=advised,
             session_id=real_session_id or "new",
             action=action,
             initial_context=initial_context,
@@ -2249,8 +2224,7 @@ class InterviewHandler:
                 "action": action,
                 "status": DELEGATED_TO_SUBAGENT,
                 "dispatch_mode": "plugin",
-                "question_advisory_strategy": "plugin_child_question_first_advisory",
-                "question_advisory_recommended": True,
+                **plugin_question_advisory_meta(advisory),
                 **_interview_reasoning_meta(
                     state=plugin_state,
                     session_id=real_session_id,
@@ -3277,8 +3251,11 @@ class InterviewHandler:
                         MCPToolError("Invalid batch session", tool_name="ouroboros_interview")
                     )
                 return Result.ok(batch_view(state, arguments.get("batch_page_size")))
-            if state.merge_turn_context(_normalized_turn_context(arguments)):
-                merge_save_result = await engine.save_state(state)
+            merged = state.merge_turn_context(_normalized_turn_context(arguments))
+            stored = state
+            state, adopted = adopt_displayed_question(arguments, state)
+            if adopted or merged:
+                merge_save_result = await engine.save_state(stored)
                 if merge_save_result.is_err:
                     return Result.err(
                         MCPToolError(
@@ -3344,6 +3321,7 @@ class InterviewHandler:
                             question=pending_question,
                             phase="resume_pending",
                             score=_load_state_ambiguity_score(state),
+                            requested=arguments.get("question_advisory") is True,
                             dispatch_mode=resolve_request_subagent_dispatch(
                                 self.agent_runtime_backend, self.opencode_mode
                             ),

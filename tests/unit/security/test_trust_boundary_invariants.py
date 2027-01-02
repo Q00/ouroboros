@@ -701,7 +701,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/evaluation/mechanical.py",
         "run_command",
         "asyncio.create_subprocess_exec",
-        212,
+        225,
         12,
     ): "os.environ.copy() minus _OUROBOROS_NESTED; runs .ouroboros/mechanical.toml commands; the repo already controls the command text, so env from the same repo adds no capability. Not routed through sanitized_verify_environment.",
     (
@@ -1306,6 +1306,7 @@ LOADER_KEY_CATALOG_DENIED: tuple[str, ...] = (
     "OUROBOROS_POSTHOG_HOST",
     "OUROBOROS_QA_MODEL",
     "OUROBOROS_REFLECT_MODEL",
+    "OUROBOROS_QUESTION_ADVISORY",
     "OUROBOROS_RUNTIME",
     "OUROBOROS_RUNTIME_PROFILE",
     "OUROBOROS_SEMANTIC_MODEL",

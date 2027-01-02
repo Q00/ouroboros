@@ -460,6 +460,10 @@ class SessionStatusHandler:
                 f"Start Time: {tracker.start_time.isoformat()}\n"
             )
 
+            guidance = tracker.recovery_guidance if tracker.is_failed else None
+            if guidance:
+                status_text += f"Recovery: {guidance}\n"
+
             if tracker.last_message_time:
                 status_text += f"Last Message: {tracker.last_message_time.isoformat()}\n"
 
@@ -482,6 +486,7 @@ class SessionStatusHandler:
                         "is_failed": tracker.is_failed,
                         "messages_processed": tracker.messages_processed,
                         "progress": progress,
+                        **({"recovery_guidance": guidance} if guidance else {}),
                     },
                 )
             )

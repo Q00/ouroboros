@@ -230,12 +230,19 @@ class ClarificationConfig(BaseModel, frozen=True):
         max_interview_rounds: Maximum number of clarification rounds
         model_tier: Tier to use for clarification
         default_model: Default LLM model for interview and seed generation
+        question_advisory: When an interview question carries the advisory
+            subagent panel. ``on_demand`` (the default) returns the question
+            at once and attaches the panel only to a call that asks for it with
+            ``question_advisory: true``; ``every_question`` attaches it to every
+            eligible question and restores the lateral review the first time the
+            interview reaches each milestone.
     """
 
     ambiguity_threshold: float = Field(default=0.2, ge=0.0, le=1.0)
     max_interview_rounds: int = Field(default=10, ge=1)
     model_tier: Literal["frugal", "standard", "frontier"] = "standard"
     default_model: str = "auto"
+    question_advisory: Literal["on_demand", "every_question"] = "on_demand"
 
 
 class ExecutionConfig(BaseModel, frozen=True):

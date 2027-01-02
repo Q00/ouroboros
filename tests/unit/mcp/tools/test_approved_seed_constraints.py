@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from ouroboros.bigbang.interview import InterviewState, InterviewStatus
+from ouroboros.bigbang.requirement_distillation import approved_constraints_note
 from ouroboros.bigbang.session_seed import build_session_context_seed
 from ouroboros.core.types import Result
 from ouroboros.interview_adapters import ReferenceCue, ReferenceOrigin
@@ -177,3 +178,15 @@ async def test_adding_approved_constraints_keeps_existing_entries_verbatim() -> 
     assert result.is_ok
     document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
     assert document["constraints"] == ["Use Python.", "Use Python.", APPROVED]
+
+
+async def test_the_extraction_is_told_which_constraints_are_already_approved() -> None:
+    handler = make_handler()
+    await handler.handle(
+        {"session_id": "interview-demo", "client_gates": GATES, "approved_constraints": [APPROVED]}
+    )
+
+    call = handler.seed_generator.generate.await_args
+    assert call.kwargs["approved_constraints"] == (APPROVED,)
+    assert approved_constraints_note(()) == ""
+    assert APPROVED in approved_constraints_note((APPROVED,))

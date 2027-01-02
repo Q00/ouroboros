@@ -81,6 +81,19 @@ class MechanicalConfig:
     timeout_seconds: int = 300
     working_dir: Path | None = None
 
+    @property
+    def has_commands(self) -> bool:
+        """Whether Stage 1 has any project command to run."""
+        return any(
+            (
+                self.lint_command,
+                self.build_command,
+                self.test_command,
+                self.static_command,
+                self.coverage_command,
+            )
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class CommandResult:

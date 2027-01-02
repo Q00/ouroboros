@@ -81,6 +81,62 @@ async def test_default_adapter_preserves_cleanup_cancellation_cause(connection_s
 
 
 class TestLifecycle:
+    async def test_missing_stdio_command_fails_once_without_caching_failure(self) -> None:
+        config = MCPServerConfig(
+            name="local", transport=TransportType.STDIO, command="/private/venv/bin/python"
+        )
+        missing = FileNotFoundError(2, "No such file or directory", config.command)
+        client = _entered_client(enter_error=missing)
+        adapter = MCPClientAdapter()
+        with (
+            patch(
+                "ouroboros.mcp.client.adapter.build_sdk_client",
+                return_value=SDKClientResources(client),
+            ) as factory,
+            patch("ouroboros.core.retry.asyncio.sleep") as sleep,
+        ):
+            result = await adapter.connect(config)
+            factory.assert_called_once_with(config)
+            sleep.assert_not_awaited()
+            client.__aexit__.assert_awaited_once_with(None, None, None)
+            assert not adapter.is_connected
+            assert result.is_err
+            assert not result.error.is_retriable
+            assert result.error.__cause__ is missing
+            assert result.error.server_name == "local"
+            assert "command" in str(result.error)
+            assert "/private/" not in str(result.error)
+            factory.return_value = SDKClientResources(_entered_client())
+            assert (await adapter.connect(config)).is_ok
+
+    @pytest.mark.parametrize(
+        ("transport", "entered", "error"),
+        [
+            (TransportType.STDIO, False, OSError("temporarily unavailable")),
+            (TransportType.STDIO, False, FileNotFoundError("unspecified file")),
+            (TransportType.STDIO, False, FileNotFoundError(2, "missing", "other-file")),
+            (TransportType.STDIO, True, FileNotFoundError("during discovery")),
+            (TransportType.HTTP, False, FileNotFoundError("HTTP setup")),
+        ],
+    )
+    async def test_other_connection_errors_still_retry(
+        self, transport: TransportType, entered: bool, error: OSError
+    ) -> None:
+        first = SDKClientResources(_entered_client(enter_error=error))
+        first.transport_lifecycle.entered = entered
+        adapter = MCPClientAdapter()
+        with (
+            patch(
+                "ouroboros.mcp.client.adapter.build_sdk_client",
+                side_effect=[first, SDKClientResources(_entered_client())],
+            ) as factory,
+            patch("ouroboros.core.retry.asyncio.sleep") as sleep,
+        ):
+            result = await adapter.connect(_config(transport))
+        assert result.is_ok
+        assert factory.call_count == 2
+        sleep.assert_awaited_once()
+
     @pytest.mark.parametrize(
         ("owns_http_client", "exit_fails", "http_close_fails"),
         [

@@ -246,7 +246,7 @@ class TestInterviewHandlerSubagentDispatch:
 
         return InterviewHandler(agent_runtime_backend="opencode", opencode_mode="plugin")
 
-    async def test_start_returns_subagent(self, handler) -> None:
+    async def test_start_returns_subagent(self, handler, advisory_on_every_question) -> None:
         result = await handler.handle(
             {
                 "initial_context": "Build a web app",
@@ -262,6 +262,22 @@ class TestInterviewHandlerSubagentDispatch:
             result.value.meta["question_advisory_strategy"]
             == "plugin_child_question_first_advisory"
         )
+
+    async def test_only_the_requested_resume_carries_the_advisory(self, handler) -> None:
+        plain = {"session_id": "sess-123"}
+        for arguments, wanted in (
+            ({"initial_context": "Build a web app"}, False),
+            (plain, False),
+            ({**plain, "question_advisory": True}, True),
+            (plain, False),
+        ):
+            meta = (await handler.handle(arguments)).value.meta
+            payload = meta["_subagent"]
+            assert ("Question-first Advisory" in payload["prompt"]) is wanted
+            assert ("question_advisory_strategy" in payload["context"]) is wanted
+            assert meta.get("question_advisory_recommended", False) is wanted
+            assert ("question_advisory_strategy" in meta) is wanted
+            assert ("question_advisory_delivery_mode" in meta) is not wanted
 
     async def test_answer_returns_subagent(self, handler) -> None:
         result = await handler.handle(
