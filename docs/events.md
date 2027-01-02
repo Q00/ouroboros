@@ -413,6 +413,39 @@ size-bounded, and both reject replay-unsafe names (``stdout``, ``stderr``,
 ``prompt``, ``api_key``, ``token`` and similar secret/raw-output names) so
 durable lifecycle history can be replayed without leaking raw payload material.
 
+## I/O journal preview settings
+
+Set `OUROBOROS_IO_JOURNAL_PREVIEWS` in the environment of the process that
+records tool and LLM calls. Previews help explain a run while limiting how much
+input and output the journal stores.
+
+| Value | Preview recorded |
+|-------|------------------|
+| `on` (default when unset) | Retains a size-limited excerpt. It may contain sensitive text. |
+| `off` | Omits the preview field. |
+| `redacted` | Normally replaces text with a length marker such as `<redacted len=42>`. See the exception below. |
+
+The `redacted` mode preserves text that starts with `<redacted len=` and
+ends with `>`. The entire value can remain visible, even if it contains
+more than a length marker. Before sharing a journal, check `args_preview`,
+`result_preview`, `prompt_preview` and `completion_preview`.
+
+An unrecognized value falls back to `off`. Hashes and call metadata remain
+available in all three modes.
+
+The environment variable supplies the default. A caller that passes an
+explicit `privacy` mode to `shape_preview` overrides that default, even
+when the environment variable is `off`.
+
+To disable previews by default, set the variable before starting a new run.
+
+```bash
+export OUROBOROS_IO_JOURNAL_PREVIEWS=off
+```
+
+The setting applies to previews in newly recorded events. Review existing
+records and other event fields separately before sharing them.
+
 ## Adding new event types
 
 When introducing a new event type:
