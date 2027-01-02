@@ -563,42 +563,57 @@ def _refined_state(answer: str):
     return build_requirement_distillation(state)
 
 
-@pytest.mark.parametrize("closing", ["", "[closure]"])
+@pytest.mark.parametrize("approved", [(), ("Use macOS.",)])
+@pytest.mark.parametrize("fact", ["", "app.py must be replaced."])
 @pytest.mark.parametrize(
-    ("decision", "fact", "anchored"),
+    "decision",
     [
-        ("Reminders must fire once.", "app.py stores id and text.", True),
-        ("책 투표는 첫 버전에 필수", "빈 프로젝트", True),
-        ("Export only as CSV, required.", "", True),
-        ("마감 하루 전에 알린다.", "마감 필드를 새로 추가해야 한다.", False),
-        ("Use Stripe.", "src/pay.py must be replaced.", False),
+        "Reminders must fire once.",
+        "The app has to run offline.",
+        "책 투표는 첫 버전에 필수",
+        "마감 하루 전에 알린다.",
+        "Use Stripe.",
     ],
 )
-def test_a_refined_answer_never_becomes_an_acceptance_criterion(
-    closing: str, decision: str, fact: str, anchored: bool
+def test_a_refined_answer_is_a_constraint_and_never_a_criterion(
+    decision: str, fact: str, approved: tuple[str, ...]
 ) -> None:
     decided = f"Decision: {decision}\n\nOut of scope (user-stated):\n- Chat"
-    answer = f"[from-user][refined]{closing}\n{decided}"
+    answer = f"[from-user][refined]\n{decided}"
     if fact:
         answer += f"\n\nCodebase context (main session verified):\n- {fact}"
     distillation = _refined_state(answer)
     applied = apply_requirement_distillation(_requirements(), distillation)
+    constraints = ["B"] if approved else ["B", decided]
 
     requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
-    kept = keep_refined_answers(requirements, distillation)
-    assert kept["acceptance_criteria"] == ["A"]
-    assert kept["constraints"] == (["B", decided] if anchored else ["B"])
+    kept = keep_refined_answers(requirements, distillation, approved)
+    assert kept == {"acceptance_criteria": ["A"], "constraints": constraints}
     assert anchor_promoted_requirements(kept, applied.promotion) == (kept, 0)
 
-    # A copy that the extraction itself made is taken out of both sections.
-    for copy in (answer, answer.upper(), answer.split("\n", 1)[1], decided):
+    # Copies that the extraction itself made, with any part of the wrapping gone.
+    untagged = answer.split("\n", 1)[1]
+    for copy in (answer, answer.upper(), untagged, decided, f"[from-user][refined]\n{decided}"):
         leaked = {
             "acceptance_criteria": ["A", AcceptanceCriterionSpec(description=copy)],
             "constraints": ["B", copy],
         }
-        kept = keep_refined_answers(leaked, distillation)
-        assert kept["acceptance_criteria"] == ["A"]
-        assert kept["constraints"] == ["B", decided]
+        assert keep_refined_answers(leaked, distillation, approved) == kept
+        with pytest.raises(ValueError, match="observable outcomes"):
+            keep_refined_answers({"acceptance_criteria": [copy]}, distillation, approved)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("지금 추가 인터뷰를 종료한다.", []), ("Ship it. Exports must be CSV.", None)],
+)
+def test_a_closing_answer_binds_only_when_it_states_a_requirement(
+    text: str, expected: list[str] | None
+) -> None:
+    kept = keep_refined_answers(
+        {"acceptance_criteria": ["A"]}, _refined_state(f"[from-user][refined][closure] {text}")
+    )
+    assert kept["constraints"] == ([text] if expected is None else expected)
 
 
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])
@@ -607,22 +622,27 @@ def test_listed_user_constraints_survive_in_their_exact_wording(
     gap: str, extracted: list[str]
 ) -> None:
     distillation = _refined_state(
-        "[from-user][refined]\nDecision: Use files."
+        "[from-user][refined]"
         f"{gap}Codebase context (main session verified):\n- app.py is empty."
-        f"{gap}Constraints (user-stated):\n- No external database.\n- 한국어만 쓴다."
+        f"{gap}Constraints (user-stated):\n- No external database.\n- Must run on Linux.\n- 한국어만 쓴다."
         f"{gap}Nice to have (user-stated):\n- Dark mode"
     )
     requirements = {"acceptance_criteria": ["A"], "constraints": extracted}
     approved = keep_refined_answers(requirements, distillation, ["Keep everything in files."])
     assert approved == requirements
     kept = keep_refined_answers(requirements, distillation)
-    assert kept["constraints"] == ["No external database.", "한국어만 쓴다."]
+    assert sorted(kept["constraints"]) == sorted(
+        [
+            "Nice to have (user-stated):\n- Dark mode",
+            "No external database.",
+            "Must run on Linux.",
+            "한국어만 쓴다.",
+        ]
+    )
 
 
 def test_an_empty_constraint_section_adds_nothing() -> None:
-    distillation = _refined_state(
-        "[from-user][refined]\nDecision: Use files.\n\nConstraints (user-stated):\n- None"
-    )
+    distillation = _refined_state("[from-user][refined]\nConstraints (user-stated):\n- None")
     requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
     assert keep_refined_answers(requirements, distillation) == requirements
 
@@ -657,9 +677,3 @@ def test_design_proposals_follow_their_criterion_when_a_copy_is_removed() -> Non
         "Design option for AC 1 — a (trade-off: t)",
         "Design option for AC 2 — c (trade-off: t)",
     )
-
-
-def test_criteria_that_only_repeat_refined_answers_are_rejected_for_a_retry() -> None:
-    answer = "[from-user][refined]\nDecision: Reminders must fire once."
-    with pytest.raises(ValueError, match="observable outcomes"):
-        keep_refined_answers({"acceptance_criteria": [answer]}, _refined_state(answer))

@@ -2499,8 +2499,11 @@ class TestSeedGeneratorExtraction:
         assert [item.description for item in result.value.acceptance_criteria] == [
             "Tasks are listed"
         ]
-        wording = "no external database." if approved else "No external database."
-        assert result.value.constraints == (wording,)
+        assert result.value.constraints == (
+            ("no external database.",)
+            if approved
+            else ("Decision: Use files.", "No external database.")
+        )
         prompts = [call.args[0][-1].content for call in adapter.complete.await_args_list]
         assert len(prompts) == 2
         assert all(("Runs offline." in prompt) is bool(approved) for prompt in prompts)
