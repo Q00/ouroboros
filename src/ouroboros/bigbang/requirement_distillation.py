@@ -415,25 +415,18 @@ def add_refined_answers(
 
     A refined answer bundles a decision with its reasons and limits. No single
     check can pass or fail such a bundle, so it never becomes an acceptance
-    criterion. An entry that differs only in case or spacing is replaced.
+    criterion. Extracted entries stay as they are; only an exact repeat is skipped.
     """
-    recorded = tuple(
-        dict.fromkeys(
-            text
-            for item in distillation.evidence
-            if item.text.startswith(_REFINED_ANSWER_PREFIX)
-            for text in _refined_answer_constraints(item.text)
-        )
+    constraints = _requirement_entries(requirements.get("constraints"))
+    present = {_requirement_entry_text(entry) for entry in constraints}
+    recorded = dict.fromkeys(
+        text
+        for item in distillation.evidence
+        if item.text.startswith(_REFINED_ANSWER_PREFIX)
+        for text in _refined_answer_constraints(item.text)
+        if text not in present
     )
-    if not recorded:
-        return requirements
-    keys = {_anchor_text_key(text) for text in recorded}
-    kept = [
-        entry
-        for entry in _requirement_entries(requirements.get("constraints"))
-        if _anchor_text_key(_requirement_entry_text(entry)) not in keys
-    ]
-    return {**requirements, "constraints": [*kept, *recorded]}
+    return {**requirements, "constraints": [*constraints, *recorded]} if recorded else requirements
 
 
 def approved_constraints_note(approved: Sequence[str]) -> str:

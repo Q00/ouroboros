@@ -619,8 +619,9 @@ def test_an_empty_constraint_section_adds_nothing() -> None:
     assert add_refined_answers(requirements, distillation) == requirements
 
 
-def test_recorded_wording_replaces_a_copy_in_other_letter_case_but_not_another_answer() -> None:
+def test_extracted_constraints_stay_and_only_exact_repeats_are_skipped() -> None:
     limit = "[from-user][refined]\nConstraints (user-stated):\n- Preserve {}."
-    distillation = _refined_state(limit.format("/Foo"), limit.format("/foo"))
-    added = add_refined_answers({"constraints": ["preserve  /FOO.", "B"]}, distillation)
-    assert added["constraints"] == ["B", "Preserve /Foo.", "Preserve /foo."]
+    distillation = _refined_state(limit.format("/Foo"), limit.format("/bar"))
+    extracted = ["Preserve /foo.", "Preserve /bar."]
+    added = add_refined_answers({"constraints": extracted}, distillation)
+    assert added["constraints"] == [*extracted, "Preserve /Foo."]
