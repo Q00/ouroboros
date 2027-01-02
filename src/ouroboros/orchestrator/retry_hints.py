@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import sys
 from typing import TYPE_CHECKING, Any
 
 from ouroboros.core.seed import AcceptanceCriterionSpec
@@ -33,21 +34,24 @@ if TYPE_CHECKING:
 
 _MAX_HINT_CHARS = 4_000
 _MAX_TRACE_FACTS = 12
+_MAX_EARLIER_FAILURE_CHARS = 1_000
 log = get_logger(__name__)
 
 
-def _sanitize_fragment(text: str, spec: AcceptanceCriterionSpec | None) -> str:
+def _sanitize_fragment(
+    text: str, spec: AcceptanceCriterionSpec | None, max_chars: int = _MAX_HINT_CHARS
+) -> str:
     """Redact exact values and drop fragments carrying transformed variants."""
 
     if spec is None:
-        return redact_and_truncate_text(text, max_chars=_MAX_HINT_CHARS)
+        return redact_and_truncate_text(text, max_chars=max_chars)
     if contains_unsupported_terminal_control(text):
         return ""
     hidden_values = (spec.verify_command, spec.output_assertion)
     if contains_transformed_hidden_contract_value(text, hidden_values):
         return ""
     sanitized = redact_hidden_contract_values(text, hidden_values)
-    return redact_and_truncate_text(sanitized, max_chars=_MAX_HINT_CHARS)
+    return redact_and_truncate_text(sanitized, max_chars=max_chars)
 
 
 def _entry_fact(entry: Any) -> str | None:
@@ -137,6 +141,32 @@ def build_assertion_safe_retry_hint(
     return redact_and_truncate_text("\n\n".join(sections), max_chars=_MAX_HINT_CHARS)
 
 
+def _earlier_attempts(
+    earlier: list[str], result: ACExecutionResult, spec: AcceptanceCriterionSpec | None
+) -> str:
+    """Render the failures before the latest one, then add the latest to ``earlier``.
+
+    An entry is the end of the check output, redacted by the rules of the retry hint.
+    """
+
+    entries = "\n".join(f"- Attempt {number}: {text}" for number, text in enumerate(earlier, 1))
+    outcome = result.verify_gate_outcome
+    shown = ""
+    if outcome is not None and not outcome.passed and package_repair(result) is None:
+        # Redacted in full and cut last: a cut never leaves part of a hidden value, and
+        # the end of the output survives even where redaction made the text longer.
+        shown = _sanitize_fragment(outcome.output_tail, spec, max_chars=sys.maxsize)
+        shown = shown.strip().replace("\n", "\n  ")
+    earlier.append(shown[-_MAX_EARLIER_FAILURE_CHARS:] or "no check output")
+    if not entries:
+        return ""
+    return (
+        f"### Earlier attempts\n{entries}\n"
+        "Compare these with the latest failure below. Keep what already works, and do "
+        "not repeat a fix this log shows failing."
+    )
+
+
 def build_ac_retry_prompt(
     *,
     failure_class: str | None,
@@ -146,14 +176,21 @@ def build_ac_retry_prompt(
     is_final_attempt: bool,
     manifest: EvidenceManifest | None = None,
     spec: AcceptanceCriterionSpec | None = None,
+    earlier: list[str] | None = None,
 ) -> str:
-    """Build assertion-safe retry coaching for one re-dispatched AC."""
+    """Build assertion-safe retry coaching for one re-dispatched AC.
+
+    ``earlier`` holds what the previous attempts of this criterion failed on. The
+    caller keeps one list per criterion; each call adds the latest failure to it.
+    """
 
     # Keep the call signature, but let AtomicPromptBuilder supply the outcome.
     # The Seed's raw criterion can be hidden, or just one of a shared attempt's
     # criteria. Repeating it as the retry objective would change the assignment.
     del ac_content
     parts: list[str] = []
+    if earlier is not None and (log_section := _earlier_attempts(earlier, result, spec)):
+        parts.append(log_section)
     if failure_class:
         parts.append(f"### Prior failure classification\n{failure_class}")
     if repair := package_repair(result):
@@ -208,6 +245,32 @@ def failure_class_for_result(result: ACExecutionResult) -> str | None:
     if result.error == _STALL_SENTINEL:
         return FailureClass.STALL.value
     return None
+
+
+def is_same_failure(
+    previous: ACExecutionResult | BaseException | None, latest: ACExecutionResult | BaseException
+) -> bool:
+    """Return whether two attempts in a row failed the same way.
+
+    Every rejection by the verify gate has one class, so the class alone cannot
+    tell ten failing tests from one. What the gate observed has to match as well,
+    to the character: an output that differs only in a run time keeps the retries.
+    """
+
+    if not isinstance(previous, ACExecutionResult) or not isinstance(latest, ACExecutionResult):
+        return False
+    failure_class = failure_class_for_result(latest)
+    if failure_class is None or failure_class != failure_class_for_result(previous):
+        return False
+    before, after = previous.verify_gate_outcome, latest.verify_gate_outcome
+    if before is None or after is None:
+        return before is after
+    return (
+        before.reason == after.reason
+        and before.missing_artifacts == after.missing_artifacts
+        and before.workspace_mutated == after.workspace_mutated
+        and before.output_tail == after.output_tail
+    )
 
 
 def _has_terminal_hermes_configuration_error(result: ACExecutionResult) -> bool:
