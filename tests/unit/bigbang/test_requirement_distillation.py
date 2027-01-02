@@ -613,7 +613,9 @@ def test_a_refined_answer_is_a_constraint_and_never_a_criterion(
 def test_a_closing_answer_binds_only_the_constraints_it_lists(text: str) -> None:
     answer = f"[from-user][refined][closure]\n{text}"
     requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
-    assert keep_refined_answers(requirements, _refined_state(answer)) == requirements
+    for copy in (answer, text, text.removeprefix("Decision: ")):
+        extracted = {**requirements, "constraints": ["B", copy]}
+        assert keep_refined_answers(extracted, _refined_state(answer)) == requirements
 
     listing = _refined_state(f"{answer}\n\nConstraints (user-stated):\n- No external database.")
     kept = keep_refined_answers(requirements, listing)
@@ -661,12 +663,28 @@ def test_every_combination_of_sections_keeps_the_recorded_wording_once() -> None
                 assert approved == {"acceptance_criteria": ["A"], "constraints": []}
 
 
-def test_several_plain_sentences_are_not_a_criterion() -> None:
-    text = "Use files. No external database. Chat is out of scope."
-    with pytest.raises(ValueError, match="observable outcomes"):
-        keep_refined_answers(
-            {"acceptance_criteria": [text]}, _refined_state(f"[from-user][refined] {text}")
-        )
+@pytest.mark.parametrize(
+    "text", ["Use files. No external database.", "The output includes U.S. dollars."]
+)
+def test_plain_answer_text_is_a_criterion_only_with_a_way_to_check_it(text: str) -> None:
+    distillation = _refined_state(f"[from-user][refined] {text}")
+    checked = AcceptanceCriterionSpec(description=text, verify_command="python check.py")
+    kept = keep_refined_answers({"acceptance_criteria": [checked]}, distillation)
+    assert kept == {"acceptance_criteria": [checked], "constraints": [text]}
+
+    unchecked = AcceptanceCriterionSpec(description=text)
+    kept = keep_refined_answers({"acceptance_criteria": ["A", unchecked]}, distillation)
+    assert kept == {"acceptance_criteria": ["A"], "constraints": [text]}
+
+
+@pytest.mark.parametrize("copy", ["Linux only.", "linux ONLY.", "Decision: Linux only."])
+def test_an_extracted_decision_does_not_stay_next_to_the_approved_list(copy: str) -> None:
+    decided = "Decision: Linux only.\n\nReasoning:\n- The server runs it."
+    distillation = _refined_state(f"[from-user][refined]\n{decided}")
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B", copy]}
+    approved = keep_refined_answers(requirements, distillation, ["macOS only."])
+    assert approved["constraints"] == ["B"]
+    assert keep_refined_answers(requirements, distillation)["constraints"] == ["B", decided]
 
 
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])

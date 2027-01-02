@@ -72,8 +72,10 @@ _CODEBASE_SECTION_RE = re.compile(
 _CONSTRAINT_SECTION_RE = re.compile(
     rf"^(?:Constraints\b|제약)[^\n:]*:(.*?)(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
 )
+_DECISION_SECTION_RE = re.compile(
+    rf"^((?:Decision\b|결정)[^\n:]*:(.*?))(?={_ANY_HEADING}|\Z)", re.MULTILINE | re.DOTALL
+)
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
-_MORE_TEXT_RE = re.compile(r"\n|[.!?][ \t]+\S|[。！？][ \t]*\S")
 _NO_CONSTRAINT = frozenset({"none", "none.", "n/a", "없음", "없음."})
 
 
@@ -383,11 +385,12 @@ def _requirement_entry_text(entry: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _RefinedAnswer:
-    """A refined answer, read once: what it binds and how a copy of it looks."""
+    """A refined answer, read once: what it binds and how copies of it look."""
 
     binding: tuple[str, ...]
-    copies: frozenset[str]
-    is_plain_sentence: bool
+    payloads: frozenset[str]
+    decisions: frozenset[str]
+    has_sections: bool
 
     @classmethod
     def parse(cls, answer: str) -> _RefinedAnswer:
@@ -407,19 +410,35 @@ class _RefinedAnswer:
                 for part in (decision, *listed)
                 if part and part.casefold() not in _NO_CONSTRAINT
             ),
-            copies=frozenset(_anchor_text_key(text) for text in (untagged, decided)),
-            is_plain_sentence=not (_HEADING_RE.search(untagged) or _MORE_TEXT_RE.search(untagged)),
+            payloads=frozenset(_anchor_text_key(text) for text in (untagged, decided)),
+            decisions=frozenset(
+                _anchor_text_key(text)
+                for labeled, body in _DECISION_SECTION_RE.findall(decided)
+                for text in (labeled, body, *_LIST_ITEM_RE.split(body))
+                if text.strip()
+            ),
+            has_sections="\n" in untagged or bool(_HEADING_RE.search(untagged)),
         )
 
-    def is_copied_by(self, text: str) -> bool:
-        """Whether ``text`` is this payload, with or without its tags and host facts.
+    def is_copied_by_criterion(self, entry: object) -> bool:
+        """Whether a criterion is this payload, with or without its tags and host facts.
 
-        One plain sentence without tags may be a criterion the extraction chose.
+        Text without tags or sections may still be a good criterion. It counts as
+        one when the extraction also named a way to check it.
         """
+        text = _requirement_entry_text(entry)
         untagged = _ANSWER_TAGS_RE.sub("", text)
-        if _anchor_text_key(untagged) not in self.copies:
+        if _anchor_text_key(untagged) not in self.payloads:
             return False
-        return not self.is_plain_sentence or untagged != text
+        checkable = getattr(entry, "verify_command", None) or getattr(
+            entry, "expected_artifacts", None
+        )
+        return self.has_sections or untagged != text or not checkable
+
+    def is_copied_by_constraint(self, entry: object) -> bool:
+        """Whether a constraint is this payload or the decision recorded in it."""
+        key = _anchor_text_key(_ANSWER_TAGS_RE.sub("", _requirement_entry_text(entry)))
+        return key in self.payloads or key in self.decisions
 
 
 def _requirement_entries(raw: object) -> list[object]:
@@ -456,7 +475,7 @@ def keep_refined_answers(
     criteria = [
         entry
         for entry in original
-        if not any(answer.is_copied_by(_requirement_entry_text(entry)) for answer in answers)
+        if not any(answer.is_copied_by_criterion(entry) for answer in answers)
     ]
     # Take every copy out first, then add the authoritative wording once.
     recorded = tuple(dict.fromkeys(text for answer in answers for text in answer.binding))
@@ -464,8 +483,8 @@ def keep_refined_answers(
     constraints = [
         entry
         for entry in _requirement_entries(requirements.get("constraints"))
-        if _anchor_text_key(text := _requirement_entry_text(entry)) not in recorded_keys
-        and not any(answer.is_copied_by(text) for answer in answers)
+        if _anchor_text_key(_requirement_entry_text(entry)) not in recorded_keys
+        and not any(answer.is_copied_by_constraint(entry) for answer in answers)
     ]
     if not approved_constraints:
         constraints += recorded

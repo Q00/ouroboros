@@ -1,12 +1,14 @@
 """Regression coverage for the host's approved Restate-to-Seed handoff."""
 
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 
-from ouroboros.bigbang.interview import InterviewState, InterviewStatus
+from ouroboros.bigbang.interview import InterviewRound, InterviewState, InterviewStatus
 from ouroboros.bigbang.requirement_distillation import approved_constraints_note
+from ouroboros.bigbang.seed_generator import SeedGenerator
 from ouroboros.bigbang.session_seed import build_session_context_seed
 from ouroboros.core.types import Result
 from ouroboros.interview_adapters import ReferenceCue, ReferenceOrigin
@@ -190,3 +192,50 @@ async def test_the_extraction_is_told_which_constraints_are_already_approved() -
     assert call.kwargs["approved_constraints"] == (APPROVED,)
     assert approved_constraints_note(()) == ""
     assert APPROVED in approved_constraints_note((APPROVED,))
+
+
+async def test_the_final_seed_holds_the_approved_wording_and_not_the_earlier_decision() -> None:
+    criterion = {"verify": "python check.py", "artifacts": "NONE", "expect": "NONE"}
+    extraction = "\n".join(
+        (
+            "GOAL: Print a price.",
+            'CONSTRAINTS: ["Linux only.", "End the interview.", "Use Python."]',
+            "ACCEPTANCE_CRITERIA: "
+            + json.dumps([{"description": "The output includes U.S. dollars.", **criterion}]),
+            "ONTOLOGY_NAME: Price",
+            "ONTOLOGY_DESCRIPTION: A price",
+            'ONTOLOGY_FIELDS: [{"name": "amount", "type": "number", "description": "Amount"}]',
+            'EVALUATION_PRINCIPLES: [{"name": "works", "description": "Works", "weight": 1.0}]',
+            'EXIT_CONDITIONS: [{"name": "done", "description": "Done", "criteria": "All pass"}]',
+        )
+    )
+    completion = Mock(content=extraction)
+    adapter = Mock(complete=AsyncMock(return_value=Result.ok(completion)))
+    handler = make_handler()
+    handler.seed_generator = SeedGenerator(llm_adapter=adapter, model="test")
+    state = handler.interview_engine.load_state.return_value.value
+    state.initial_context = "Print a price."
+    for answer in (
+        "[from-user][refined]\nDecision: Linux only.\n\nReasoning:\n- The server runs it.",
+        "[from-user][refined] The output includes U.S. dollars.",
+        "[from-user][refined][closure] End the interview.",
+    ):
+        state.rounds.append(
+            InterviewRound(
+                round_number=len(state.rounds) + 1, question="What next?", user_response=answer
+            )
+        )
+
+    result = await handler.handle(
+        {
+            "session_id": "interview-demo",
+            "client_gates": GATES,
+            "approved_constraints": ["macOS only."],
+        }
+    )
+
+    assert result.is_ok, result
+    document = yaml.safe_load(result.value.content[0].text.split("--- Seed YAML ---\n", 1)[1])
+    assert document["constraints"] == ["Use Python.", "macOS only."]
+    assert "U.S. dollars" in str(document["acceptance_criteria"])
+    assert adapter.complete.await_count == 1
