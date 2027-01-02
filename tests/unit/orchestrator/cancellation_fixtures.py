@@ -20,5 +20,16 @@ def isolated_session_leases(root: Path) -> Iterator[None]:
             yield
         finally:
             # Close descriptors before restoring the worker's paths and lease table.
+            errors: list[Exception] = []
             for session_id in tuple(heartbeat._HELD_LEASE_FDS):
-                heartbeat.release(session_id)
+                try:
+                    heartbeat.release(session_id)
+                except Exception as exc:
+                    errors.append(exc)
+            if len(errors) == 1:
+                raise errors[0]
+            if errors:
+                raise ExceptionGroup(
+                    "Failed to release isolated session leases during teardown",
+                    errors,
+                )
