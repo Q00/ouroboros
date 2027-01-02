@@ -123,6 +123,23 @@ _DEFAULT_GUIDANCE_TEMPLATE: str = (
     "thoroughly and surface blockers explicitly."
 )
 
+# How a worker is expected to work, in every profile. It names no tools, for the
+# same reason the guidance above does not.
+WORKING_LOOP = (
+    "## Working loop\n"
+    "You choose the approach. Work in a loop until the result is right:\n"
+    "1. Act: take the step that teaches you the most or moves the result forward.\n"
+    "2. Observe: run it, open it, or read the real output. Judge the result as its "
+    "user would, not only by whether a check passes.\n"
+    "3. Adapt: let what you saw decide the next step, even when it overturns your "
+    "plan. When something fails, find the cause before you edit again.\n"
+    "When there are several good designs, compare them briefly and build the "
+    "strongest one the goal allows, not the easiest one to finish. A first version "
+    "that passes is where improvement starts: use the result, fix what is weak in it, "
+    "then finish. For a fix or a change to existing work, the strongest design is the "
+    "smallest one that fully solves the cause."
+)
+
 # Completion check the worker runs before it emits the evidence record. The
 # system-prompt POST contract below and the atomic leaf prompt
 # (``atomic_prompt_builder``) render it with the requirements the dispatch owns,
@@ -265,7 +282,7 @@ class ProfileBackedStrategy:
             "an external verifier pass. The single evidence record is the "
             "last part of your response."
         )
-        return f"{anchor}\n\n{guidance}\n\n{contract}"
+        return f"{anchor}\n\n{WORKING_LOOP}\n\n{guidance}\n\n{contract}"
 
     def get_task_prompt_suffix(self) -> str:
         """Compose the [PRE]-style restate / precondition gate.
@@ -314,6 +331,7 @@ __all__ = [
     "COMPLETION_CHECK",
     "CURRENT_AC_REQUIREMENTS",
     "WHOLE_REQUEST_REQUIREMENTS",
+    "WORKING_LOOP",
     "ProfileBackedStrategy",
     "render_completion_check",
 ]

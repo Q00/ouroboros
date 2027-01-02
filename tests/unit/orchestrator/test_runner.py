@@ -382,8 +382,8 @@ class TestBuildSystemPrompt:
         assert "Name: TaskManager" in prompt
         assert "Description: Task management ontology" in prompt
         assert "- tasks [array]: List of tasks (required concept)" in prompt
-        assert "closer to the Seed's intended outcome" in prompt
-        assert "Do not force the final artifact to mirror these fields" in prompt
+        assert "keep every required concept represented" in prompt
+        assert "Add concepts, structure and detail of your own" in prompt
 
     def test_includes_self_recovery_protocol(self, sample_seed: Seed) -> None:
         """Run prompts should tell agents how to change strategy when stuck."""
@@ -452,7 +452,7 @@ class TestBuildSystemPrompt:
         assert "Name: TestOntology" in prompt
         assert "Description: A minimal ontology" in prompt
         assert "Concepts:" not in prompt
-        assert "When execution decisions are ambiguous:" in prompt
+        assert "Keep the names and meanings above consistent" in prompt
 
     def test_includes_brownfield_context(self, sample_seed: Seed) -> None:
         """System prompt preserves brownfield project references and constraints."""

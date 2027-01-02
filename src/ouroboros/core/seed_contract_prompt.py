@@ -81,7 +81,8 @@ def render_assumptions_section(contract: SeedContract) -> str:
     return f"""## Assumptions (non-binding)
 Nobody confirmed these. An assumption is a default only where the code itself settles nothing.
 Always follow the issue and the code over any assumption, and override the assumption
-when they say otherwise. Design options suggest ways to meet existing criteria.
+when they say otherwise. Design options are starting points for existing criteria: take
+one, combine them, or use a better approach you find while working.
 Discard any option that conflicts with the goal, constraints or user decisions,
 or needs new permissions.
 {assumptions_text}"""
@@ -163,7 +164,7 @@ def render_ontology_lens_section(
             f"Use this ontology as the conceptual lens for {decision_context}. "
             "It defines the Seed's domain concepts and the coherence that must be "
             "preserved while satisfying the goal and acceptance criteria. "
-            "It is not a mandatory output outline."
+            "It is not a mandatory output outline. It does not limit the result."
         ),
         "",
         f"Name: {lens.name}",
@@ -182,13 +183,9 @@ def render_ontology_lens_section(
     lines.extend(
         [
             "",
-            f"When {decision_context} are ambiguous:",
-            "- Preserve this ontology's concepts and boundaries.",
-            "- Do not introduce concepts that contradict the ontology.",
-            "- Prefer choices that make the result closer to the Seed's intended outcome.",
-            "- Do not force the final artifact to mirror these fields unless the task asks for that structure.",
-            "- Treat missing optional concepts as acceptable unless the Seed goal, constraints, or ACs require them.",
-            "- Required concepts must remain represented in the reasoning, artifact, or validation evidence.",
+            "Keep the names and meanings above consistent, and keep every required concept "
+            "represented. Add concepts, structure and detail of your own wherever they make "
+            "the result better.",
         ]
     )
     return "\n".join(lines)
@@ -265,8 +262,6 @@ def render_seed_contract_for_execution(contract: SeedContract) -> str:
         sourced_assumptions = render_sourced_assumptions_section(contract)
         if sourced_assumptions:
             sections.extend(["", sourced_assumptions])
-        # Auto-authored Seeds only: build anything new at the level users
-        # expect; the acceptance criteria are its floor, not its ceiling.
         sections.extend(["", QUALITY_BAR_SECTION])
         expected_experience = render_expected_experience_section(contract)
         if expected_experience:
@@ -276,6 +271,8 @@ def render_seed_contract_for_execution(contract: SeedContract) -> str:
     assumptions = render_assumptions_section(contract)
     if assumptions:
         sections.extend(["", assumptions])
+
+    sections.extend(["", QUALITY_BAR_SECTION])
 
     brownfield = render_brownfield_section(contract)
     if brownfield:

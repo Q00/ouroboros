@@ -7,7 +7,11 @@ import pytest
 from ouroboros.core.seed import OntologyField, OntologySchema, Seed, SeedMetadata
 from ouroboros.orchestrator.execution_strategy import ExecutionStrategy
 from ouroboros.orchestrator.profile_loader import ExecutionProfile, load_profile
-from ouroboros.orchestrator.profile_strategy import COMPLETION_CHECK, ProfileBackedStrategy
+from ouroboros.orchestrator.profile_strategy import (
+    COMPLETION_CHECK,
+    WORKING_LOOP,
+    ProfileBackedStrategy,
+)
 from ouroboros.orchestrator.runner import build_system_prompt, build_task_prompt
 from ouroboros.orchestrator.workflow_state import ActivityType
 
@@ -295,3 +299,11 @@ class TestRunnerPromptIntegration:
         assert "precondition" in prompt.lower()
         assert "Add caching layer" in prompt
         assert "Cover with tests" in prompt
+
+
+@pytest.mark.parametrize("name", ["code", "research", "analysis"])
+def test_every_profile_carries_the_working_loop_once(name: str) -> None:
+    fragment = ProfileBackedStrategy(load_profile(name)).get_system_prompt_fragment()
+
+    assert fragment.count(WORKING_LOOP) == 1
+    assert "smallest one that fully solves the cause" in WORKING_LOOP

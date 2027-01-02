@@ -52,11 +52,10 @@ def test_render_ontology_lens_section_frames_ontology_as_lens() -> None:
 
     assert "## Ontology / Conceptual Lens" in section
     assert "conceptual lens for execution decisions" in section
-    assert "It is not a mandatory output outline." in section
+    assert "It is not a mandatory output outline. It does not limit the result." in section
     assert "- tasks [array]: List of task objects (required concept)" in section
-    assert "Do not introduce concepts that contradict the ontology." in section
-    assert "Do not force the final artifact to mirror these fields" in section
-    assert "Required concepts must remain represented" in section
+    assert "keep every required concept represented" in section
+    assert "Add concepts, structure and detail of your own" in section
 
 
 def test_render_seed_contract_for_execution_includes_core_sections() -> None:
