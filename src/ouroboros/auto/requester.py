@@ -170,7 +170,9 @@ def _parse_reply(stdout: str, elapsed: float) -> RequesterReply:
     if not text:
         return RequesterReply("empty_answer", detail="empty stdout", elapsed_seconds=elapsed)
     try:
-        parsed = json.loads(text)
+        # Only strings can answer. Converting a long integer can raise ValueError
+        # and make a valid JSON object fall through to plain text.
+        parsed = json.loads(text, parse_int=lambda _: None)
     except ValueError:
         parsed = None
     if isinstance(parsed, dict):
