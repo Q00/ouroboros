@@ -1,5 +1,6 @@
 """Tests for generic reference-aware requirement distillation and filtering."""
 
+import itertools
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,6 +8,8 @@ import pytest
 from ouroboros.bigbang.ambiguity import AmbiguityScore, ComponentScore, ScoreBreakdown
 from ouroboros.bigbang.interview import InterviewRound, InterviewState
 from ouroboros.bigbang.requirement_distillation import (
+    add_refined_answers,
+    anchor_promoted_requirements,
     apply_requirement_distillation,
     build_promoted_reference_seed,
     build_requirement_distillation,
@@ -517,8 +520,6 @@ def test_whitespace_drifted_round_text_still_promotes_contrast_via_round_walk() 
 
 
 def test_anchor_backstop_appends_dropped_promoted_requirement() -> None:
-    from ouroboros.bigbang.requirement_distillation import anchor_promoted_requirements
-
     committed = "The exporter must emit RFC 3339 timestamps, required."
     state = _reference_state(confirmation=committed)
     distillation = build_requirement_distillation(state)
@@ -535,8 +536,6 @@ def test_anchor_backstop_appends_dropped_promoted_requirement() -> None:
 
 
 def test_anchor_backstop_is_a_noop_when_wording_survived() -> None:
-    from ouroboros.bigbang.requirement_distillation import anchor_promoted_requirements
-
     committed = "The exporter must emit RFC 3339 timestamps, required."
     state = _reference_state(confirmation=committed)
     distillation = build_requirement_distillation(state)
@@ -555,3 +554,92 @@ def test_anchor_backstop_is_a_noop_when_wording_survived() -> None:
     assert appended == 0
     assert updated["acceptance_criteria"] == [survived]
     assert updated["constraints"] == []
+
+
+def _refined_state(*answers: str):
+    state = InterviewState(interview_id="refined", initial_context="Build an app")
+    for number, answer in enumerate(answers):
+        state.record_answer(f"Question {number}?", answer)
+    return build_requirement_distillation(state)
+
+
+@pytest.mark.parametrize("fact", ["", "app.py must be replaced."])
+@pytest.mark.parametrize(
+    "decision",
+    ["Reminders must fire once.", "The app has to run offline.", "마감 하루 전에 알린다."],
+)
+def test_a_refined_answer_is_added_as_a_constraint_and_never_as_a_criterion(
+    decision: str, fact: str
+) -> None:
+    decided = f"Decision: {decision}\n\nOut of scope (user-stated):\n- Chat"
+    answer = f"[from-user][refined]\n{decided}"
+    if fact:
+        answer += f"\n\nCodebase context (main session verified):\n- {fact}"
+    distillation = _refined_state(answer)
+    applied = apply_requirement_distillation(_requirements(), distillation)
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
+
+    assert anchor_promoted_requirements(requirements, applied.promotion) == (requirements, 0)
+    added = add_refined_answers(requirements, distillation)
+    assert added == {"acceptance_criteria": ["A"], "constraints": ["B", decided]}
+
+
+_MARKS = [
+    ("- ", "- "),
+    ("* ", "* "),
+    ("• ", "• "),
+    ("1. ", "2. "),
+    ("1) ", "2) "),
+    ("(1) ", "(2) "),
+]
+
+
+@pytest.mark.parametrize("marks", _MARKS)
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+@pytest.mark.parametrize("closing", ["", "[closure]"])
+def test_every_order_of_sections_binds_the_decision_and_each_limit(
+    marks: tuple[str, str], gap: str, closing: str
+) -> None:
+    limits = ["Prefix errors with ERROR:", "Use API version 2. Keep logs."]
+    listed = f"{marks[0]}{limits[0]}\n{marks[1]}{limits[1]}"
+    excluded = f"Out of scope (user-stated):\n{listed}"
+    sections = (
+        "Decision: Use files.",
+        f"Constraints (user-stated):\n{listed}",
+        excluded,
+        "Codebase context (main session verified):\n- app.py must be replaced.",
+    )
+    for order in itertools.permutations(sections):
+        distillation = _refined_state(f"[from-user][refined]{closing}\n{gap.join(order)}")
+        added = add_refined_answers({"constraints": ["B"]}, distillation)["constraints"]
+        assert added[0] == "B" and added[-2:] == limits
+        stated = "\n".join(added[1:-2])
+        assert excluded in stated
+        assert ("Decision: Use files." in stated) is not bool(closing)
+        assert "app.py" not in stated
+
+
+@pytest.mark.parametrize("text", ["지금 추가 인터뷰를 종료한다.", "Decision: I confirm the end."])
+def test_a_closing_answer_binds_only_the_limits_it_lists(text: str) -> None:
+    answer = f"[from-user][refined][closure]\n{text}"
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
+    assert add_refined_answers(requirements, _refined_state(answer)) == requirements
+
+    excluded = "Out of scope (user-stated):\n- Chat"
+    listing = f"{answer}\n\nConstraints (user-stated):\n- Use files.\n\n{excluded}"
+    added = add_refined_answers(requirements, _refined_state(listing))
+    assert added["constraints"] == ["B", excluded, "Use files."]
+
+
+def test_an_empty_constraint_section_adds_nothing() -> None:
+    distillation = _refined_state("[from-user][refined]\nConstraints (user-stated):\n- None")
+    requirements = {"acceptance_criteria": ["A"], "constraints": ["B"]}
+    assert add_refined_answers(requirements, distillation) == requirements
+
+
+def test_extracted_constraints_stay_and_only_exact_repeats_are_skipped() -> None:
+    limit = "[from-user][refined]\nConstraints (user-stated):\n- Preserve {}."
+    distillation = _refined_state(limit.format("/Foo"), limit.format("/bar"))
+    extracted = ["Preserve /foo.", "Preserve /bar."]
+    added = add_refined_answers({"constraints": extracted}, distillation)
+    assert added["constraints"] == [*extracted, "Preserve /Foo."]
