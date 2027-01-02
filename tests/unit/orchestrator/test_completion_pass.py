@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -210,8 +211,244 @@ def test_the_recheck_asks_only_for_what_stops_basic_use() -> None:
     assert GOAL in prompt
     assert "Do not modify any file." in prompt
     assert "does not exist or is not loaded" in prompt
+    assert "inverted show/hide and enable/disable conditions" in prompt
+    assert "hidden = hasItems" in prompt
+    assert "CSS display rules can mask the wrong DOM state" in prompt
     assert "Do not list missing features." in prompt
     assert prompt.endswith("Reply with the list only, or the single word NONE.")
+
+
+def test_the_recheck_receives_the_worker_changed_code_summary() -> None:
+    seed = Seed.from_dict(yaml.safe_load(_seed_content()))
+
+    prompt = build_recheck_prompt(
+        seed, "--- a/src/main.js\n+++ b/src/main.js\n+list.hidden = hasItems"
+    )
+
+    assert "Changed code to inspect:" in prompt
+    assert "+list.hidden = hasItems" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [10, completion_pass.MAX_RECHECK_DIFF_CHARS])
+async def test_recheck_covers_late_worker_edits_when_diff_is_bounded(tmp_path, length) -> None:
+    (tmp_path / "z.js").write_text("list.hidden = !hasItems")
+    edit = _rewrites(tmp_path, a__css="x" * length, z__js="list.hidden = hasItems")
+    factory = _Factory(["- z.js: broken list", "done", "NONE"], actions={1: edit})
+
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    assert "z.js" in prompt
+    summary = prompt.split("Changed code to inspect:\n", 1)[1].split("\nReply with", 1)[0]
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+    if length == 10:
+        assert "+list.hidden = hasItems" in summary
+    else:
+        assert "Inspect every listed file" in summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 600 * 1024])
+async def test_recheck_names_non_utf8_page_alongside_css_diff(tmp_path, padding) -> None:
+    page = tmp_path / "index.html"
+    prefix = '<meta charset="windows-1252"><title>Café</title>' + " " * padding
+    original = (prefix + "<script>list.hidden = !hasItems</script>").encode("cp1252")
+    page.write_bytes(original)
+    (tmp_path / "unchanged.html").write_bytes(original)
+
+    async def edit() -> None:
+        page.write_bytes(original.replace(b"!hasItems", b"hasItems"))
+        (tmp_path / "style.css").write_text("[hidden] { display: block; }")
+
+    factory = _Factory(["- index.html: broken list", "done", "NONE"], actions={1: edit})
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    summary = prompt.split("Changed code to inspect:\n", 1)[1].split("\nReply with", 1)[0]
+    assert "index.html" in summary
+    assert "Inspect every listed file" in summary
+    assert "+[hidden] { display: block; }" in summary
+    assert "unchanged.html" not in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+@pytest.mark.asyncio
+async def test_recheck_includes_script_separator_edit_beside_inline_style_edit(tmp_path) -> None:
+    page = tmp_path / "index.html"
+    original = (
+        "<style>body { color: blue; }</style>\n"
+        + "<div></div>\n" * 8
+        + "<script>// diagnostic\flist.hidden = hasItems;</script>"
+    )
+    page.write_text(original)
+
+    async def edit() -> None:
+        page.write_text(original.replace("blue", "green").replace("\f", "\n"))
+
+    factory = _Factory(["- app: broken list", "done", "NONE"], actions={1: edit})
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    assert "+<style>body { color: green; }</style>" in prompt
+    assert "+list.hidden = hasItems;" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True])
+async def test_recheck_keeps_wasm_name_without_nul_bytes_alongside_css(tmp_path, delete) -> None:
+    module = tmp_path / "app.wasm"
+    wasm = b"\x00asm\x01\x00\x00\x00"
+    if delete:
+        module.write_bytes(wasm)
+
+    async def edit() -> None:
+        if delete:
+            module.unlink()
+        else:
+            module.write_bytes(wasm)
+        (tmp_path / "style.css").write_text("body {}")
+
+    factory = _Factory(["- app: broken list", "done", "NONE"], actions={1: edit})
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    assert "\x00" not in prompt
+    assert "app.wasm" in prompt
+    assert "Inspect every listed file" in prompt
+    assert "+body {}" in prompt
+
+
+@pytest.mark.asyncio
+async def test_recheck_names_large_worker_edits_alongside_small_changes(tmp_path) -> None:
+    prefix = "//" + "x" * (600 * 1024) + "\n"
+    (tmp_path / "bundle.js").write_text(prefix + "list.hidden = !hasItems")
+    (tmp_path / "untouched.js").write_text(prefix)
+    edit = _rewrites(tmp_path, bundle__js=prefix + "list.hidden = hasItems ", a__css="body {}")
+    factory = _Factory(["- app: broken list", "done", "NONE"], actions={1: edit})
+
+    await _complete(factory, working_dir=tmp_path)
+
+    prompt = factory.calls[2]["prompt"]
+    summary = prompt.split("Changed code to inspect:\n", 1)[1].split("\nReply with", 1)[0]
+    assert "bundle.js" in summary
+    assert "Inspect every listed file" in summary
+    assert "+body {}" in summary
+    assert "untouched.js" not in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+@pytest.mark.parametrize("old_size,new_size", [(0, 524289), (524289, 0), (524288, 524289)])
+def test_large_source_add_delete_and_threshold_crossing(tmp_path, old_size, new_size) -> None:
+    source = tmp_path / "large.js"
+    if old_size:
+        source.write_bytes(b"x" * old_size)
+    before = completion_pass._source_snapshot(tmp_path)
+    if new_size:
+        source.write_bytes(b"x" * new_size)
+    else:
+        source.unlink()
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+    assert "large.js" in summary
+    assert "Inspect every listed file" in summary
+    assert "xxx" not in summary
+
+
+def test_source_snapshot_prunes_ignored_directories_before_scanning(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "site"
+    app = root / "app"
+    app.mkdir(parents=True)
+    (app / "main.js").write_text("before")
+    ignored = {".git", ".ouroboros", ".venv", "node_modules"}
+    for name in ignored:
+        for parent in (root, app):
+            folder = parent / name / "deep"
+            folder.mkdir(parents=True)
+            (folder / "ignored.js").write_text("ignored")
+    (app / "node_modules.js").write_text("included")
+    scandir = os.scandir
+
+    def track(path):
+        assert not ignored.intersection(Path(path).relative_to(root).parts)
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", track)
+    before = completion_pass._source_snapshot(root)
+    assert before == {"app/main.js": "before", "app/node_modules.js": "included"}
+    (app / "main.js").write_text("after")
+    assert "+after" in completion_pass._changed_source_summary(before, root)
+
+
+def test_source_snapshot_skips_worktree_git_file(tmp_path) -> None:
+    (tmp_path / ".git").write_text("gitdir: elsewhere")
+    assert ".git" not in completion_pass._source_snapshot(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_worker_snapshots_run_off_the_event_loop(tmp_path, monkeypatch) -> None:
+    loop_thread = threading.get_ident()
+    threads = []
+    snapshot = completion_pass._source_snapshot
+
+    def track(root):
+        threads.append(threading.get_ident())
+        return snapshot(root)
+
+    monkeypatch.setattr(completion_pass, "_source_snapshot", track)
+    edit = _rewrites(tmp_path, app__js="list.hidden = hasItems")
+    factory = _Factory(["- app.js: broken list", "done", "NONE"], actions={1: edit})
+
+    await _complete(factory, working_dir=tmp_path, browser_finder=lambda: None)
+
+    assert len(threads) == 2
+    assert loop_thread not in threads
+    assert "+list.hidden = hasItems" in factory.calls[2]["prompt"]
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (None, ""),
+        ("", None),
+        ("ok", "ok\n"),
+        ("ok\r\n", "ok\n"),
+        ("// comment\fbutton.disabled = true;", "// comment\nbutton.disabled = true;"),
+    ],
+)
+def test_recheck_names_edits_with_no_visible_diff_alongside_css(tmp_path, old, new) -> None:
+    source = tmp_path / "app.js"
+    if old is not None:
+        source.write_bytes(old.encode())
+    (tmp_path / "theme.css").write_text("body {}")
+    before = completion_pass._source_snapshot(tmp_path)
+    if new is None:
+        source.unlink()
+    else:
+        source.write_bytes(new.encode())
+    (tmp_path / "theme.css").write_text("body { color: red; }")
+
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+
+    assert "app.js" in summary
+    assert "Inspect every listed file" in summary
+    assert "+body { color: red; }" in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
+
+
+def test_empty_file_deletion_alone_still_requests_full_review(tmp_path) -> None:
+    source = tmp_path / "app.js"
+    source.touch()
+    before = completion_pass._source_snapshot(tmp_path)
+    source.unlink()
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+    assert "Inspect all state updates" in summary
+
+
+def test_oversized_changed_file_list_requests_full_review(tmp_path) -> None:
+    before = {f"deleted-{i:04}.js": "a" for i in range(1000)}
+    summary = completion_pass._changed_source_summary(before, tmp_path)
+    assert "Inspect all state updates" in summary
+    assert len(summary) <= completion_pass.MAX_RECHECK_DIFF_CHARS
 
 
 @pytest.mark.asyncio
@@ -960,6 +1197,10 @@ def test_the_play_prompts_say_what_to_write_and_what_to_look_for() -> None:
     assert "Do not modify any file." in plan
     assert "the controls the code really listens to" in plan
     assert "submit it by pressing Enter, as most people do" in plan
+    assert (
+        'after every one-line field you type into, include a {"press": "Enter"} step'
+        " before any Save or Add click"
+    ) in plan
     assert (
         "click a text field before typing into it, with click_text naming its placeholder" in plan
     )

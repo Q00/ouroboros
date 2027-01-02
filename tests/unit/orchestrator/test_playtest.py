@@ -121,6 +121,30 @@ def test_the_steps_are_described_for_the_reviewer(tmp_path) -> None:
     )
 
 
+def test_typed_entries_are_played_with_enter_before_a_save_or_add_click(tmp_path) -> None:
+    script = parse_play_script(
+        _reply(
+            [
+                {"click_text": "Task title"},
+                {"type": "buy milk"},
+                {"press": "Enter"},
+                {"click_text": "Save"},
+                {"shot": "saved"},
+            ]
+        ),
+        _site(tmp_path),
+    )
+
+    assert script is not None
+    assert script.steps == (
+        {"click_text": "Task title"},
+        {"type": "buy milk"},
+        {"press": "Enter"},
+        {"click_text": "Save"},
+        {"shot": "saved"},
+    )
+
+
 def test_a_browser_is_found_among_the_candidates(tmp_path, monkeypatch) -> None:
     browser = tmp_path / "chrome"
     browser.write_text("#!/bin/sh\n")
@@ -210,6 +234,18 @@ def test_a_page_far_slower_than_the_empty_browser_is_noted_as_the_apps_own_drawi
             f"this browser drew at most {best:.0f} frames a second"
         )
     assert playtest.frame_notes([(1, {"wait": 2000}, 45.0)], 60.0) == []
+
+
+@pytest.mark.parametrize(
+    ("empty_fps", "app_fps", "app_is_named"),
+    [(30.0, 9.9, True), (29.9, 9.9, False), (60.0, 10.0, False)],
+)
+def test_slow_app_classification_uses_both_frame_rate_boundaries(
+    empty_fps: float, app_fps: float, app_is_named: bool
+) -> None:
+    notes = playtest.frame_notes([(1, {"wait": 2000}, app_fps)], empty_fps)
+
+    assert ("the app's own drawing is that slow" in notes[0]) is app_is_named
 
 
 @pytest.mark.parametrize(
