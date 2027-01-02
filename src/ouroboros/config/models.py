@@ -27,7 +27,7 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import yaml
 
 from ouroboros.config._model_defaults import SHIPPED_TIER_LADDER
@@ -535,6 +535,8 @@ VALID_RUNTIME_BACKENDS = frozenset(
         "gjc_cli",
         "antigravity",
         "agy",
+        "vibe",
+        "vibe_cli",
         "grok",
         "grok_cli",
         "grok_build",
@@ -663,6 +665,10 @@ class OrchestratorConfig(BaseModel, frozen=True):
             - Absolute path: /path/to/agy
             - ~ expansion: ~/.local/bin/agy
             - None: Resolve from PATH at runtime (or OUROBOROS_ANTIGRAVITY_CLI_PATH)
+        vibe_cli_path: Path to the Mistral Vibe CLI binary (``vibe``). Supports:
+            - Absolute path: /path/to/vibe
+            - ~ expansion: ~/.local/bin/vibe
+            - None: Resolve from PATH at runtime (or OUROBOROS_VIBE_CLI_PATH)
         grok_cli_path: Path to the Grok Build CLI binary (``grok``). Supports:
             - Absolute path: /path/to/grok
             - ~ expansion: ~/.local/bin/grok
@@ -716,6 +722,7 @@ class OrchestratorConfig(BaseModel, frozen=True):
         "omp",
         "gjc",
         "antigravity",
+        "vibe",
         "grok",
         "zcode",
         "megacode",
@@ -763,6 +770,7 @@ class OrchestratorConfig(BaseModel, frozen=True):
     omp_cli_path: str | None = None
     gjc_cli_path: str | None = None
     antigravity_cli_path: str | None = None
+    vibe_cli_path: str | None = None
     grok_cli_path: str | None = None
     ourocode_cli_path: str | None = None
     zcode_cli_path: str | None = None
@@ -935,6 +943,24 @@ class OuroborosConfig(BaseModel, frozen=True):
         seed: Seed-authoring gates applied before execution
         boundary: Pre-dispatch check package for ``ooo run`` (on by default)
     """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _vibe_completion_default(cls, data: Any) -> Any:
+        """Selecting an execution-only Vibe worker does not select a completion CLI."""
+        if isinstance(data, Mapping):
+            runtime = data.get("orchestrator", {})
+            llm = data.get("llm", {})
+            if isinstance(runtime, OrchestratorConfig):
+                runtime = runtime.model_dump()
+            if (
+                isinstance(runtime, Mapping)
+                and runtime.get("runtime_backend") == "vibe"
+                and isinstance(llm, Mapping)
+                and "backend" not in llm
+            ):
+                return {**data, "llm": {**llm, "backend": "deferred"}}
+        return data
 
     economics: EconomicsConfig = Field(default_factory=EconomicsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)

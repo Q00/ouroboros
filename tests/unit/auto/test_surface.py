@@ -50,6 +50,7 @@ def test_cli_auto_runtime_enum_matches_supported_backends() -> None:
         "omp",
         "gjc",
         "antigravity",
+        "vibe",
         "grok",
         "zcode",
         "megacode",

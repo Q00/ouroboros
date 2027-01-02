@@ -1594,6 +1594,18 @@ def get_antigravity_cli_path() -> str | None:
     return shutil.which("agy") or shutil.which(str(Path.home() / ".local/bin/agy"))
 
 
+def get_vibe_cli_path() -> str | None:
+    """Prefer an executable override, then saved config, before PATH discovery."""
+    override = os.environ.get("OUROBOROS_VIBE_CLI_PATH", "").strip()
+    if override and (resolved := shutil.which(os.path.expanduser(override))):
+        return resolved
+    try:
+        configured = load_config().orchestrator.vibe_cli_path
+    except ConfigError:
+        return None
+    return shutil.which(os.path.expanduser(configured)) if configured else None
+
+
 def get_grok_cli_path() -> str | None:
     """Get the Grok Build CLI path (``grok``) from environment or config.
 

@@ -150,7 +150,7 @@ def auto_command(
                 "in-process even when --runtime is set to a heavyweight backend "
                 "like codex; see docs/auto-runtime-semantics.md. Supported "
                 "values include claude, codex, opencode, hermes, gemini, "
-                "copilot, kiro, pi, gjc, antigravity, grok, and zcode."
+                "copilot, kiro, pi, gjc, antigravity, vibe, grok, and zcode."
             ),
             case_sensitive=False,
         ),

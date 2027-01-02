@@ -17,7 +17,7 @@ import typer
 import yaml
 
 if TYPE_CHECKING:
-    from ouroboros.core.seed import Seed
+    from ouroboros.core.seed import AcceptanceCriterionSpec, Seed
     from ouroboros.core.types import Result
     from ouroboros.mcp.client.manager import MCPClientManager
     from ouroboros.orchestrator.session import SessionRepository
@@ -195,6 +195,7 @@ def _resolve_raw_metadata_project_dir(
     seed_data: dict[str, Any],
     *,
     stable_base: Path,
+    reject_malformed: bool = False,
 ) -> Path | None:
     """Resolve legacy raw metadata project_dir/working_directory fields."""
     metadata = seed_data.get("metadata")
@@ -203,6 +204,10 @@ def _resolve_raw_metadata_project_dir(
 
     raw_project_dir = metadata.get("project_dir") or metadata.get("working_directory")
     if not isinstance(raw_project_dir, str) or not raw_project_dir.strip():
+        if reject_malformed and ("project_dir" in metadata or "working_directory" in metadata):
+            raise typer.BadParameter(
+                "Seed metadata.project_dir/working_directory must be a non-empty path."
+            )
         return None
 
     resolved = resolve_path_against_base(
@@ -211,6 +216,15 @@ def _resolve_raw_metadata_project_dir(
         enforce_containment=True,
     )
     if resolved is None:
+        if reject_malformed:
+            print_error(
+                f"Seed metadata escapes the project directory ({stable_base}). "
+                "Verify the intended project and open its root in Vibe Desktop. "
+                "Retry there using the absolute Seed file path. If the path still escapes, "
+                "correct the project path in a local Seed copy first.",
+                markup=False,
+            )
+            raise typer.Exit(1)
         print_error(
             "Seed metadata encodes a project_dir/working_directory path that escapes "
             f"the seed stable project directory ({stable_base}). Refusing to fall back "
@@ -221,18 +235,31 @@ def _resolve_raw_metadata_project_dir(
     return resolved
 
 
-def _resolve_brownfield_target_dir(seed_data: dict[str, Any]) -> Path | None:
-    """Return an existing brownfield target_dir from raw seed data, if present."""
+def _resolve_brownfield_target_dir(
+    seed_data: dict[str, Any], *, reject_unavailable: bool = False
+) -> Path | None:
+    """Resolve an explicit target, optionally refusing a stale directory hint."""
     brownfield_context = seed_data.get("brownfield_context")
     if not isinstance(brownfield_context, dict):
         return None
 
     raw_target_dir = brownfield_context.get("target_dir")
     if not isinstance(raw_target_dir, str) or not raw_target_dir.strip():
+        if reject_unavailable and "target_dir" in brownfield_context:
+            raise typer.BadParameter("Seed brownfield_context.target_dir must be a non-empty path.")
         return None
 
-    target_dir = Path(raw_target_dir).expanduser().resolve()
-    return target_dir if target_dir.is_dir() else None
+    try:
+        target_dir = Path(raw_target_dir).expanduser().resolve()
+        if target_dir.is_dir():
+            return target_dir
+    except (OSError, RuntimeError, ValueError) as exc:
+        if not reject_unavailable:
+            raise
+        raise typer.BadParameter("Cannot resolve Seed brownfield_context.target_dir.") from exc
+    if reject_unavailable:
+        raise typer.BadParameter("Seed brownfield_context.target_dir must be a directory.")
+    return None
 
 
 def _directory_for_runtime(path: Path) -> Path:
@@ -297,6 +324,7 @@ def _resolve_cli_project_dir(
     seed_data: dict[str, Any] | None = None,
     project_dir: Path | None = None,
     fallback_dir: Path | None = None,
+    reject_unavailable_target: bool = False,
 ) -> Path:
     """Resolve the project directory for CLI execution and verification.
 
@@ -307,7 +335,9 @@ def _resolve_cli_project_dir(
     that store into a workspace. Without one, a Seed in the global store uses
     the current directory for the same reason. It stays a *fallback*: an explicit
     ``project_dir``, Seed metadata, and a valid brownfield target all still win,
-    and every one of those decisions is made here, once.
+    and every one of those decisions is made here, once. Desktop sets
+    ``reject_unavailable_target`` to require valid explicit paths and keep
+    known project roots when checking the open workspace.
     """
     if project_dir is not None:
         return project_dir.expanduser().resolve()
@@ -319,22 +349,35 @@ def _resolve_cli_project_dir(
         or (fallback_dir.expanduser().resolve() if fallback_dir is not None else None)
         or seed_file.parent.resolve()
     )
-    metadata_project_dir = _resolve_raw_metadata_project_dir(seed_data, stable_base=seed_base)
+    metadata_project_dir = _resolve_raw_metadata_project_dir(
+        seed_data, stable_base=seed_base, reject_malformed=reject_unavailable_target
+    )
     if metadata_project_dir is not None:
         return _directory_for_runtime(metadata_project_dir)
 
-    target_dir = _resolve_brownfield_target_dir(seed_data)
+    target_dir = _resolve_brownfield_target_dir(
+        seed_data, reject_unavailable=reject_unavailable_target
+    )
     # The global store holds Seeds for every project, so its folder says
     # nothing about where this one belongs; the directory the command runs
     # from does, as for `init` (`ouroboros run ~/.ouroboros/seeds/<id>.yaml`
     # is the documented terminal flow).
     global_seed = (
-        detected_root is None and fallback_dir is None and _in_global_seed_store(seed_file)
+        detected_root is None
+        and (fallback_dir is None or reject_unavailable_target)
+        and _in_global_seed_store(seed_file)
     )
     project_root = detected_root or (Path.cwd().resolve() if global_seed else None)
     stable_base = target_dir or project_root or seed_base
     resolution = resolve_seed_project_path(seed, stable_base=stable_base)
     if resolution.rejected:
+        if reject_unavailable_target:
+            print_error(
+                f"A Seed path escapes the project directory ({stable_base}). "
+                "Correct the reference in a local Seed copy and retry from the project root.",
+                markup=False,
+            )
+            raise typer.Exit(1)
         print_error(
             "Seed encodes a project_dir/brownfield path that escapes the seed "
             f"stable project directory ({stable_base}). Refusing to fall back silently — "
@@ -342,6 +385,9 @@ def _resolve_cli_project_dir(
             "with --project-dir pointing at the target project."
         )
         raise typer.Exit(1)
+    if reject_unavailable_target and target_dir is not None:
+        # Desktop checks references for containment but must open the target itself.
+        return target_dir
     if project_root is not None and target_dir is None:
         # Central seed: the detected root *is* the project root; so is the
         # current directory for a Seed in the global store.
@@ -353,6 +399,17 @@ def _resolve_cli_project_dir(
         # the containment check above still surfaces escapes. Honor the
         # detected root directly.
         return project_root
+    if reject_unavailable_target and seed_file.parent in stable_base.parents:
+        # Desktop retries change cwd. Keep an ordinary Seed's directory hint
+        # anchored to the file after checking containment in the open workspace.
+        # File references resolve to the base itself and do not select a folder.
+        anchored = resolve_seed_project_path(seed, stable_base=seed_file.parent)
+        if (
+            anchored.path is not None
+            and anchored.path != seed_file.parent
+            and stable_base.is_relative_to(anchored.path)
+        ):
+            return anchored.path
     if resolution.path is not None:
         return _directory_for_runtime(resolution.path)
     return stable_base
@@ -1179,6 +1236,117 @@ async def _prepare_check_package_boundary(
     return check_package_run
 
 
+def _vibe_desktop_criterion(criterion: "AcceptanceCriterionSpec") -> str | dict[str, Any]:
+    """Keep plain criteria as strings and share only declared verification fields."""
+    if not criterion.has_success_contract:
+        return criterion.description
+    return criterion.model_dump(
+        mode="json",
+        include={
+            "description",
+            "verify_command",
+            "verify_cwd",
+            "expected_artifacts",
+            "output_assertion",
+        },
+        exclude_defaults=True,
+    )
+
+
+@app.command()
+def vibe_desktop(
+    seed_file: Annotated[
+        Path, typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True)
+    ],
+) -> None:
+    """Prepare a Seed for the current Vibe Desktop local Code conversation."""
+    import json
+
+    from ouroboros.core.seed import Seed
+    from ouroboros.core.seed_contract import SeedContract
+
+    raw = _load_seed_from_yaml(seed_file)
+    try:
+        seed = Seed.from_dict(raw)
+    except ValueError as exc:
+        raise typer.BadParameter("Invalid Seed. Check with run workflow --dry-run.") from exc
+    workspace = Path.cwd().resolve()
+    seed_file = seed_file.resolve()
+    target = _resolve_cli_project_dir(
+        seed,
+        seed_file,
+        seed_data=raw,
+        fallback_dir=workspace,
+        reject_unavailable_target=True,
+    )
+    if target.resolve() != workspace:
+        metadata = raw.get("metadata") or {}
+        field = "project_dir" if metadata.get("project_dir") else "working_directory"
+        relative_field = None
+        context = raw.get("brownfield_context")
+        if metadata.get(field):
+            if (
+                not Path(metadata[field]).expanduser().is_absolute()
+                and _detect_project_root_from_seed_path(seed_file) is None
+            ):
+                relative_field = f"metadata.{field}"
+        elif isinstance(context, dict) and (raw_target := context.get("target_dir")):
+            # Even for central Seeds, target_dir follows the terminal. A path
+            # like ../app can still point to the same project after changing folders.
+            path = Path(raw_target).expanduser()
+            if not path.is_absolute() and (target / path).resolve() != target:
+                relative_field = "brownfield_context.target_dir"
+        elif seed_file.parent != workspace and target.is_relative_to(workspace):
+            # A loose Seed kept elsewhere may have no stable directory anchor.
+            # Check the proposed retry before telling the user to move.
+            retry = _resolve_cli_project_dir(
+                seed, seed_file, seed_data=raw, fallback_dir=target, reject_unavailable_target=True
+            )
+            if retry != target:
+                raise typer.BadParameter(
+                    f"Changing folders would change the Seed project ({target}). "
+                    "In a local Seed copy, set brownfield_context.target_dir to the intended "
+                    "project's absolute path. Open that project in Vibe Desktop and retry "
+                    "from its root with the copy."
+                )
+        if relative_field:
+            raise typer.BadParameter(
+                f"Relative {relative_field} uses the terminal's current directory, "
+                f"so changing folders changes the target ({target}). "
+                "In a local Seed copy, set this field to the intended project's absolute path. "
+                "Open that project in Vibe Desktop and retry from its root with the copy."
+            )
+        raise typer.BadParameter(
+            f"Open the Seed project ({target}) in Vibe Desktop and run from its root."
+        )
+
+    # Only expose the worker-facing contract. Raw YAML may include private
+    # evaluation metadata and terminal control characters.
+    contract = SeedContract.from_seed(seed)
+    task = {
+        "workspace": str(workspace),
+        "seed_id": seed.metadata.seed_id,
+        "goal": contract.goal,
+        "constraints": contract.constraints,
+        "acceptance_criteria": (
+            contract.acceptance_criteria
+            if contract.sourced_only
+            else [_vibe_desktop_criterion(ac) for ac in seed.acceptance_criteria]
+        ),
+    }
+    if contract.requester_answers:
+        task["requester_answers"] = [
+            {"question": item.question, "answer": item.answer}
+            for item in contract.requester_answers
+        ]
+    typer.echo(
+        "Execute this Ouroboros Seed in the selected Vibe Code local workspace. "
+        "Stop if the workspace differs. Respect all constraints and address every criterion. "
+        "Review the diff and report each criterion with its test command, outcome and any blockers.\n"
+        + json.dumps(task, indent=2, ensure_ascii=False)
+    )
+
+
 @app.command()
 def workflow(
     seed_file: Annotated[
@@ -1255,7 +1423,7 @@ def workflow(
                 "Agent runtime backend for orchestrator mode (claude, claude-sdk, "
                 "claude-cli, codex, "
                 "opencode, hermes, gemini, copilot, goose, kiro, pi, gjc, "
-                "antigravity, grok, or zcode)."
+                "antigravity, vibe, grok, or zcode)."
             ),
             case_sensitive=False,
         ),

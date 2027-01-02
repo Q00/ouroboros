@@ -111,6 +111,11 @@ _FACTORY_SPECS: tuple[BackendFactorySpec, ...] = (
         agent_runtime_factory="_create_antigravity_runtime",
     ),
     BackendFactorySpec(
+        name="vibe",
+        runtime_backend="vibe",
+        agent_runtime_factory="_create_vibe_runtime",
+    ),
+    BackendFactorySpec(
         name="grok",
         runtime_backend="grok",
         agent_runtime_factory="_create_grok_runtime",

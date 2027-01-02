@@ -34,6 +34,8 @@ RUNTIME_HANDLE_BACKEND_ALIASES: dict[str, str] = {
     "gjc_cli": "gjc",
     "gemini": "gemini_cli",
     "gemini_cli": "gemini_cli",
+    "vibe": "vibe_cli",
+    "vibe_cli": "vibe_cli",
     "grok": "grok_cli",
     "grok_cli": "grok_cli",
     "antigravity": "antigravity_cli",

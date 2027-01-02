@@ -712,6 +712,7 @@ worker transports; the remaining entries are user-selectable runtimes.
 | `omp` | `OmpRuntime` | `omp_cli` | `src/ouroboros/orchestrator/omp_runtime.py` |
 | `gjc` | `GjcRuntime` | `gajae-code`, `gajae_code` | `src/ouroboros/orchestrator/gjc_runtime.py` |
 | `antigravity` | `AntigravityCLIRuntime` | `agy` | `src/ouroboros/orchestrator/antigravity_cli_runtime.py` |
+| `vibe` | `VibeCliRuntime` | `vibe_cli` | `src/ouroboros/orchestrator/vibe_cli_runtime.py` |
 | `grok` | `GrokCliRuntime` | `grok_cli`, `grok_build` | `src/ouroboros/orchestrator/grok_cli_runtime.py` |
 | `host` | Host-dispatch runtime bridge | `host_dispatch` | `src/ouroboros/orchestrator/host_dispatch.py` |
 

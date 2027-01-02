@@ -61,6 +61,7 @@ SENTINEL_BACKENDS = (
     "omp",
     "gjc",
     "antigravity",
+    "vibe",
     "grok",
     "zcode",
 )

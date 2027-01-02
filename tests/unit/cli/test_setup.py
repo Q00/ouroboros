@@ -9999,6 +9999,7 @@ class TestGeminiSetup:
 
 _RUNTIME_ONLY_BACKENDS = [
     pytest.param("antigravity", "agy", "/usr/bin/agy", "/opt/bin/agy", "/opt/bin/agy", id="agy"),
+    pytest.param("vibe", "vibe", "/usr/bin/vibe", "/opt/bin/vibe", "/opt/bin/vibe", id="vibe"),
     pytest.param("grok", "grok", "/usr/bin/grok", "/opt/bin/grok", "/opt/bin/grok", id="grok"),
     pytest.param(
         "zcode",

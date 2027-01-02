@@ -81,8 +81,13 @@ from ouroboros.orchestrator.skill_tool_mapping import discover_skill_tool_mappin
 from ouroboros.orchestrator.tooling_guidance import render_tooling_guidance
 from ouroboros.providers.base import CompletionConfig
 from ouroboros.providers.codex_cli_stream import (
+    codex_close_error,
+    duplex_lines,
+    finish_runtime_stderr,
+    finish_vibe_output,
     iter_runtime_stream_lines,
     parse_json_event,
+    start_runtime_prompt,
     terminate_runtime_process,
 )
 from ouroboros.providers.profiles import resolve_completion_profile
@@ -291,6 +296,8 @@ class CodexCliRuntime:
     _tempfile_prefix = "ouroboros-codex-"
     _skills_package_uri = "packaged://ouroboros.codex/skills"
     _process_shutdown_timeout_seconds = 5.0
+    _requires_answer = False
+    _accepts_tool_args = False
     _max_resume_retries = 3
     _max_ouroboros_depth = DEFAULT_MAX_OUROBOROS_DEPTH
     _startup_output_timeout_seconds = 60.0
@@ -337,6 +344,7 @@ class CodexCliRuntime:
             "copilot",
             "gemini",
             "goose",
+            "vibe",
             "grok",
         }
         self._snapshot_cli_executable_identity(enabled=snapshots_cli_execution_identity)
@@ -1565,7 +1573,6 @@ class CodexCliRuntime:
                 metadata=self._drift.stamp(current_handle.metadata, epoch=drift_epoch),
             )
 
-        # current_handle is guaranteed None here (early return above).
         return RuntimeHandle(
             backend=self._runtime_handle_backend,
             kind="agent_runtime",
@@ -1915,19 +1922,19 @@ class CodexCliRuntime:
             resume_handle=current_handle,
         )
 
+    def _settled_skill_result(
+        self, request: Resolved, handle: RuntimeHandle | None, messages: tuple[AgentMessage, ...]
+    ) -> tuple[AgentMessage, ...] | None:
+        """Return a final local outcome when no recovery or fallback applies."""
+        return None
+
     async def _maybe_dispatch_skill_intercept(
-        self,
-        prompt: str,
-        current_handle: RuntimeHandle | None,
+        self, prompt: str, current_handle: RuntimeHandle | None
     ) -> tuple[AgentMessage, ...] | None:
         """Attempt deterministic skill dispatch before invoking Codex."""
         self._reconcile_skill_dispatch_registry()
         dispatch_result = resolve_skill_dispatch(
-            ResolveRequest(
-                prompt=prompt,
-                cwd=self._cwd,
-                skills_dir=self._skills_dir,
-            )
+            ResolveRequest(prompt=prompt, cwd=self._cwd, skills_dir=self._skills_dir)
         )
         if isinstance(dispatch_result, NotHandled):
             return None
@@ -1966,6 +1973,11 @@ class CodexCliRuntime:
                 )
             return None
 
+        if dispatched_messages:
+            settled = self._settled_skill_result(intercept, current_handle, dispatched_messages)
+            if settled is not None:
+                return settled
+
         recoverable_error = self._extract_recoverable_dispatch_error(dispatched_messages)
         if recoverable_error is not None:
             failure_context = self._build_intercept_failure_context(intercept)
@@ -2002,24 +2014,13 @@ class CodexCliRuntime:
             return None
 
         final_message = next(
-            (
-                message
-                for message in reversed(dispatched_messages)
-                if message.is_final and message.is_error
-            ),
-            None,
+            (m for m in reversed(dispatched_messages) if m.is_final and m.is_error), None
         )
         if final_message is None:
             return None
 
         data = final_message.data
-        metadata_candidates = (
-            data,
-            data.get("meta") if isinstance(data.get("meta"), Mapping) else None,
-            data.get("mcp_meta") if isinstance(data.get("mcp_meta"), Mapping) else None,
-        )
-
-        for metadata in metadata_candidates:
+        for metadata in (data, data.get("meta"), data.get("mcp_meta")):
             if not isinstance(metadata, Mapping):
                 continue
             if metadata.get("recoverable") is True:
@@ -2027,10 +2028,7 @@ class CodexCliRuntime:
             if metadata.get("is_retriable") is True or metadata.get("retriable") is True:
                 return final_message
 
-        if self._is_recoverable_mcp_error_type(final_message):
-            return final_message
-
-        return None
+        return final_message if self._is_recoverable_mcp_error_type(final_message) else None
 
     def _build_command(
         self,
@@ -2176,15 +2174,11 @@ class CodexCliRuntime:
         stream: asyncio.StreamReader | None,
         *,
         max_lines: int | None = None,
+        lines: deque[str] | None = None,
     ) -> list[str]:
-        """Drain a subprocess stream without blocking the main event loop."""
-        if stream is None:
-            return []
-
-        if max_lines is not None and max_lines > 0:
-            lines: deque[str] = deque(maxlen=max_lines)
-        else:
-            lines = deque()
+        """Keep the latest stderr lines available even before EOF."""
+        if lines is None:
+            lines = deque(maxlen=max_lines if max_lines and max_lines > 0 else None)
         async for line in self._iter_stream_lines(stream):
             if line:
                 lines.append(line)
@@ -2325,43 +2319,39 @@ class CodexCliRuntime:
         return snapshot
 
     async def _terminate_bound_runtime_handle(
-        self,
-        process: Any,
-        control_state: dict[str, Any],
+        self, process: Any, control_state: dict[str, Any]
     ) -> bool:
         """Terminate the live process behind a bound runtime handle."""
-        if control_state.get("terminated") is True:
-            return False
-
-        process_returncode = getattr(process, "returncode", None)
-        if process_returncode is not None:
-            control_state["returncode"] = process_returncode
-            if control_state.get("runtime_status") != "termination_unconfirmed":
-                control_state["runtime_status"] = (
-                    "completed" if process_returncode == 0 else "failed"
-                )
-            return False
-
-        control_state["runtime_status"] = "terminating"
-        confirmed = await self._terminate_process(process)
-        if not confirmed:
-            control_state["runtime_status"] = "termination_unconfirmed"
-            return False
-
-        process_returncode = getattr(process, "returncode", None)
-        control_state["terminated"] = True
-        if isinstance(process_returncode, int):
-            control_state["returncode"] = process_returncode
-            if process_returncode < 0:
-                control_state["runtime_status"] = "terminated"
-            else:
-                control_state["runtime_status"] = (
-                    "completed" if process_returncode == 0 else "failed"
-                )
-        else:
-            control_state["runtime_status"] = "terminated"
-
-        return True
+        async with control_state.get("stop_lock", contextlib.nullcontext()):
+            if control_state.get("terminated") is True:
+                return False
+            code = getattr(process, "returncode", None)
+            if code is not None:
+                # These workers must drain stdout before the exit status is authoritative.
+                if self._runtime_backend in {"codex", "vibe"}:
+                    return False
+                control_state["returncode"] = code
+                if control_state.get("runtime_status") != "termination_unconfirmed":
+                    control_state["runtime_status"] = "failed" if code else "completed"
+                return False
+            control_state["runtime_status"] = "terminating"
+            try:
+                confirmed = await self._terminate_process(process)
+            except (asyncio.CancelledError, Exception):
+                if self._runtime_backend == "vibe":
+                    control_state["runtime_status"] = "termination_unconfirmed"
+                raise
+            if not confirmed:
+                control_state["runtime_status"] = "termination_unconfirmed"
+                return False
+            code = getattr(process, "returncode", None)
+            control_state.update(terminated=True, runtime_status="terminated")
+            if isinstance(code, int):
+                control_state["returncode"] = code
+                # A Vibe SIGTERM handler may exit normally after a confirmed stop.
+                if code >= 0 and self._runtime_backend != "vibe":
+                    control_state["runtime_status"] = "failed" if code else "completed"
+            return True
 
     def _bind_runtime_handle_controls(
         self,
@@ -2380,30 +2370,27 @@ class CodexCliRuntime:
             "cancelled",
             "terminated",
         }:
-            metadata = dict(handle.metadata)
-            metadata["runtime_event_type"] = "session.terminated"
-            effective_handle = replace(
-                handle,
-                updated_at=datetime.now(UTC).isoformat(),
-                metadata=metadata,
-            )
-        elif (
-            isinstance(returncode, int)
-            and not handle.is_terminal
-            and handle.lifecycle_state not in {"cancelled", "terminated"}
+            event = "session.terminated"
+        elif not handle.is_terminal and (
+            isinstance(returncode, int) or control_state.get("failed")
         ):
-            metadata = dict(handle.metadata)
-            metadata["runtime_event_type"] = "run.completed" if returncode == 0 else "run.failed"
+            failed = returncode != 0 or control_state.get("failed")
+            event = "run.failed" if failed else "run.completed"
+        else:
+            event = None
+        if event:
             effective_handle = replace(
                 handle,
                 updated_at=datetime.now(UTC).isoformat(),
-                metadata=metadata,
+                metadata={**handle.metadata, "runtime_event_type": event},
             )
 
+        status = control_state.get("runtime_status")
         if (
-            control_state.get("returncode") is None
+            returncode is None
             and control_state.get("terminated") is not True
-            and control_state.get("runtime_status") != "termination_unconfirmed"
+            and status != "termination_unconfirmed"
+            and not (self._runtime_backend == "vibe" and status == "terminating")
         ):
             control_state["runtime_status"] = effective_handle.lifecycle_state
 
@@ -3578,6 +3565,9 @@ class CodexCliRuntime:
             if key in details
         }
 
+    def _prelaunch_failure(self, message: AgentMessage) -> AgentMessage:
+        return message
+
     async def execute_task(
         self,
         prompt: str,
@@ -3595,7 +3585,7 @@ class CodexCliRuntime:
             resume_handle=resume_handle,
         )
         if cwd_failure is not None:
-            yield cwd_failure
+            yield self._prelaunch_failure(cwd_failure)
             return
 
         async for msg in self._execute_task_impl(
@@ -3666,27 +3656,20 @@ class CodexCliRuntime:
                 "prompt": composed_prompt,
                 "runtime_handle": current_handle,
             }
-            # Only hand the effort knob to a runtime whose ``_build_command``
-            # declares it. Codex (native) accepts it; advised CLI subclasses that
-            # share this base but expose no effort flag (e.g. Goose) do not override
-            # the signature, so forwarding ``None`` would raise an unexpected-kwarg
-            # TypeError. The orchestrator only sets a non-None level for runtimes
-            # that enforce it, so a None level is correctly dropped here.
+            # Pass optional arguments only to adapters that support them.
             if reasoning_effort is not None:
                 build_kwargs["reasoning_effort"] = reasoning_effort
-            # Same guard as reasoning_effort: only advised CLI subclasses override
-            # ``_build_command`` and may not accept a ``model`` kwarg, so a None
-            # override (the orchestrator's default for runtimes that do not enforce
-            # it) is dropped here rather than forwarded. Codex-native enforces it.
             if model is not None:
                 build_kwargs["model"] = model
+            if self._accepts_tool_args:
+                build_kwargs["tools"] = tools
             command = self._build_command(**build_kwargs)
             stream_item_scope.admitted_drift_epoch = self._drift.epoch
             # A resume retired inside the build was never attempted; do not
             # report an early failure as a resume-bootstrap failure.
             attempted_resume_session_id = self._resolve_resume_session_id(current_handle)
         except Exception as e:
-            yield AgentMessage(
+            failure = AgentMessage(
                 type="result",
                 content=f"Failed to prepare {self._display_name}: {e}",
                 data={
@@ -3698,6 +3681,7 @@ class CodexCliRuntime:
                 },
                 resume_handle=current_handle,
             )
+            yield self._prelaunch_failure(failure)
             output_path.unlink(missing_ok=True)
             return
 
@@ -3718,7 +3702,6 @@ class CodexCliRuntime:
             has_resume_handle=current_handle is not None,
         )
 
-        stderr_lines: list[str] = []
         last_content = ""
         saw_runtime_event = False
         yielded_final = False  # Track if a final (type="result") message was already emitted
@@ -3727,7 +3710,6 @@ class CodexCliRuntime:
         process_terminated = False
         process_group_id: int | None = None
         control_state: dict[str, Any] | None = None
-        stderr_task: asyncio.Task[list[str]] | None = None
 
         try:
             process = await asyncio.create_subprocess_exec(
@@ -3739,23 +3721,14 @@ class CodexCliRuntime:
                 env=self._build_child_env(),
                 **self._subprocess_launch_kwargs(),
             )
-        except FileNotFoundError as e:
-            yield AgentMessage(
-                type="result",
-                content=f"{self._display_name} not found: {e}",
-                data={
-                    "subtype": "error",
-                    "error_type": type(e).__name__,
-                    **self._build_resume_retry_metadata(attempted_resume_session_id),
-                },
-                resume_handle=current_handle,
-            )
-            output_path.unlink(missing_ok=True)
-            return
         except Exception as e:
-            yield AgentMessage(
+            failure = AgentMessage(
                 type="result",
-                content=f"Failed to start {self._display_name}: {e}",
+                content=(
+                    f"{self._display_name} not found: {e}"
+                    if isinstance(e, FileNotFoundError)
+                    else f"Failed to start {self._display_name}: {e}"
+                ),
                 data={
                     "subtype": "error",
                     "error_type": type(e).__name__,
@@ -3763,47 +3736,49 @@ class CodexCliRuntime:
                 },
                 resume_handle=current_handle,
             )
+            yield self._prelaunch_failure(failure)
             output_path.unlink(missing_ok=True)
             return
 
         process_group_id = self._process_group_id(process)
 
-        # Feed prompt via stdin to avoid OS ARG_MAX limits (~262KB on macOS).
-        # Runtimes that accept prompt as a CLI arg (e.g. opencode) skip this.
-        process_stdin = getattr(process, "stdin", None)
-        if composed_prompt and process_stdin is not None and self._feeds_prompt_via_stdin():
-            process_stdin.write(composed_prompt.encode("utf-8"))
-            await process_stdin.drain()
-            process_stdin.close()
-
+        vibe = self._runtime_backend == "vibe"
+        track_attempt = vibe or self._runtime_backend == "codex"
+        if track_attempt and current_handle and current_handle.is_terminal:
+            current_handle = self._neutralize_terminal_handle_event_type(
+                current_handle, "run.started"
+            )
         control_state = {
+            "stop_lock": asyncio.Lock() if vibe else contextlib.nullcontext(),
             "handle": current_handle,
             "process_id": getattr(process, "pid", None),
-            "returncode": getattr(process, "returncode", None),
-            "runtime_status": (
-                current_handle.lifecycle_state if current_handle is not None else "starting"
-            ),
+            "returncode": None if track_attempt else getattr(process, "returncode", None),
+            "runtime_status": current_handle.lifecycle_state if current_handle else "starting",
             "terminated": False,
         }
         current_handle = self._bind_runtime_handle_controls(
-            current_handle,
-            process=process,
-            control_state=control_state,
+            current_handle, process=process, control_state=control_state
         )
+        captured: deque[str] = deque(maxlen=self._max_stderr_lines)
         stderr_task = asyncio.create_task(
-            self._collect_stream_lines(
-                process.stderr,
-                max_lines=self._max_stderr_lines,
-            )
+            self._collect_stream_lines(process.stderr, lines=captured)
+            if track_attempt
+            else self._collect_stream_lines(process.stderr, max_lines=self._max_stderr_lines)
         )
-
+        delivery = codex_input_error = None
+        codex_answer = ""
         try:
+            timeout = self._startup_output_timeout_seconds
+            idle = self._stdout_idle_timeout_seconds
+            stdin = getattr(process, "stdin", None) if self._feeds_prompt_via_stdin() else None
+            delivery, codex_input_error = await start_runtime_prompt(
+                stdin, composed_prompt, self._runtime_backend, timeout
+            )
             if process.stdout is not None:
-                async for line in self._iter_stream_lines(
-                    process.stdout,
-                    first_chunk_timeout_seconds=self._startup_output_timeout_seconds,
-                    chunk_timeout_seconds=self._stdout_idle_timeout_seconds,
-                ):
+                lines = self._iter_stream_lines(
+                    process.stdout, first_chunk_timeout_seconds=timeout, chunk_timeout_seconds=idle
+                )
+                async for line in duplex_lines(lines, delivery) if delivery else lines:
                     if not line:
                         continue
 
@@ -3871,11 +3846,8 @@ class CodexCliRuntime:
                     )
                     for message in extra_messages:
                         if message.resume_handle is not None:
-                            current_handle = message.resume_handle
                             current_handle = self._bind_runtime_handle_controls(
-                                current_handle,
-                                process=process,
-                                control_state=control_state,
+                                message.resume_handle, process=process, control_state=control_state
                             )
                             message = replace(message, resume_handle=current_handle)
                         last_content = self._update_last_content(last_content, message)
@@ -3889,15 +3861,24 @@ class CodexCliRuntime:
                             )
                         yield message
 
+                    if self._runtime_backend == "codex":
+                        match event:
+                            case {"type": "item.completed", "item": {"type": "agent_message"}}:
+                                from ouroboros.providers import codex_cli_adapter
+
+                                # A delayed close error may require this answer after stdout EOF.
+                                text = codex_cli_adapter._agent_message_text(event["item"])
+                                if codex_input_error and not text:
+                                    continue
+                                codex_answer = text or codex_answer
                     for message in self._convert_event(
                         event, current_handle, item_scope=stream_item_scope
                     ):
+                        if track_attempt and message.is_final and message.is_error:
+                            control_state["failed"] = True
                         if message.resume_handle is not None:
-                            current_handle = message.resume_handle
                             current_handle = self._bind_runtime_handle_controls(
-                                current_handle,
-                                process=process,
-                                control_state=control_state,
+                                message.resume_handle, process=process, control_state=control_state
                             )
                             message = replace(message, resume_handle=current_handle)
                         last_content = self._update_last_content(last_content, message)
@@ -3913,22 +3894,27 @@ class CodexCliRuntime:
                                 )
                         yield message
 
+            if vibe:
+                returncode = await finish_vibe_output(process, delivery, idle)
         except TimeoutError as e:
             termination_confirmed = False
             if process is not None and control_state is not None:
-                termination_confirmed = await self._terminate_bound_runtime_handle(
-                    process, control_state
-                )
+                stopped = await self._terminate_bound_runtime_handle(process, control_state)
+                # An explicit stop can already have confirmed cleanup.
+                termination_confirmed = control_state["terminated"] if track_attempt else stopped
+                if track_attempt and not termination_confirmed:
+                    control_state.update(failed=True, runtime_status="termination_unconfirmed")
+                    control_state["returncode"] = getattr(process, "returncode", None)
                 current_handle = self._bind_runtime_handle_controls(
-                    current_handle,
-                    process=process,
-                    control_state=control_state,
+                    current_handle, process=process, control_state=control_state
                 )
             process_finished = getattr(process, "returncode", None) is not None
             process_terminated = True
-            if stderr_task is not None:
-                stderr_lines = await stderr_task
+            bounded = vibe or codex_input_error is not None
+            stderr_lines = await finish_runtime_stderr(stderr_task, captured, bounded, idle)
             final_message = "\n".join(stderr_lines).strip()
+            if bounded and final_message:
+                final_message = f"{e}\n{final_message}"
             if not final_message:
                 cleanup = (
                     "was terminated" if termination_confirmed else "termination was not confirmed"
@@ -3962,36 +3948,40 @@ class CodexCliRuntime:
                     )
             raise
         else:
-            # Normal completion path — stdout stream finished without timeout.
-            returncode = await process.wait()
+            if not vibe:
+                returncode = await process.wait()
             process_finished = True
-            control_state["returncode"] = returncode
-            if control_state.get("runtime_status") != "termination_unconfirmed":
-                if control_state.get("terminated") is True and returncode < 0:
-                    control_state["runtime_status"] = "terminated"
-                else:
-                    control_state["runtime_status"] = "completed" if returncode == 0 else "failed"
-            current_handle = self._bind_runtime_handle_controls(
-                current_handle,
-                process=process,
-                control_state=control_state,
-            )
-            stderr_lines = await stderr_task
+            answer = "" if yielded_final else self._load_output_message(output_path)
+            missing_answer = self._requires_answer and returncode == 0 and not last_content.strip()
+            if self._runtime_backend == "codex" and returncode == 0 and not yielded_final:
+                codex_input_error = codex_input_error or await codex_close_error(stdin)
+                if codex_input_error:
+                    answer = answer or codex_answer
+                    missing_answer = not answer.strip()
+            # A child can exit before process-tree cleanup confirms a Vibe stop.
+            async with control_state["stop_lock"]:
+                vibe_stopped = vibe and control_state["terminated"]
+                unconfirmed = vibe and control_state["runtime_status"] == "termination_unconfirmed"
+                failed = vibe_stopped or unconfirmed or returncode != 0 or missing_answer
+                failed = failed or control_state.get("failed", False)
+                control_state.update(failed=failed, returncode=returncode)
+                if control_state["runtime_status"] != "termination_unconfirmed":
+                    if vibe_stopped or (control_state["terminated"] and returncode < 0):
+                        control_state["runtime_status"] = "terminated"
+                    else:
+                        control_state["runtime_status"] = "failed" if failed else "completed"
+                current_handle = self._bind_runtime_handle_controls(
+                    current_handle, process=process, control_state=control_state
+                )
+            stderr_lines = await finish_runtime_stderr(stderr_task, captured, vibe, idle)
 
-            # If a final result was already yielded during streaming
-            # (e.g. from turn.failed handling), do not emit a second
-            # result message that could incorrectly override the error.
             if yielded_final:
                 return
 
-            final_message = self._load_output_message(output_path)
+            final_message = answer or last_content or "\n".join(stderr_lines).strip()
             if not final_message:
-                final_message = last_content or "\n".join(stderr_lines).strip()
-            if not final_message:
-                if returncode == 0:
-                    final_message = f"{self._display_name} task completed."
-                else:
-                    final_message = f"{self._display_name} exited with code {returncode}."
+                outcome = f"exited with code {returncode}" if returncode else "task completed"
+                final_message = f"{self._display_name} {outcome}."
 
             resume_recovery = self._build_resume_recovery(
                 attempted_resume_session_id=attempted_resume_session_id,
@@ -4033,9 +4023,19 @@ class CodexCliRuntime:
                 return
 
             result_data: dict[str, Any] = {
-                "subtype": "success" if returncode == 0 else "error",
+                "subtype": "error" if failed else "success",
                 "returncode": returncode,
             }
+            if vibe_stopped or unconfirmed:
+                result_data.update(
+                    error_type=self._runtime_error_type, termination_confirmed=vibe_stopped
+                )
+                detail = "was terminated" if vibe_stopped else "termination was not confirmed"
+                final_message = f"{self._display_name} {detail}."
+            elif missing_answer:
+                result_data["error_type"] = codex_input_error or "MissingAssistantResponse"
+                reason = "closed stdin during prompt delivery" if codex_input_error else "exited"
+                final_message = f"{self._display_name} {reason} without an assistant answer."
             if model_observation is not None:
                 result_data["model_observation"] = dict(model_observation)
             if current_handle is not None and current_handle.native_session_id:
@@ -4063,6 +4063,9 @@ class CodexCliRuntime:
                 resume_handle=current_handle,
             )
         finally:
+            if delivery is not None:
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
             if process is not None:
                 if (
                     not process_finished
@@ -4080,7 +4083,7 @@ class CodexCliRuntime:
                 elif process_finished:
                     await self._cleanup_completed_process_group(process, process_group_id)
                 await self._close_process_stdin(process)
-            if stderr_task is not None and not stderr_task.done():
+            if not stderr_task.done():
                 stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_task

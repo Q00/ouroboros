@@ -1,5 +1,7 @@
 """Setup for runtimes that do not imply a completion provider."""
 
+from pathlib import Path
+
 import typer
 import yaml
 
@@ -43,7 +45,7 @@ def setup_runtime_only_backend(
             f"~/.ouroboros/config.yaml top-level is not a mapping — aborting {backend} setup."
         )
 
-    if backend in ("grok", "antigravity"):
+    if backend in ("vibe", "grok", "antigravity"):
         llm = config_dict.get("llm", {})
         if not isinstance(llm, dict):
             raise typer.BadParameter("Expected a mapping for llm in config.yaml.")
@@ -82,3 +84,38 @@ def setup_runtime_only_backend(
     else:
         print_success(f"Configured {backend} runtime (no CLI — host-driven dispatch)")
     print_info(f"Config saved to: {config_path}")
+
+
+def setup_antigravity(
+    antigravity_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
+) -> None:
+    """Configure Ouroboros for the Antigravity CLI (``agy``) runtime."""
+    setup_runtime_only_backend(
+        "antigravity",
+        antigravity_path,
+        "antigravity_cli_path",
+        llm_backend=llm_backend,
+        non_interactive=non_interactive,
+    )
+
+
+def setup_vibe(
+    vibe_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
+) -> None:
+    """Configure Ouroboros for the Mistral Vibe CLI (``vibe``) runtime."""
+    setup_runtime_only_backend(
+        "vibe",
+        str(Path(vibe_path).absolute()),
+        "vibe_cli_path",
+        llm_backend=llm_backend,
+        non_interactive=non_interactive,
+    )
+
+
+def setup_grok(
+    grok_path: str, *, llm_backend: str | None = None, non_interactive: bool = True
+) -> None:
+    """Configure Ouroboros for the Grok Build CLI (``grok``) runtime."""
+    setup_runtime_only_backend(
+        "grok", grok_path, "grok_cli_path", llm_backend=llm_backend, non_interactive=non_interactive
+    )

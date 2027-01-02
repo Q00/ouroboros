@@ -210,6 +210,11 @@ def _resolve_cli_path(data: dict) -> str | None:
         )
         return resolution.cli_path
 
+    if resolved_backend == "vibe":
+        from ouroboros.config import get_vibe_cli_path
+
+        return get_vibe_cli_path() or shutil.which("vibe")
+
     env_var = _CLI_PATH_ENV_BY_BACKEND.get(resolved_backend)
     if env_var:
         env_path = os.environ.get(env_var, "").strip()
@@ -875,7 +880,7 @@ def backend(
             )
         console.print(
             "\n[dim]Switch with: ouroboros config backend "
-            "<claude|codex|hermes|gemini|gjc|goose|pi|omp|antigravity|grok|zcode>[/dim]\n"
+            "<claude|codex|hermes|gemini|gjc|goose|pi|omp|antigravity|vibe|grok|zcode>[/dim]\n"
         )
         return
 
@@ -930,6 +935,10 @@ def backend(
         from ouroboros.config import get_antigravity_cli_path
 
         cli_path = get_antigravity_cli_path()
+    elif new_backend == "vibe":
+        from ouroboros.config import get_vibe_cli_path
+
+        cli_path = get_vibe_cli_path()
     elif new_backend == "grok":
         from ouroboros.config import get_grok_cli_path
 
@@ -998,6 +1007,7 @@ def backend(
         _setup_hermes,
         _setup_omp,
         _setup_pi,
+        _setup_vibe,
         _setup_zcode,
     )
 
@@ -1036,6 +1046,8 @@ def backend(
                 setup_failed = True
         elif new_backend == "antigravity":
             _setup_antigravity(cli_path)
+        elif new_backend == "vibe":
+            _setup_vibe(cli_path)
         elif new_backend == "grok":
             _setup_grok(cli_path)
         elif new_backend == "zcode":

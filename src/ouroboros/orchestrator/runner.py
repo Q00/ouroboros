@@ -3790,22 +3790,21 @@ class OrchestratorRunner:
         runtime_handle: RuntimeHandle | None = None,
     ) -> dict[str, Any]:
         """Return the adapter's canonical execution identity for resume."""
-        # Foundation A process-local authority intentionally does not ask
-        # arbitrary runtime providers for a portable identity.  The durable
-        # identity contract added for native CLI runtimes is only trustworthy
-        # for Ouroboros-owned process runtimes that define the fingerprinting
-        # surface; test doubles and legacy/custom adapters remain process-local.
+        # Only owned CLI types can attest a durable identity. Test doubles and
+        # custom adapters retain Foundation A process-local authority.
         from ouroboros.orchestrator.codex_cli_runtime import CodexCliRuntime
         from ouroboros.orchestrator.copilot_cli_runtime import CopilotCliRuntime
         from ouroboros.orchestrator.gemini_cli_runtime import GeminiCLIRuntime
         from ouroboros.orchestrator.goose_runtime import GooseCliRuntime
         from ouroboros.orchestrator.grok_cli_runtime import GrokCliRuntime
+        from ouroboros.orchestrator.vibe_cli_runtime import VibeCliRuntime
 
         trusted_runtime_types = (
             CodexCliRuntime,
             CopilotCliRuntime,
             GeminiCLIRuntime,
             GooseCliRuntime,
+            VibeCliRuntime,
             GrokCliRuntime,
         )
         if type(self._adapter) not in trusted_runtime_types:

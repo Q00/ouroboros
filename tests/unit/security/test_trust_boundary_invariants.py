@@ -446,7 +446,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
     # Ouroboros console (`ouroboros gui`): every child is a code-owned argv run on
     # the user's behalf from the local console, so it needs the user's PATH/HOME
     # and agent logins exactly as a terminal invocation would.
-    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 411, 15): (
+    ("src/ouroboros/gui/clients.py", "_run_quiet", "subprocess.run", 421, 15): (
         "implicit inherit; `claude auth status` / `codex login status` read-only probes."
     ),
     ("src/ouroboros/gui/daemon.py", "count_stdio_servers", "subprocess.run", 290, 14): (
@@ -519,7 +519,7 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/backends/model_catalog.py",
         "refresh_models",
         "subprocess.run",
-        369,
+        370,
         21,
     ): "implicit inherit; `<cli> <list-args>` model listing with table-driven argv.",
     (
@@ -610,14 +610,14 @@ SPAWN_SITE_ALLOWLIST: dict[tuple[str, str, str, int, int], str] = {
         "src/ouroboros/cli/commands/update.py",
         "_run_step",
         "subprocess.run",
-        661,
+        662,
         17,
     ): "Operator-triggered install/plugin refresh uses code-owned argv without shell; inherits operator env or merges installer/topology overrides (UV_TOOL_DIR/PIPX_HOME/UV_TOOL_BIN_DIR). Project .env denies PATH and package-manager/config-loader controls; timeout defaults to 600s and errors/nonzero return False.",
     (
         "src/ouroboros/cli/commands/update.py",
         "_installed_version",
         "subprocess.run",
-        921,
+        926,
         17,
     ): "Operator installation identity selects the console path with literal --version, no shell; inherits operator env after project .env executable/loader controls are denied. 30s timeout; spawn/nonzero/parse failure returns None.",
     (
@@ -1288,6 +1288,7 @@ LOADER_KEY_CATALOG_DENIED: tuple[str, ...] = (
     "OUROBOROS_GJC_CLI_PATH",
     "OUROBOROS_GOOSE_CLI_PATH",
     "OUROBOROS_GROK_CLI_PATH",
+    "OUROBOROS_VIBE_CLI_PATH",
     "OUROBOROS_HERMES_CLI_PATH",
     "OUROBOROS_KIRO_CLI_PATH",
     "OUROBOROS_LLM_BACKEND",

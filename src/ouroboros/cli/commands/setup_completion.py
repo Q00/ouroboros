@@ -23,6 +23,12 @@ def print_setup_completion(console: Console, runtime: str) -> None:
     console.print("\n[dim]Next steps:[/dim]")
     if runtime in {"host", "host_dispatch"}:
         console.print("  In your MCP host chat, type: ooo run")
+    elif runtime in {"vibe", "vibe_cli"}:
+        console.print(
+            "  ouroboros run workflow seed.yaml --runtime vibe --orchestrator --dry-run",
+            soft_wrap=True,
+        )
+        console.print("  Optional MCP chat tools require the [mcp] extra.", markup=False)
     elif runtime in {"grok", "grok_cli", "grok_build", "antigravity", "agy"}:
         console.print("  ouroboros mcp serve")
         console.print("  ouroboros init start requires a configured completion provider.")

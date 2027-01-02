@@ -50,7 +50,7 @@ from ouroboros.bigbang.requirement_distillation import (
 from ouroboros.bigbang.seed_generator import SeedGenerator
 from ouroboros.bigbang.turn_planner import InterviewTurnPlanner
 from ouroboros.config import get_llm_model_for_role
-from ouroboros.core.errors import ValidationError
+from ouroboros.core.errors import ProviderError, ValidationError
 from ouroboros.core.initial_context import resolve_initial_context_input
 from ouroboros.core.types import Result
 from ouroboros.interview_adapters import (
@@ -824,6 +824,14 @@ def _stored_ambiguity_snapshot_is_degraded(state: InterviewState) -> bool:
     return False
 
 
+def _seed_provider_error(action: str, error: ProviderError) -> MCPToolError:
+    return MCPToolError(
+        f"Failed to {action}: {error}",
+        tool_name="ouroboros_generate_seed",
+        details={"provider": error.provider} if error.provider == "deferred" else None,
+    )
+
+
 @dataclass
 class GenerateSeedHandler:
     """Handler for the ouroboros_generate_seed tool.
@@ -1211,10 +1219,7 @@ class GenerateSeedHandler:
                 score_result = await scorer.score(state)
                 if score_result.is_err:
                     return Result.err(
-                        MCPToolError(
-                            f"Failed to calculate ambiguity: {score_result.error}",
-                            tool_name="ouroboros_generate_seed",
-                        )
+                        _seed_provider_error("calculate ambiguity", score_result.error)
                     )
 
                 ambiguity_score = score_result.value
@@ -1232,7 +1237,6 @@ class GenerateSeedHandler:
                         )
                     )
 
-            # Use injected or create seed generator
             generator = self.seed_generator or SeedGenerator(
                 llm_adapter=llm_adapter,
                 model=get_llm_model_for_role("seed_generation", backend=backend),
@@ -1265,12 +1269,7 @@ class GenerateSeedHandler:
                             ),
                         )
                     )
-                return Result.err(
-                    MCPToolError(
-                        f"Failed to generate seed: {error}",
-                        tool_name="ouroboros_generate_seed",
-                    )
-                )
+                return Result.err(_seed_provider_error("generate seed", error))
 
             seed = seed_result.value
             if approved.value:

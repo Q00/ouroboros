@@ -176,6 +176,18 @@ def _create_antigravity_runtime(request: _AgentRuntimeRequest) -> AgentRuntime:
     )
 
 
+def _create_vibe_runtime(request: _AgentRuntimeRequest) -> AgentRuntime:
+    from ouroboros.config import get_vibe_cli_path
+    from ouroboros.orchestrator.vibe_cli_runtime import VibeCliRuntime
+
+    return VibeCliRuntime(
+        cli_path=request.cli_path or get_vibe_cli_path(),
+        startup_output_timeout_seconds=request.startup_output_timeout_seconds,
+        stdout_idle_timeout_seconds=request.stdout_idle_timeout_seconds,
+        **_runtime_kwargs(request),
+    )
+
+
 def _create_grok_runtime(request: _AgentRuntimeRequest) -> AgentRuntime:
     from ouroboros.config import get_grok_cli_path
     from ouroboros.orchestrator.grok_cli_runtime import GrokCliRuntime
@@ -312,6 +324,7 @@ _AGENT_RUNTIME_FACTORIES: dict[str, Callable[[_AgentRuntimeRequest], AgentRuntim
     "_create_hermes_runtime": _create_hermes_runtime,
     "_create_gemini_runtime": _create_gemini_runtime,
     "_create_antigravity_runtime": _create_antigravity_runtime,
+    "_create_vibe_runtime": _create_vibe_runtime,
     "_create_grok_runtime": _create_grok_runtime,
     "_create_megacode_runtime": _create_megacode_runtime,
     "_create_kiro_runtime": _create_kiro_runtime,

@@ -70,6 +70,7 @@ class PublicAgentRuntimeBackend(str, Enum):  # noqa: UP042
     OMP = "omp"
     GJC = "gjc"
     ANTIGRAVITY = "antigravity"
+    VIBE = "vibe"
     GROK = "grok"
     ZCODE = "zcode"
     MEGACODE = "megacode"

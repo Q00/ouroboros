@@ -349,6 +349,7 @@ def test_partial_getters_ignore_user_mapping_keys(config_home: Path, getter: str
         "gemini",
         "copilot",
         "kiro",
+        "vibe",
         "grok",
         "antigravity",
         "ourocode",
