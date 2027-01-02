@@ -65,7 +65,9 @@ a decision, and nothing in a question line becomes a requirement on its own.
 ## COMPONENTS TO EXTRACT
 
 ### 1. GOAL
-A clear, specific statement of the primary objective.
+A clear, specific statement of the primary objective. Keep the qualities the user
+asked for (beautiful, fast, playful, polished) in it: they are part of the outcome,
+and a goal without them gets built plainer than the user wanted.
 Example: "Build a CLI task management tool in Python"
 
 ### 2. CONSTRAINTS

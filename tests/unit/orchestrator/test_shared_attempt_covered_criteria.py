@@ -62,7 +62,7 @@ SIBLING_SCOPE_WORDING = (
     "OUT OF SCOPE",
     "Current AC Scope Boundary",
     "Sibling/future ACs",
-    "You are responsible only for the current acceptance criterion",
+    "You own the current acceptance criterion",
     "Parallel Execution Notice",
 )
 SESSION = "orch_galaxy"

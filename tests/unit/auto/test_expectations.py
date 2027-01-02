@@ -604,11 +604,11 @@ def test_an_auto_seed_renders_the_list_after_the_bar_and_never_its_sources() -> 
     assert not any(line in build_task_prompt(seed) for line in LINES)
 
 
-def test_a_human_seed_renders_neither_section_and_ignores_the_list() -> None:
+def test_a_human_seed_renders_the_quality_bar_and_ignores_the_list() -> None:
     contract = SeedContract.from_seed(_seed(None))
     prompt = render_seed_contract_for_execution(contract)
 
-    assert "## Quality bar" not in prompt
+    assert prompt.count(QUALITY_BAR_SECTION) == 1
     assert "## Expected experience" not in prompt
     assert contract.expected_experience == ()
     with_list = replace(contract, expected_experience=LINES)
