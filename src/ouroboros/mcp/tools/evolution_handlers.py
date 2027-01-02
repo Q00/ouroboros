@@ -382,6 +382,8 @@ class EvolveStepHandler(BridgeAwareMixin):
     event_store: EventStore | None = field(default=None, repr=False)
     agent_runtime_backend: str | None = field(default=None, repr=False)
     opencode_mode: str | None = field(default=None, repr=False)
+    # Preserve only the server override. With no override QA resolves its own role.
+    llm_backend: str | None = field(default=None, repr=False)
 
     @property
     def TIMEOUT_SECONDS(self) -> float:
@@ -1081,7 +1083,8 @@ class EvolveStepHandler(BridgeAwareMixin):
             assert artifact is not None
             assert reference is not None
             qa_handler = QAHandler(
-                event_store=self.event_store or self.evolutionary_loop.event_store
+                event_store=self.event_store or self.evolutionary_loop.event_store,
+                llm_backend=self.llm_backend,
             )
             ac_lines = [f"- {ac}" for ac in ac_texts(gen.seed.acceptance_criteria)]
             quality_bar = "The execution must satisfy all acceptance criteria:\n" + "\n".join(
@@ -1792,6 +1795,7 @@ class StartEvolveStepHandler:
                 detached_tool_name="ouroboros_start_evolve_step",
                 detached_arguments=arguments,
                 runtime_backend=self.agent_runtime_backend,
+                llm_backend=getattr(self._evolve_handler, "llm_backend", None),
                 opencode_mode=self.opencode_mode,
                 prepare_inline=prepared_claim.prepare if supports_claimed_handoff else None,
                 on_cancel_before_work=prepared_claim.abort if supports_claimed_handoff else None,

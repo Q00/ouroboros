@@ -1695,6 +1695,7 @@ class StartEvaluateHandler:
     start_ralph_handler: "StartRalphHandler | None" = field(default=None, repr=False)
     seed_handoff_registry: "SeedHandoffRegistry | None" = field(default=None, repr=False)
     deadline_seconds: float = 1800.0
+    worker_runtime_backend: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self._event_store = self.event_store or EventStore()
@@ -1855,6 +1856,7 @@ class StartEvaluateHandler:
                 detached_tool_name="ouroboros_start_evaluate",
                 detached_arguments=arguments,
                 runtime_backend=self.agent_runtime_backend,
+                worker_runtime_backend=self.worker_runtime_backend,
                 llm_backend=self.llm_backend,
                 opencode_mode=self.opencode_mode,
                 acceptance_state=background_acceptance,

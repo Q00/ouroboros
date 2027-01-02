@@ -531,6 +531,8 @@ class AutoHandler:
             self.start_execute_seed_handler,
             llm_backend=self.llm_backend,
             agent_runtime_backend=runtime_plan.execute.runtime_backend,
+            worker_runtime_backend=runtime_plan.default.runtime_backend,
+            project_dir=state.cwd,
             opencode_mode=runtime_plan.execute.opencode_mode,
             mcp_manager=self.mcp_manager,
             mcp_tool_prefix=self.mcp_tool_prefix,
@@ -808,18 +810,14 @@ class StartAutoHandler:
             fallback_runtime_backend=self.agent_runtime_backend,
             fallback_opencode_mode=self.opencode_mode,
         )
-        # The detach decision below sees only ``self.agent_runtime_backend``
-        # (auto's reflect-stage default): a mixed runtime_profile can put
-        # `stages.execute: host` behind an executable reflect/default runtime,
-        # so ask explicitly whether the resolved EXECUTE stage — the one that
-        # actually parks a host dispatch — needs this process to stay put.
-        execute_runtime_plan = _state_runtime_plan(
+        # Use the same session plan for inline eligibility and worker reconstruction.
+        plan = _state_runtime_plan(
             state,
             fallback_runtime_backend=self.agent_runtime_backend,
             fallback_opencode_mode=self.opencode_mode,
         )
-        execute_requires_in_process = (not state.skip_run) and _runtime_requires_in_process_job(
-            execute_runtime_plan.execute.runtime_backend
+        requires_inline = _runtime_requires_in_process_job(plan.interview.runtime_backend) or (
+            not state.skip_run and _runtime_requires_in_process_job(plan.execute.runtime_backend)
         )
         lease_token, lease_error = _reserve_start_lease(
             self._store,
@@ -937,13 +935,14 @@ class StartAutoHandler:
                 cancelled_text="Auto session cancelled before work began.",
                 detached_tool_name="ouroboros_start_auto",
                 detached_arguments=detached_arguments,
-                runtime_backend=self.agent_runtime_backend,
+                runtime_backend=plan.reflect.runtime_backend,
+                worker_runtime_backend=plan.default.runtime_backend,
                 llm_backend=self.llm_backend,
                 opencode_mode=self.opencode_mode,
                 on_detaching=_on_detaching,
                 on_started=_on_started,
                 on_enqueue_failure=_on_enqueue_failure,
-                requires_in_process_job=execute_requires_in_process,
+                requires_in_process_job=requires_inline,
             )
         except MCPToolError as exc:
             return Result.err(exc)
@@ -2311,14 +2310,32 @@ def _execution_start_handler(
     opencode_mode: str | None,
     mcp_manager: object | None,
     mcp_tool_prefix: str,
+    worker_runtime_backend: str | None = None,
+    project_dir: str | None = None,
 ) -> StartExecuteSeedHandler:
     event_store = getattr(handler, "event_store", None) or getattr(handler, "_event_store", None)
     job_manager = getattr(handler, "job_manager", None) or getattr(handler, "_job_manager", None)
     original_execute = getattr(handler, "execute_handler", None) or getattr(
         handler, "_execute_handler", None
     )
+    server_backends = getattr(job_manager, "server_backends", None)
+    resumed_fallback = (
+        worker_runtime_backend
+        if isinstance(server_backends, tuple) and worker_runtime_backend != server_backends[0]
+        else None
+    )
+    # The executor closes over the runtime. Rebind the whole chain before
+    # an inline run enqueues its successors on the live manager.
+    if resumed_fallback and handler is not None and handler.resume_factory is not None:
+        return handler.resume_factory(
+            resume_owner=handler,
+            runtime_backend=resumed_fallback,
+            project_dir=project_dir,
+            opencode_mode=opencode_mode,
+        )
     if (
         handler is not None
+        and resumed_fallback is None
         and _handler_matches_runtime(handler, agent_runtime_backend, opencode_mode)
         and getattr(original_execute, "mcp_manager", None) is mcp_manager
         and getattr(original_execute, "mcp_tool_prefix", "") == mcp_tool_prefix
@@ -2340,10 +2357,10 @@ def _execution_start_handler(
         host_dispatch_bridge=getattr(original_execute, "host_dispatch_bridge", None),
         seed_handoff_registry=getattr(original_execute, "seed_handoff_registry", None),
     )
-    # Without the successor stack the run cannot enqueue the evaluation it
-    # delegates to and finishes with ``evaluation_status="enqueue_failed"``.
-    return StartExecuteSeedHandler(
+    # Keep the successor stack so the run can enqueue evaluation.
+    starter = StartExecuteSeedHandler(
         execute_handler=execute_seed,
+        worker_runtime_backend=resumed_fallback,
         event_store=event_store,
         job_manager=job_manager,
         agent_runtime_backend=agent_runtime_backend,
@@ -2351,6 +2368,7 @@ def _execution_start_handler(
         start_evaluate_handler=resolve_run_successor_handler(handler, execute_seed, job_manager),
         seed_handoff_registry=getattr(handler, "seed_handoff_registry", None),
     )
+    return starter if handler is None else starter.with_idempotency_from(handler)
 
 
 def _format_result(result: AutoPipelineResult) -> str:
